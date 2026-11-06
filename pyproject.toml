@@ -1,0 +1,13 @@
+[project]
+name = "miniagent"
+version = "0.1.0"
+description = "Goal Bot — a goal-centered Qt Quick desktop demo"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "claude-agent-sdk>=0.2.178",
+    "pyside6>=6.8,<7",
+]
+[[tool.uv.index]]
+url = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple/"
+default = true
