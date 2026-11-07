@@ -1,0 +1,181 @@
+"""Configuration: JSON file + environment overrides.
+
+Single source of truth for LLM endpoints, napcat connection, governance
+defaults and storage paths. Loaded once at startup, hot-reloadable via
+``SviorConfig.save`` + bus event.
+"""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Optional
+
+DEFAULT_CONFIG_PATHS = ("svior.json", "data/svior.json")
+
+
+@dataclass
+class LLMConfig:
+    # OpenAI-compatible endpoint (default: Zhipu GLM).
+    base_url: str = "https://open.bigmodel.cn/api/paas/v4"
+    api_key: str = ""                  # env SVIOR_API_KEY / ZHIPU_API_KEY / OPENAI_API_KEY
+    model: str = "glm-4.6"
+    embed_model: str = "embedding-3"
+    # Degradation ladder: tried in order when primary fails / quota exhausted.
+    fallback_models: list[str] = field(default_factory=lambda: ["glm-4-flash"])
+    request_timeout: float = 120.0
+    max_turns: int = 24                # agent loop bound
+    temperature: float = 0.3
+    max_context_chars: int = 48_000
+
+    def resolve_key(self) -> str:
+        if self.api_key:
+            return self.api_key
+        for env in ("SVIOR_API_KEY", "ZHIPU_API_KEY", "OPENAI_API_KEY"):
+            v = os.environ.get(env, "").strip()
+            if v:
+                return v
+        return ""
+
+
+@dataclass
+class NapcatConfig:
+    enabled: bool = False
+    ws_url: str = "ws://127.0.0.1:3001"   # napcat forward-ws server
+    token: str = ""
+    reconnect_min: float = 1.0
+    reconnect_max: float = 60.0
+    heartbeat_tolerance: float = 90.0     # seconds without heartbeat -> reconnect
+    allowed_groups: list[str] = field(default_factory=list)   # empty = deny all groups
+    allow_private: bool = True
+    admin_users: list[str] = field(default_factory=list)      # can approve via QQ
+
+
+@dataclass
+class PolicyRule:
+    """Governance rule. ``match`` is one of: "default", "group:<id>",
+    "user:<id>", "session:<id>". Most specific rule wins."""
+
+    match: str = "default"
+    allowed_tools: list[str] = field(default_factory=lambda: [
+        "read", "glob", "grep", "write", "edit", "bash",
+    ])
+    denied_tools: list[str] = field(default_factory=list)
+    approval_tools: list[str] = field(default_factory=lambda: ["bash"])
+    max_turns: int = 24
+    memory_layers: list[str] = field(default_factory=lambda: [
+        "preference", "task_summary", "semantic_fact",
+    ])
+    max_reply_chars: int = 2000
+    rate_per_minute: int = 12            # inbound msgs per chat
+    allow_task_spawn: bool = True
+
+
+@dataclass
+class GovernanceConfig:
+    rules: list[PolicyRule] = field(default_factory=lambda: [PolicyRule()])
+
+    def rule_for(self, chat_id: str, sender_id: str, session_id: str = "") -> PolicyRule:
+        """Most specific match wins: session > user > group > default."""
+        candidates = {
+            "default": PolicyRule(),
+        }
+        for r in self.rules:
+            candidates[r.match] = r
+        for key in (
+            f"session:{session_id}" if session_id else "",
+            f"user:{sender_id}",
+            f"group:{chat_id}" if chat_id.startswith("g:") else "",
+        ):
+            if key and key in candidates:
+                return candidates[key]
+        return candidates["default"]
+
+
+@dataclass
+class SviorConfig:
+    llm: LLMConfig = field(default_factory=LLMConfig)
+    napcat: NapcatConfig = field(default_factory=NapcatConfig)
+    governance: GovernanceConfig = field(default_factory=GovernanceConfig)
+    data_dir: str = "data"               # db, workspaces, logs
+    local_channel_enabled: bool = True   # desktop chat channel
+    exe_mode: bool = False               # frozen exe: resolve paths next to exe
+
+    # ------------------------------------------------------------------
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    def save(self, path: str | Path) -> None:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        temporary = p.with_name(p.name + ".tmp")
+        temporary.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2), "utf-8")
+        temporary.replace(p)
+
+    def resolve_data_dir(self) -> Path:
+        base = Path(self.data_dir)
+        if self.exe_mode:
+            exe_dir = Path(os.environ.get("SVIOR_HOME", "") or Path(sys_exe_dir()))
+            base = exe_dir / "data"
+        base.mkdir(parents=True, exist_ok=True)
+        (base / "workspaces").mkdir(exist_ok=True)
+        return base
+
+    # ------------------------------------------------------------------
+    @classmethod
+    def load(cls, path: str | Path | None = None) -> "SviorConfig":
+        candidates: list[Path] = [Path(path)] if path else [Path(p) for p in DEFAULT_CONFIG_PATHS]
+        raw: dict = {}
+        for p in candidates:
+            if p.is_file():
+                raw = json.loads(p.read_text("utf-8"))
+                break
+        cfg = cls()
+        _merge(cfg, raw)
+        if not cfg.llm.api_key:
+            cfg.llm.api_key = cfg.llm.resolve_key()
+        return cfg
+
+
+def sys_exe_dir() -> str:
+    import sys
+
+    if getattr(sys, "frozen", False):  # PyInstaller
+        return str(Path(sys.executable).parent)
+    return str(Path(__file__).resolve().parent.parent)
+
+
+def _merge(target: object, raw: dict) -> None:
+    """Recursive dict-merge onto a nested dataclass tree."""
+    for key, value in raw.items():
+        cur = getattr(target, key, None)
+        if cur is None:
+            continue
+        if dataclass_like(cur) and isinstance(value, dict):
+            _merge(cur, value)
+        elif isinstance(value, list):
+            if isinstance(target, GovernanceConfig) and key == "rules":
+                rules = []
+                for item in value:
+                    if isinstance(item, dict):
+                        rule = PolicyRule()
+                        _merge(rule, item)
+                        rules.append(rule)
+                setattr(target, key, rules)
+            else:
+                setattr(target, key, value)
+        elif isinstance(cur, bool):
+            setattr(target, key, bool(value))
+        elif isinstance(cur, float):
+            setattr(target, key, float(value))
+        elif isinstance(cur, int) and not isinstance(cur, bool):
+            setattr(target, key, int(value))
+        else:
+            setattr(target, key, value)
+
+
+def dataclass_like(obj: object) -> bool:
+    import dataclasses
+
+    return dataclasses.is_dataclass(obj) and not isinstance(obj, type)

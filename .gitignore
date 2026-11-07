@@ -8,3 +8,9 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Local credentials and runtime state
+.env
+svior.json
+data/
+.pytest_cache/
