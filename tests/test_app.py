@@ -16,6 +16,8 @@ async def app(tmp_path, monkeypatch):
     monkeypatch.delenv("ZHIPU_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("SVIOR_EMBED_API_KEY", raising=False)
+    monkeypatch.setenv("LANGSMITH_TRACING", "false")
+    monkeypatch.setenv("LANGCHAIN_TRACING_V2", "false")
     async def offline(request):
         return httpx.Response(503, json={"error": "test provider is offline"})
     original_init = httpx.AsyncClient.__init__
@@ -69,8 +71,10 @@ async def test_mock_provider_chat_scoped_memory(app):
     async def handler(request):
         payload = json.loads(request.content)
         assert payload["model"]
-        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "你好，我是 svior。"}}],
-                                         "usage": {"prompt_tokens": 10, "completion_tokens": 6, "total_tokens": 16}})
+        return httpx.Response(200, json={"id": "chatcmpl-chat", "object": "chat.completion",
+            "created": 1, "model": payload["model"], "choices": [{"index": 0, "finish_reason": "stop",
+            "message": {"role": "assistant", "content": "你好，我是 svior。"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 6, "total_tokens": 16}})
     for client in app.engine.clients.values():
         await client.client.aclose()
         client.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
@@ -123,7 +127,10 @@ async def test_full_task_provider_tools_verification_and_receipt(app):
         else:
             message = {"role": "assistant", "content": None, "tool_calls": [{"id": "write-1", "type": "function", "function": {
                 "name": "write", "arguments": json.dumps({"path": "report.txt", "content": "svior integration evidence"})}}]}
-        return httpx.Response(200, json={"choices": [{"message": message}], "usage": {"total_tokens": 10}})
+        return httpx.Response(200, json={"id": "chatcmpl-task", "object": "chat.completion",
+            "created": 1, "model": payload["model"], "choices": [{"index": 0,
+            "finish_reason": "tool_calls" if message.get("tool_calls") else "stop", "message": message}],
+            "usage": {"total_tokens": 10}})
 
     for client in app.engine.clients.values():
         await client.client.aclose()
@@ -162,8 +169,10 @@ async def install_provider(app, handler):
 
 
 def completion(content, tokens=10):
-    return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {
-        "role": "assistant", "content": content}}], "usage": {"total_tokens": tokens}})
+    return httpx.Response(200, json={"id": "chatcmpl-test", "object": "chat.completion",
+        "created": 1, "model": "test-model", "choices": [{"index": 0,
+        "finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
+        "usage": {"total_tokens": tokens}})
 
 
 async def test_history_preferences_and_identity_survive_app_restart(app):
@@ -283,7 +292,8 @@ async def test_exploration_real_runtime_roles_artifact_and_budget(app):
             return completion('{"verdict":"accept","reason":"Evidence exists"}')
         if any(m["role"] == "tool" for m in messages):
             return completion("Created evidence report")
-        return httpx.Response(200, json={"choices": [{"finish_reason": "tool_calls", "message": {
+        return httpx.Response(200, json={"id": "chatcmpl-exploration", "object": "chat.completion",
+            "created": 1, "model": payload["model"], "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
             "role": "assistant", "content": None, "tool_calls": [{"id": "evidence-write", "type": "function",
             "function": {"name": "write", "arguments": json.dumps({"path": "result.txt", "content": "observed evidence"})}}]}}],
             "usage": {"total_tokens": 10}})

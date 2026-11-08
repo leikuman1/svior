@@ -14,3 +14,17 @@ wheels/
 svior.json
 data/
 .pytest_cache/
+
+# Instance lock, logs and caches
+*.lock
+*.log
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

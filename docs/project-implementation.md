@@ -8,12 +8,12 @@
 
 - 应用组装：[app.py](../svior/app.py#L57)；身份与上下文：[context.py](../svior/context.py#L35)。
 - 后台任务：[orchestrator.py](../svior/orchestration/orchestrator.py#L46)；QQ：[napcat.py](../svior/channels/napcat.py#L51)。
-- Pi SDK、外接 Coding Agent、浏览器与知识分身的完整协作：**暂未完成**。当前执行者是内置模型工具循环。
+- Pi SDK、外接 Coding Agent、浏览器与知识分身的完整协作：**暂未完成**。当前执行者是 Deep Agents 图（自研循环已在 Phase 12 删除）。
 
 ## 2. 技术栈
 
-- 已使用：Python、SQLite、PySide6、httpx、websockets、pytest、PyInstaller。依赖见 [pyproject.toml](../pyproject.toml)。
-- 原文中的 TypeScript、Pi SDK、Herdr、mem0、Turso、React、promptfoo：**暂未完成**，当前采用自建 Python 模块及原生桌面替代其中部分职责。
+- 已使用：Python、Deep Agents（0.7.34）/ LangChain / LangGraph（Phase 12 起）、SQLite、PySide6、httpx、websockets、pytest、PyInstaller。依赖见 [pyproject.toml](../pyproject.toml)。
+- 原文中的 TypeScript、Pi SDK、Herdr、mem0、Turso、React、promptfoo：**暂未完成**，当前以 Deep Agents/LangGraph 运行时与原生桌面替代其中部分职责。
 - 标题、时间与技术标签属于项目描述，不对应独立实现。
 
 ## 3. Agent Runtime：模块化架构与高韧性运行时
@@ -21,17 +21,17 @@
 **部分完成。**
 
 - 会话、任务、工具、记忆、交付分模块，通过构造函数注入和事件总线协作；事件落库、桌面异步读取后台状态。见 [app.py](../svior/app.py#L57)、[bus.py](../svior/bus.py)、[bridge.py](../svior/desktop/bridge.py)。
-- 有界队列、角色阶段超时、取消传播已实现；模型连续失败后熔断，冷却后允许单个半开探测。见 [orchestrator.py](../svior/orchestration/orchestrator.py)、[engine.py](../svior/runtime/engine.py)、[tools.py](../svior/runtime/tools.py)、[CircuitBreaker](../svior/runtime/llm.py#L24)。
+- Agent 循环由 Deep Agents 真实执行（摘要压缩、运行内文件卸载、遥测关闭），预算/治理/审批以运行时中间件保留；模型连续失败后熔断，冷却后允许单个半开探测。见 [engine.py](../svior/runtime/engine.py)、[middleware.py](../svior/runtime/middleware.py)、[CircuitBreaker](../svior/runtime/llm.py#L40)。
 - 配额错误触发备用模型回退；真实账号余额查询、账号级额度调度：**暂未完成**。见 [llm.py](../svior/runtime/llm.py)。
-- 有 [uv.lock](../uv.lock) 锁定依赖、[基础诊断](../svior/__main__.py#L32) 和 [真实 exe 隔离启动烟测](../scripts/smoke_exe.py)。这不等于安装、升级与修复验证。
+- 有 [uv.lock](../uv.lock) 锁定依赖、[框架诊断](../svior/__main__.py#L36) 和 [真实 exe 隔离启动 + 框架链路烟测](../scripts/smoke_exe.py)。这不等于安装、升级与修复验证。
 - 通用扩展注册、生命周期钩子 API、运行时补丁、扩展安装哈希校验、安装修复和升级回滚：**暂未完成**。
-- 测试：[test_runtime.py](../tests/test_runtime.py)、[test_foundation.py](../tests/test_foundation.py)。
+- 测试：[test_framework_runtime.py](../tests/test_framework_runtime.py)、[test_foundation.py](../tests/test_foundation.py)。
 
 ## 4. Multi-Agent Orchestration：长时异步编排与可信交付
 
 **核心链路已实现，外部 Coding Agent 接入暂未完成。**
 
-- planner → executor → reviewer 分角色、分阶段调度，可各自配置模型；后台任务与聊天分离。task/run、阶段输出、租约、进度事件持久化，支持有限返工、取消及人工接管。见 [orchestrator.py](../svior/orchestration/orchestrator.py)、[lease.py](../svior/orchestration/lease.py)、[角色配置](../svior/runtime/engine.py#L48)。
+- planner → executor → reviewer 分角色、分阶段调度，可各自配置模型；工作流以 LangGraph 真实图表达（含独立产物校验与有界返工节点），后台任务与聊天分离。task/run、阶段记录、进度事件持久化，支持有限返工、取消及人工接管；崩溃恢复基于 LangGraph 检查点 + 持久阶段记录，不再重放副作用。见 [graph.py](../svior/orchestration/graph.py)、[orchestrator.py](../svior/orchestration/orchestrator.py)、[角色配置](../svior/runtime/engine.py#L57)。
 - Git worktree 隔离可选、默认关闭；产物工作区保留。当前没有自动识别依赖关系并拆成并行子任务的完整任务图。见 [worktree.py](../svior/orchestration/worktree.py)。
 - 文件检查路径、存在性、新鲜度和 SHA-256；reviewer 必须给出明确验收结论。见 [artifacts.py](../svior/orchestration/artifacts.py#L26)、[reviewer.py](../svior/orchestration/reviewer.py)。
 - 应用执行真实渠道投递并保存回执，定期对账补发。进度与通知允许至少一次重放，不保证外部渠道恰好一次。见 [交付逻辑](../svior/app.py#L218)、[渠道持久化](../svior/channels/_common.py)。
@@ -70,7 +70,7 @@
 
 **规则隔离已实现，社区知识服务闭环暂未完成。**
 
-- 规则优先级为会话 > 用户 > 群 > 默认，控制工具、审批、模型、轮数、Token、速率、记忆层与知识来源范围；回复按规则限制长度。见 [governance.py](../svior/governance.py#L49)、[PolicyRule](../svior/config.py#L103)、[运行时执行](../svior/runtime/engine.py)。
+- 规则优先级为会话 > 用户 > 群 > 默认，控制工具、审批、模型、轮数、Token、速率、记忆层与知识来源范围；回复按规则限制长度。见 [governance.py](../svior/governance.py#L49)、[PolicyRule](../svior/config.py#L103)、[图内执行](../svior/runtime/middleware.py)。
 - QQ 默认只读、禁止创建任务；群按白名单及 @/命令响应。显式绑定的主人私聊可共享本地上下文，群不共享；绑定不提升工具权限。见 [napcat.py](../svior/channels/napcat.py)、[resolve_scope](../svior/context.py#L291)、[消息处理](../svior/app.py#L171)。
 - 当前使用工具过滤和工作区路径约束，不是独立 SDK 沙箱或 OS 多租户隔离；shell 仍是获批的本机命令。
 - 主 Agent/社区分身图文交接、材料来源/目标/完整性协议、内容审核、公开看板与知识服务闭环：**暂未完成**。真实多用户社区服务实测也暂未完成。
@@ -78,4 +78,4 @@
 
 ## 验证边界
 
-已有源码测试、真实桌面离屏交互及冻结 exe 启动记录，见 [集成验证](../docs/phases/phase-11-hub-integration.md)。真实模型、embedding 和 QQ 账户尚未实连；模拟测试不代表真实服务验收，也不代表原文全部完成。
+已有源码测试、真实桌面离屏交互及冻结 exe 启动记录，见 [集成验证](../docs/phases/phase-11-hub-integration.md)；Phase 12 起冻结烟测还包含框架版本核对与离线框架链路执行，见 [Phase 12 实施记录](../docs/phases/phase-12-framework-refactor.md)。真实模型、embedding 和 QQ 账户尚未实连；模拟测试不代表真实服务验收，也不代表原文全部完成。

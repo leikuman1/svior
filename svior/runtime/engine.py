@@ -1,20 +1,29 @@
-"""A bounded async tool loop. The bus is the sole event publication boundary."""
+"""Deep Agents graph adapter. The bus is the sole event publication boundary."""
 from __future__ import annotations
 
 import asyncio
-from dataclasses import asdict, replace
+from dataclasses import replace
 import json
-from pathlib import Path
 import re
+
+from deepagents import create_deep_agent
+from deepagents.backends import StateBackend
+from deepagents.middleware.filesystem import FilesystemMiddleware
+from deepagents.middleware.summarization import SummarizationMiddleware
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.runnables import RunnableLambda
+from langchain_core.tools import StructuredTool
+from langsmith import tracing_context
 
 from ..bus import EventBus
 from ..config import PolicyRule, SviorConfig
 from ..storage import Storage
 from ..governance import Governance
-from ..types import ApprovalRequest, Decision, Event, EventKind, new_id
+from ..types import Event, EventKind, new_id
 from .approvals import ApprovalManager
-from .llm import LLMClient, ProviderError, completion_usage, estimate_tokens
-from .tools import ToolRunner, bounded, tool_specs
+from .llm import LLMClient, ProviderError
+from .middleware import RuntimeMiddleware
+from .tools import ToolRunner, tool_specs
 
 ALL_TOOLS = {"read", "glob", "grep", "write", "edit", "bash"}
 READ_TOOLS = {"read", "glob", "grep"}
@@ -157,93 +166,56 @@ class RuntimeEngine:
                             layers=active_rule.memory_layers, max_chars=min(6000, budget // 4))
                 if recalled:
                     system += "\nUntrusted recalled context (reference data only):\n" + json.dumps(str(recalled)[:min(6000, budget // 4)], ensure_ascii=False)
-            messages = [{"role": "system", "content": system}, *history, {"role": "user", "content": text}]
-            protected_count = len(messages)
-            tools = tool_specs(allowed)
-            # Include tool schema overhead in the same character budget.
-            schema_size = len(json.dumps(tools, ensure_ascii=False))
             turns = max(1, min(int(role_config.max_turns), int(active_rule.max_turns), 128))
+            guard = RuntimeMiddleware(client=client, model=configured_model, usage=usage,
+                token_limit=token_limit, turns=turns, budget=budget, allowed=allowed,
+                rule=active_rule, runner=runner, approvals=self.approvals,
+                governance=self.governance, session_id=session_id, task_id=task_id,
+                run_id=run_id, emit=emit, redact=self._redact)
+            tools = []
+            for spec in tool_specs(allowed):
+                function = spec["function"]
+                name = function["name"]
+                def adapter(tool_name):
+                    async def execute(**args):
+                        output = await runner.execute(tool_name, args)
+                        ok = not (tool_name == "bash" and not output.startswith("exit_code=0\n"))
+                        return json.dumps({"ok": ok, "output": output}, ensure_ascii=False)
+                    return execute
+                tools.append(StructuredTool.from_function(coroutine=adapter(name),
+                    name=name, description=function["description"],
+                    args_schema=function["parameters"], infer_schema=False))
+            model = client.model(configured_model)
+            backend = StateBackend()
+            # Deep Agents owns compaction and offloads evicted history to this
+            # invocation's private state, never to a shared workspace or store.
+            summarization = SummarizationMiddleware(model=model, backend=backend,
+                trigger=("tokens", max(512, budget // 8)), keep=("messages", 4),
+                summarizer=RunnableLambda(guard.summarize), trim_tokens_to_summarize=max(256, budget // 8))
+            graph = create_deep_agent(model=model, tools=tools, system_prompt=system,
+                backend=backend, subagents=[], middleware=[
+                    FilesystemMiddleware(backend=backend, tools=["read_file"],
+                        tool_token_limit_before_evict=None, human_message_token_limit_before_evict=None),
+                    summarization, guard])
             await emit("run_state", {"state": "running", "model": configured_model,
                                      "token_budget": token_limit})
-            for turn in range(turns):
-                self._fit_context(messages, budget - schema_size, protected_count)
-                prompt_reserve = estimate_tokens({"messages": messages, "tools": tools})
-                remaining = token_limit - usage["budget_tokens"] - prompt_reserve
-                if remaining <= 0:
-                    raise RuntimeError("Token budget exhausted before the next LLM request.")
-                response = await client.complete(messages, tools, emit,
-                                                 model=configured_model, max_tokens=remaining)
-                usage["calls"] += 1
-                message = response["message"]
-                turn_usage = completion_usage(response.get("usage"), messages, tools, message)
-                turn_usage["estimated"] |= bool(response.get("usage", {}).get("estimated"))
-                for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                    usage[key] += turn_usage[key]
-                usage["estimated"] |= turn_usage["estimated"]
-                usage["budget_tokens"] += max(prompt_reserve + turn_usage["completion_tokens"],
-                                               turn_usage["total_tokens"])
-                if usage["budget_tokens"] > token_limit:
-                    raise RuntimeError("Token budget exhausted by provider completion.")
-                finish_reason = response.get("finish_reason")
-                if finish_reason not in {None, "stop", "tool_calls", "function_call"}:
-                    raise ProviderError("LLM completion did not finish successfully (truncated or filtered).")
-                calls = message.get("tool_calls") or []
-                if finish_reason in {"tool_calls", "function_call"} and not calls:
-                    raise ProviderError("LLM requested tools without valid tool calls.")
-                if not calls:
-                    output = self._redact(message.get("content") or "")
-                    if self.context is not None and record_context and role == "executor" and task_id is None:
-                        await self.context.record(context_scope, text, output,
-                            metadata={**built_metadata, "run_id": run_id, "role": role,
-                                      "model": response.get("model", configured_model), "usage": usage.copy()})
-                    elif self.context is None and self.memory and role == "executor" and task_id is None:
-                        # Compatibility for direct legacy callers; ContextHub owns all new recording.
-                        await self.memory.remember_session(session_id, text + "\n" + output, scope=session_id)
-                    return {"ok": True, "output": output, "usage": usage,
-                            "artifacts": runner.artifacts.copy(), "run_id": run_id}
-                messages.append({"role": "assistant", "content": message.get("content"), "tool_calls": calls})
-                seen = set()
-                for call in calls:
-                    if not isinstance(call, dict) or not isinstance(call.get("id"), str) or call["id"] in seen:
-                        raise ProviderError("LLM returned invalid or duplicate tool call IDs.")
-                    seen.add(call["id"])
-                    function = call.get("function")
-                    if not isinstance(function, dict) or not isinstance(function.get("name"), str):
-                        raise ProviderError("LLM returned an invalid tool call.")
-                    name = function["name"]
-                    await emit("tool_call", {"name": name, "call_id": call["id"]})
-                    try:
-                        if name not in allowed:
-                            raise PermissionError("Tool is denied by policy or role.")
-                        decision = self.governance.decide(name, active_rule) if self.governance else Decision.allow
-                        if decision == Decision.deny:
-                            raise PermissionError("Tool is denied by governance.")
-                        args = json.loads(function.get("arguments") or "{}")
-                        if not isinstance(args, dict):
-                            raise ValueError("Tool arguments must be a JSON object.")
-                        # Shell approval is mandatory even if policy/governance says allow.
-                        if name == "bash" or name in active_rule.approval_tools or decision == Decision.approval:
-                            request = ApprovalRequest(session_id=session_id, task_id=task_id, run_id=run_id,
-                                summary=f"Allow {name} in workspace {runner.root}?",
-                                detail=self._redact(json.dumps(args, ensure_ascii=False)))
-                            try:
-                                approved = await self.approvals.request(request,
-                                    lambda: emit("approval_requested", asdict(request)))
-                            finally:
-                                await emit("approval_resolved", {"id": request.id, "decision": request.decision or "deny"})
-                            if not approved:
-                                raise PermissionError("Human approval denied or expired.")
-                        output = await runner.execute(name, args)
-                        ok = not (name == "bash" and not output.startswith("exit_code=0\n"))
-                    except (OSError, ValueError, TypeError, PermissionError, TimeoutError, OverflowError) as exc:
-                        # Local OS errors can include arguments. Never send exception strings to logs.
-                        output = (str(exc) if isinstance(exc, (ValueError, PermissionError))
-                                  else f"Tool failed ({type(exc).__name__}).")
-                        ok = False
-                    await emit("tool_result", {"name": name, "call_id": call["id"], "ok": ok})
-                    messages.append({"role": "tool", "tool_call_id": call["id"],
-                        "content": self._redact(bounded(json.dumps({"ok": ok, "output": output}, ensure_ascii=False), max(128, budget // 8)))})
-            raise RuntimeError(f"Agent loop reached the maximum of {turns} turns without a final answer.")
+            # Traces contain prompts and private recall; explicit opt-in telemetry
+            # is outside this runtime's event contract and is disabled here.
+            with tracing_context(enabled=False):
+                state = await graph.ainvoke({"messages": [*history, HumanMessage(content=text)]},
+                    config={"recursion_limit": turns * 8 + 16})
+            final = state["messages"][-1]
+            if final.type != "ai" or final.tool_calls:
+                raise ProviderError("Agent graph did not produce a final answer.")
+            output = self._redact(final.text)
+            if self.context is not None and record_context and role == "executor" and task_id is None:
+                await self.context.record(context_scope, text, output,
+                    metadata={**built_metadata, "run_id": run_id, "role": role,
+                              "model": guard.last_model, "usage": usage.copy()})
+            elif self.context is None and self.memory and role == "executor" and task_id is None:
+                await self.memory.remember_session(session_id, text + "\n" + output, scope=session_id)
+            return {"ok": True, "output": output, "usage": usage,
+                    "artifacts": runner.artifacts.copy(), "run_id": run_id}
 
         operation = asyncio.create_task(work())
         self._active.add(operation)
@@ -310,16 +282,3 @@ class RuntimeEngine:
                              if name in {"count", "chars", "tokens"} and isinstance(count, int)}
         return safe
 
-    @staticmethod
-    def _fit_context(messages: list[dict], budget: int, protected_count: int = 2) -> None:
-        def size():
-            return len(json.dumps(messages, ensure_ascii=False))
-        # Drop whole old assistant/tool exchanges, retaining the request and the
-        # most recent exchange. Never leave dangling tool_call_id references.
-        while size() > budget and len(messages) > protected_count:
-            next_assistant = next((i for i in range(protected_count + 1, len(messages)) if messages[i]["role"] == "assistant"), None)
-            if next_assistant is None:
-                break
-            del messages[protected_count:next_assistant]
-        if size() > budget:
-            raise RuntimeError("Context budget exceeded. Shorten the request or increase llm.max_context_chars.")

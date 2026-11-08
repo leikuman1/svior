@@ -1,7 +1,10 @@
-"""Phase-03 orchestration tests: queue, workers, leases, pipeline, artifacts,
-reviewer fail-closed, cancellation, takeover, recovery, worktree.
+"""Orchestration tests: queue, workers, pipeline, artifacts, reviewer
+fail-closed, cancellation, takeover, recovery, worktree.
 
-All tests use an injected fake executor — no provider/network involved.
+The workflow is a real LangGraph StateGraph; all tests use an injected fake
+executor and a real temporary checkpoint database — no provider/network.
+Framework-specific behavior (checkpoint threads, replay safety, legacy
+migration) lives in test_framework_orchestration.py.
 """
 from __future__ import annotations
 
@@ -10,25 +13,25 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
+import svior.orchestration.orchestrator as orchestrator_module
 from svior.bus import EventBus
 from svior.orchestration import Orchestrator
-from svior.orchestration.lease import LeaseManager
-from svior.orchestration.reviewer import parse_verdict
 from svior.storage import Storage
 from svior.types import (
     Artifact,
     EventKind,
-    Run,
     RunState,
     Task,
     TaskState,
     sha256_file,
 )
+from svior.orchestration.reviewer import parse_verdict
 
 
 async def eventually(pred, timeout: float = 8.0) -> bool:
@@ -161,30 +164,6 @@ class TestVerdictParsing:
     def test_fenced_json(self):
         v = parse_verdict('analysis...\n```json\n{"verdict": "accept", "reason": "r"}\n```')
         assert v["verdict"] == "accept"
-
-
-# ---------------------------------------------------------------------------
-# lease manager
-# ---------------------------------------------------------------------------
-
-
-class TestLeases:
-    async def test_acquire_renew_release_expire(self, tmp_path):
-        s = Storage(tmp_path / "lease.db")
-        await s.init()
-        lm = LeaseManager(s, ttl=0.05, heartbeat=10)
-        assert await lm.acquire("t1", "w1") is not None
-        assert await lm.acquire("t1", "w2") is None  # held
-        assert await lm.renew("t1", "w1") is True   # TTL extended
-        assert await lm.acquire("t1", "w2") is None  # still held after renew
-        assert await lm.renew("t1", "w2") is False  # wrong owner
-        await asyncio.sleep(0.08)  # TTL lapses
-        assert await lm.acquire("t1", "w2") is not None  # expired steal
-        await lm.release("t1", "w2")
-        assert await lm.acquire("t1", "w1") is not None  # released
-        await lm.force_release("t1")
-        assert await lm.acquire("t1", "w9") is not None
-        await s.close()
 
 
 # ---------------------------------------------------------------------------
@@ -408,9 +387,8 @@ class TestQueue:
         release.set()
 
     async def test_rework_requeue_not_lost_with_two_workers(self, env):
-        # Regression: rework used to be enqueued while the lease was still
-        # held; with workers=2 the other worker popped the entry, failed the
-        # lease CAS and the task stayed queued forever.
+        # Regression: the rework cycle must reach the second attempt even
+        # when another worker is free while the first finishes its attempt.
         ex = FakeExecutor(artifacts=["out/result.txt"], artifact_writer=write_result)
         n = {"i": 0}
         orig = FakeExecutor.__call__
@@ -612,20 +590,21 @@ class TestRecovery:
         orch = await make_orch(env, ex)
         assert await eventually(state_is(storage, t.id, TaskState.accepted))
 
-    async def test_recovery_respects_valid_lease(self, env):
-        # a *live* process holding a valid (non-expired) lease must not be
-        # stolen by startup recovery.
+    async def test_interrupted_role_running_record_requires_takeover(self, env):
+        # A durable stage record left mid-run (crash during a role) escalates
+        # to takeover even though the workflow checkpoint could resume it.
         storage = env["storage"]
-        t = Task(title="other-process", goal="g")
+        t = Task(title="mid-role", goal="g")
         t.transition(TaskState.executing)
         await storage.upsert_task(t)
-        lm = LeaseManager(storage, ttl=60)
-        assert await lm.acquire(t.id, "other-process") is not None
+        records = {"version": 2, "seq": 1, "attempt": 0, "runs": {}, "stages": {
+            "0:executor": {"role": "executor", "attempt": 0, "generation": 1,
+                           "run_id": "", "status": "running", "started_at": time.time(),
+                           "owner": "orch-old"}}}
+        await storage.kv_set("orch:stages:" + t.id, json.dumps(records))
         ex = FakeExecutor()
         orch = await make_orch(env, ex)
-        await asyncio.sleep(0.3)
-        got = await storage.get_task(t.id)
-        assert got.state == TaskState.executing  # untouched
+        assert await eventually(state_is(storage, t.id, TaskState.takeover))
         assert ex.calls == []
 
 
@@ -735,98 +714,72 @@ class TestContracts:
         tasks = await env["storage"].list_tasks(states=[TaskState.accepted])
         assert any(t.id == t1.id for t in tasks)
 
+    async def test_deprecated_lease_kwargs_accepted(self, env):
+        orch = Orchestrator(env["storage"], env["bus"], FakeExecutor(),
+                            workspace_root=env["tmp"] / "root",
+                            lease_ttl=0.5, heartbeat=0.1)
+        assert not hasattr(orch, "leases")
+
 
 class TestDurableStages:
-    async def test_one_role_per_dequeue_and_progress_before_successor(self, env):
+    async def test_stage_records_and_details_projection(self, env):
         ex = FakeExecutor(artifacts=["out/result.txt"], artifact_writer=write_result)
-        orch = Orchestrator(env["storage"], env["bus"], ex,
-                            workspace_root=env["tmp"] / "root", workers=2)
-        env["orch"] = orch
-        original = orch._run_stage
-        dequeues = []
-
-        async def tracked(task_id, generation, phase, owner):
-            before = len(ex.calls)
-            if phase != "planner":
-                previous = "planner" if phase == "executor" else "executor"
-                events = await env["storage"].recent_events(task_id=task_id)
-                assert any(e.payload.get("action") == previous + ".completed"
-                           for e in events)
-            await original(task_id, generation, phase, owner)
-            dequeues.append((phase, len(ex.calls) - before))
-
-        orch._run_stage = tracked
-        await orch.start()
+        orch = await make_orch(env, ex)
         task = await orch.submit("write it")
         assert await eventually(state_is(env["storage"], task.id, TaskState.accepted))
-        assert dequeues == [("planner", 1), ("executor", 1), ("reviewer", 1)]
         details = await orch.task_details(task.id)
         assert [s["role"] for s in details["stages"]] == ["planner", "executor", "reviewer"]
         assert all(s["status"] == "completed" for s in details["stages"])
         assert details["stages"][0]["plan"]["steps"] == ["step one", "step two"]
         assert details["stages"][1]["evidence"][0]["sha256"]
         assert details["stages"][2]["usage"] == {"output_tokens": 3}
+        assert len(details["runs"]) == 1
+        assert details["runs"][0]["token_usage"] == {"input_tokens": 30, "output_tokens": 8}
         assert await env["storage"].recent_receipts() == []
         events = await env["storage"].recent_events(task_id=task.id)
         assert not any(e.kind in (EventKind.message_out, EventKind.delivery) for e in events)
 
-    @pytest.mark.parametrize("boundary", ["planner", "executor", "reviewer"])
-    async def test_completed_stage_survives_restart_without_replay(self, env, boundary):
+    async def test_events_persist_when_bus_drops(self, env):
+        # The bus is only a notification transport: the storage event log is
+        # the source of truth and stays complete when it drops everything.
         ex = FakeExecutor(artifacts=["out/result.txt"], artifact_writer=write_result)
-        orch = Orchestrator(env["storage"], env["bus"], ex,
-                            workspace_root=env["tmp"] / "root", workers=1)
-        env["orch"] = orch
-        boundary_saved = asyncio.Event()
-        advance = orch._advance
 
-        async def hold_advance(task, state):
-            if state["phase"] == boundary:
-                boundary_saved.set()
-                return
-            await advance(task, state)
+        async def drop(event):
+            pass
 
-        orch._advance = hold_advance
-        await orch.start()
+        env["bus"].publish = drop
+        orch = await make_orch(env, ex)
         task = await orch.submit("write it")
-        assert await eventually(_is_set(boundary_saved))
+        assert await eventually(state_is(env["storage"], task.id, TaskState.accepted))
+        events = await env["storage"].recent_events(task_id=task.id)
+        kinds = {e.kind for e in events}
+        assert {EventKind.task_created, EventKind.task_state,
+                EventKind.artifacts} <= kinds
+
+    async def test_completed_stage_survives_restart_without_replay(self, env):
+        # Crash right after the planner checkpoint: restart resumes at the
+        # pending node and the completed role is never re-invoked.
+        ex = FakeExecutor(artifacts=["out/result.txt"], artifact_writer=write_result)
+        orch = await make_orch(env, ex, workers=1)
+        original = orch._stream_graph
+
+        async def crash_after_first_node(task_id, payload, config):
+            async for chunk in orch._graph.astream(
+                    payload, config, stream_mode="updates"):
+                return  # simulate process death after the first checkpoint
+
+        orch._stream_graph = crash_after_first_node
+        task = await orch.submit("write it")
+        assert await eventually(state_is(env["storage"], task.id, TaskState.planned))
         before = [c["role"] for c in ex.calls]
+        assert before == ["planner"]
         await orch.stop()
         fresh = await make_orch(env, ex, workers=2)
         assert await eventually(state_is(env["storage"], task.id, TaskState.accepted))
         assert [c["role"] for c in ex.calls] == ["planner", "executor", "reviewer"]
-        assert before[-1] == boundary
         details = await fresh.task_details(task.id)
         assert len(details["runs"]) == 1
         assert details["runs"][0]["token_usage"] == {"input_tokens": 30, "output_tokens": 8}
-
-    async def test_pending_outbox_and_dropped_bus_reconciled(self, env):
-        ex = FakeExecutor(artifacts=["out/result.txt"], artifact_writer=write_result)
-        # Simulate a bus which drops every notification, including scheduler wakes.
-        async def drop(event):
-            pass
-        env["bus"].publish = drop
-        orch = Orchestrator(env["storage"], env["bus"], ex,
-                            workspace_root=env["tmp"] / "root")
-        env["orch"] = orch
-        original = orch._flush_outbox
-        saved = asyncio.Event()
-
-        async def postpone(task, state):
-            if state.get("outbox", {}).get("action") == "executor.completed":
-                saved.set()
-                raise RuntimeError("simulated event log outage before publish")
-            await original(task, state)
-
-        orch._flush_outbox = postpone
-        await orch.start()
-        task = await orch.submit("write it")
-        assert await eventually(_is_set(saved))
-        await orch.stop()
-        await make_orch(env, ex)
-        assert await eventually(state_is(env["storage"], task.id, TaskState.accepted))
-        assert [c["role"] for c in ex.calls] == ["planner", "executor", "reviewer"]
-        events = await env["storage"].recent_events(task_id=task.id)
-        assert any(e.payload.get("action") == "executor.completed" for e in events)
 
     async def test_recovery_refills_small_queue_and_ignores_terminal_history(self, env):
         storage = env["storage"]
@@ -843,28 +796,17 @@ class TestDurableStages:
         assert await eventually(lambda: _all_terminal(storage, pending, TaskState.accepted), 15)
         assert len(ex.calls) == len(pending) * 3
 
-    async def test_expired_foreign_lease_is_revisited_without_restart(self, env):
-        task = Task(goal="ambiguous", state=TaskState.executing)
-        await env["storage"].upsert_task(task)
-        leases = LeaseManager(env["storage"], ttl=0.15)
-        await leases.acquire(task.id, "old-process")
-        ex = FakeExecutor()
-        await make_orch(env, ex)
-        assert await eventually(state_is(env["storage"], task.id, TaskState.takeover))
-        assert ex.calls == []
-
-    async def test_cancel_while_artifacts_are_checked_never_runs_reviewer(self, env, monkeypatch):
-        import threading
-        import svior.orchestration.orchestrator as module
+    async def test_cancel_while_artifacts_are_checked_never_runs_reviewer(
+            self, env, monkeypatch):
         entered, released = threading.Event(), threading.Event()
-        validate = module.validate_all
+        validate = orchestrator_module.validate_all
 
         def slow_validate(*args):
             entered.set()
             released.wait(3)
             return validate(*args)
 
-        monkeypatch.setattr(module, "validate_all", slow_validate)
+        monkeypatch.setattr(orchestrator_module, "validate_all", slow_validate)
         ex = FakeExecutor(artifacts=["out/result.txt"], artifact_writer=write_result)
         orch = await make_orch(env, ex)
         task = await orch.submit("write it")
@@ -878,39 +820,23 @@ class TestDurableStages:
         assert [c["role"] for c in ex.calls] == ["planner", "executor"]
         assert (await env["storage"].list_runs(task.id))[0].state == RunState.cancelled
 
-    async def test_lease_loss_after_external_effect_requires_takeover(self, env):
-        ex = FakeExecutor()
-        async def execute(**kwargs):
-            if kwargs["role"] == "executor":
-                write_result(Path(kwargs["workspace"]))
-                # The completion guard must notice before the first heartbeat.
-                await env["storage"].kv_set("orch:lease:" + kwargs["task_id"],
-                    json.dumps({"worker": "other", "expires": time.time() - 1}))
-                return {"ok": True, "output": "effect happened", "usage": {}}
-            return await ex(**{k: v for k, v in kwargs.items() if k != "run_id"})
-        orch = await make_orch(env, execute)
-        task = await orch.submit("write it")
-        assert await eventually(state_is(env["storage"], task.id, TaskState.takeover))
-        details = await orch.task_details(task.id)
-        assert details["stages"][-1]["status"] == "interrupted"
-        assert (Path(task.workspace) / "out" / "result.txt").exists()
-        assert not any(c["role"] == "reviewer" for c in ex.calls)
-
-    async def test_short_ttl_is_renewed_and_run_id_is_forwarded(self, env):
+    async def test_run_id_forwarded_to_every_role(self, env):
         ex = FakeExecutor(artifacts=["out/result.txt"], artifact_writer=write_result)
         seen = []
+
         async def execute(*, run_id, **kwargs):
             seen.append(run_id)
-            await asyncio.sleep(0.08)
             return await ex(**kwargs)
-        orch = await make_orch(env, execute, lease_ttl=0.06, heartbeat=20)
+
+        orch = await make_orch(env, execute)
         task = await orch.submit("write it")
         assert await eventually(state_is(env["storage"], task.id, TaskState.accepted))
         runs = await env["storage"].list_runs(task.id)
-        assert seen == [runs[0].id] * 3
+        assert seen == [runs[0].id] * 3  # one Run per attempt, shared by roles
 
     @pytest.mark.parametrize("write_file", [False, True])
-    async def test_expected_artifacts_enforced_when_roles_do_not_declare_them(self, env, write_file):
+    async def test_expected_artifacts_enforced_when_roles_do_not_declare_them(
+            self, env, write_file):
         ex = FakeExecutor(planner_output='{"steps": ["do it"], "artifacts": []}',
                           artifact_writer=write_result if write_file else None)
         orch = await make_orch(env, ex, max_rework=0)
@@ -923,18 +849,19 @@ class TestDurableStages:
         assert execution["evidence"][0]["path"] == "out/result.txt"
         assert execution["evidence"][0]["exists"] == write_file
 
-    async def test_terminal_projection_event_survives_crash_after_task_write(self, env):
+    async def test_terminal_projection_event_survives_emit_crash(self, env):
         orch = Orchestrator(env["storage"], env["bus"], FakeExecutor(),
                             workspace_root=env["tmp"] / "root")
         task = await orch.submit("never execute")
         emit = orch._emit
+
         async def fail_terminal(kind, payload, *args, **kwargs):
             if kind == EventKind.task_state and payload.get("to") == "cancelled":
                 raise RuntimeError("crash after terminal task upsert")
             await emit(kind, payload, *args, **kwargs)
+
         orch._emit = fail_terminal
-        with pytest.raises(RuntimeError):
-            await orch.cancel(task.id)
+        assert await orch.cancel(task.id) is True
         assert (await env["storage"].get_task(task.id)).state == TaskState.cancelled
         ex = FakeExecutor()
         await make_orch(env, ex)
@@ -944,61 +871,33 @@ class TestDurableStages:
         assert any(e.payload.get("component") == "dispatch" for e in events)
         assert ex.calls == []
 
-    async def test_cancel_pending_rework_preserves_durable_attempt(self, env):
+    async def test_cancel_preserves_durable_attempt(self, env):
         orch = Orchestrator(env["storage"], env["bus"], FakeExecutor(),
                             workspace_root=env["tmp"] / "root")
         task = await orch.submit("pending rework")
-        state = await orch._load(task.id)
-        state.update(attempt=1, generation=1)
-        await orch._save(task.id, state)
+        stored = await env["storage"].get_task(task.id)
+        stored.attempts = 1  # simulate a durably projected rework attempt
+        await env["storage"].upsert_task(stored)
         assert await orch.cancel(task.id)
         assert (await env["storage"].get_task(task.id)).attempts == 1
 
-    async def test_release_storage_exception_does_not_kill_or_strand_worker(self, env):
+    async def test_projection_failure_does_not_kill_or_strand_worker(self, env):
         ex = FakeExecutor(artifacts=["out/result.txt"], artifact_writer=write_result)
         orch = Orchestrator(env["storage"], env["bus"], ex,
-                            workspace_root=env["tmp"] / "root", workers=1,
-                            lease_ttl=0.06)
+                            workspace_root=env["tmp"] / "root", workers=1)
         env["orch"] = orch
-        release = orch.leases.release
-        failed = False
-        async def flaky_release(*args):
-            nonlocal failed
-            if not failed:
-                failed = True
-                raise RuntimeError("transient storage failure")
-            await release(*args)
-        orch.leases.release = flaky_release
+        emit = orch._emit
+        failed = {"n": False}
+
+        async def flaky_emit(kind, payload, *args, **kwargs):
+            if kind == EventKind.artifacts and not failed["n"]:
+                failed["n"] = True
+                raise RuntimeError("transient event log failure")
+            await emit(kind, payload, *args, **kwargs)
+
+        orch._emit = flaky_emit
         await orch.start()
         task = await orch.submit("write it")
         assert await eventually(state_is(env["storage"], task.id, TaskState.accepted))
         assert all(not worker.done() for worker in orch._workers)
         assert task.id not in orch._inflight
-
-    async def test_heartbeat_storage_exception_cancels_ambiguous_role(self, env):
-        started = asyncio.Event()
-        cancelled = asyncio.Event()
-        async def execute(**kwargs):
-            started.set()
-            try:
-                await asyncio.sleep(10)
-            finally:
-                cancelled.set()
-        orch = Orchestrator(env["storage"], env["bus"], execute,
-                            workspace_root=env["tmp"] / "root", lease_ttl=0.06)
-        env["orch"] = orch
-        async def broken_renew(*args):
-            raise RuntimeError("storage unavailable for heartbeat")
-        orch.leases.renew = broken_renew
-        await orch.start()
-        task = await orch.submit("ambiguous")
-        assert await eventually(_is_set(started))
-        assert await eventually(_is_set(cancelled))
-        assert await eventually(state_is(env["storage"], task.id, TaskState.takeover))
-
-    async def test_corrupt_lease_expiration_is_claimable(self, env):
-        await env["storage"].kv_set("orch:lease:bad", '{"worker":"old","expires":"broken"}')
-        leases = LeaseManager(env["storage"])
-        assert await leases.is_claimable("bad")
-        assert await leases.acquire("bad", "new")
-        assert await leases.owns("bad", "new")

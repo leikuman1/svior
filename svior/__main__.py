@@ -13,7 +13,11 @@ def main() -> int:
     parser.add_argument("--config", help="配置 JSON 路径")
     parser.add_argument("--headless", action="store_true", help="只启动后台运行时")
     parser.add_argument("--diagnose", action="store_true", help="检查安装和持久化后退出，不调用模型或 QQ")
+    parser.add_argument("--framework-smoke", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.framework_smoke:
+        from .diagnostics import framework_smoke
+        return asyncio.run(framework_smoke())
     if args.diagnose:
         return asyncio.run(_diagnose(args.config))
     if args.headless:
@@ -34,13 +38,20 @@ async def _diagnose(config_path):
     import sqlite3
     from .config import SviorConfig
     from .storage import Storage
+    from importlib.metadata import version
+    from deepagents import create_deep_agent
+    from langchain_openai import ChatOpenAI
+    from langgraph.graph import StateGraph
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+    frameworks = {name: version(name) for name in (
+        "deepagents", "langchain", "langchain-openai", "langgraph", "langgraph-checkpoint-sqlite")}
     config = SviorConfig.load(config_path)
     path = config.resolve_data_dir() / "svior.db"
     storage = Storage(path)
     await storage.init()
     await storage.close()
     print(json.dumps({"app": "svior", "python": platform.python_version(), "sqlite": sqlite3.sqlite_version,
-                      "storage": "ok", "database": str(path.resolve()),
+                      "storage": "ok", "database": str(path.resolve()), "frameworks": frameworks,
                       "api_key_configured": bool(config.llm.resolve_key()),
                       "napcat_enabled": config.napcat.enabled}, ensure_ascii=False, indent=2))
     return 0

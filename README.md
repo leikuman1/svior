@@ -21,7 +21,7 @@ uv run svior
 - 个性化上下文：对话按会话持久保存，后续请求自动恢复最近历史；常驻偏好始终注入，不依赖查询相似度；用户显式说出的偏好/事实会自动沉淀为记忆（带出处），支持"忘记/更正"指令。
 - 语义记忆：默认启用 OpenAI 兼容 embedding 接口（可配独立地址与 `SVIOR_EMBED_API_KEY`），无凭据时自动回退词法检索；向量维度稳定校验、超时与并发有界。
 - 多模型角色：规划 / 执行 / 验收各自可配模型与端点；会话/身份规则可覆盖模型、轮数、Token 预算与知识来源范围；截断或被过滤的模型输出按失败处理。
-- 事件驱动编排：规划→执行→验收按阶段持久化，事件驱动推进，崩溃后按持久状态恢复而非重放副作用；任务明细（阶段、证据、用量）可查询；验收后的产物保留，worktree 不再删除输出。
+- 事件驱动编排：基于 Deep Agents 与 LangGraph 真实框架执行——Deep Agents 承接模型→工具→模型循环与摘要压缩，LangGraph 表达规划→执行→验收→有限返工的持久化工作流；崩溃后按持久阶段记录恢复而非重放副作用；任务明细（阶段、证据、用量）可查询；验收后产物保留，worktree 不再删除输出。
 - 有界自主探索：默认关闭。本地开启章程后按间隔生成提案（问题/假设/实验/验收标准），经人工批准才执行；每日任务数限制、Token 预留及请求预算限制，探索角色只读规划、受限工具、限时。
 - 细粒度治理：工具允许 / 拒绝 / 审批、群 / 用户 / 会话规则、速率限制、模型与知识范围策略；QQ 审批只允许管理员私聊处理本会话请求，且不再被正在执行的同会话任务阻塞。
 - 可靠投递：任务完成通知持久化对账，发送失败自动重试；事件先落库再分发，订阅者溢出不再影响持久化与关停。
@@ -66,7 +66,7 @@ uv run svior --diagnose
 powershell -ExecutionPolicy Bypass -File scripts/build.ps1
 ```
 
-常规构建结果为 `dist/svior.exe`。本次中枢升级包位于 `dist/hub/svior.exe`（旧根目录 exe 被运行中的旧实例占用，因此保留并另行输出新版）。这是未签名的本地应用；PyInstaller 单文件模式会在首次启动解压 Qt 依赖。同一个数据目录只允许一个实例运行，启动新版前请关闭使用该目录的旧版。
+常规构建结果为 `dist/svior.exe`。本次框架重构包位于 `dist/hub/svior.exe`（旧根目录 exe 被运行中的旧实例占用，因此保留并另行输出新版）。这是未签名的本地应用；PyInstaller 单文件模式会在首次启动解压 Qt 依赖。同一个数据目录只允许一个实例运行，启动新版前请关闭使用该目录的旧版。
 
 ```powershell
 uv run svior --headless --config path/to/svior.json
@@ -87,6 +87,7 @@ uv run svior --headless --config path/to/svior.json
 - [Phase 10 有界自主探索](docs/backend/phase-10-exploration.md)
 - [桌面中枢界面记录](docs/front/phase-03-personal-hub.md)
 - [Phase 11 中枢集成验证](docs/phases/phase-11-hub-integration.md)
+- [Phase 12 Deep Agents / LangGraph 框架重构](docs/phases/phase-12-framework-refactor.md)
 
 ## 当前范围
 

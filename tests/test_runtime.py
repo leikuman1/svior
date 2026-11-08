@@ -17,8 +17,9 @@ from svior.types import Decision, EventKind
 
 
 def completion(content="done", calls=None, usage=None):
-    return {"choices": [{"message": {"role": "assistant", "content": content,
-                                        "tool_calls": calls or []}}],
+    return {"id": "chat-test", "object": "chat.completion", "created": 0, "model": "test-model",
+            "choices": [{"index": 0, "finish_reason": "tool_calls" if calls else "stop",
+                         "message": {"role": "assistant", "content": content, "tool_calls": calls or []}}],
             "usage": usage or {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13}}
 
 
@@ -501,8 +502,8 @@ async def test_quota_reserves_prompt_and_cumulative_turns(runtime, tmp_path, quo
     def handler(request):
         nonlocal accounted
         body = json.loads(request.content)
-        prompt = estimate_tokens({"messages": body["messages"], "tools": body["tools"]})
-        assert accounted + prompt + body["max_tokens"] <= 1800
+        prompt = estimate_tokens({"messages": body["messages"], "tools": body.get("tools", [])})
+        assert accounted + prompt + body["max_completion_tokens"] <= 1800
         requests.append(body)
         response = completion(None, [tool("read", {"path": "missing"})],
                               usage={"prompt_tokens": prompt, "completion_tokens": 40,

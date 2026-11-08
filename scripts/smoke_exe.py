@@ -1,11 +1,12 @@
 """One-command frozen-exe Windows desktop smoke.
 
 Runs the PyInstaller bundle offscreen with an isolated config:
-- verifies the frozen Python bundle has the desktop/runtime modules
+- verifies the frozen bundle imports the frameworks at their locked versions
+- drives a mocked planner/executor/reviewer cycle through --framework-smoke
 - launches the real QWidget UI for 8 seconds
 - forcibly stops the PyInstaller process tree and checks database creation
-This verifies frozen startup only; it does not verify graceful GUI shutdown.
-No model key, LLM request, or QQ connection is required.
+This verifies frozen startup and framework wiring only; graceful GUI shutdown
+is out of scope. No real model key, LLM endpoint, or QQ connection is used.
 """
 from __future__ import annotations
 
@@ -16,10 +17,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = ROOT / "dist" / "svior.exe"
+FRAMEWORKS = ("deepagents", "langchain", "langchain-openai", "langgraph",
+              "langgraph-checkpoint-sqlite")
 
 
 def main() -> int:
@@ -41,14 +45,53 @@ def main() -> int:
         for name in list(env):
             if name.upper().endswith(("_API_KEY", "_API_TOKEN")):
                 env.pop(name, None)
+        # Prevent inherited tracing configuration from making the smoke contact a service.
+        env.update(LANGSMITH_TRACING="false", LANGCHAIN_TRACING_V2="false")
         diagnose = subprocess.run([str(EXE), "--diagnose", "--config", str(path)],
-                                  capture_output=True, text=True, env=env, timeout=90)
+                                  capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", env=env, timeout=90)
         if diagnose.returncode != 0:
             print(json.dumps({"ok": False, "stage": "diagnose",
                               "stdout": diagnose.stdout[-1000:], "stderr": diagnose.stderr[-1000:]}))
             return 1
+        try:
+            report = json.loads(diagnose.stdout)
+            locked = tomllib.loads((ROOT / "uv.lock").read_text("utf-8"))
+            expected = {p["name"]: p["version"] for p in locked["package"]
+                        if p["name"] in FRAMEWORKS}
+            actual = report["frameworks"]
+            if (set(expected) != set(FRAMEWORKS)
+                    or any(actual.get(name) != version for name, version in expected.items())
+                    or report.get("storage") != "ok"):
+                print(json.dumps({"ok": False, "stage": "frameworks",
+                                  "expected": expected, "actual": actual,
+                                  "storage": report.get("storage")}))
+                return 1
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            print(json.dumps({"ok": False, "stage": "diagnose-output", "error": str(exc),
+                              "stdout": diagnose.stdout[-1000:]}))
+            return 1
+        framework = subprocess.run([str(EXE), "--framework-smoke"], capture_output=True,
+                                   text=True, encoding="utf-8", errors="replace",
+                                   env=env, timeout=90)
+        try:
+            framework_report = json.loads(framework.stdout)
+            framework_ok = (framework.returncode == 0
+                            and framework_report.get("ok") is True
+                            and framework_report.get("framework_task") == "accepted"
+                            and framework_report.get("artifact_verified") is True)
+        except (AttributeError, ValueError):
+            framework_report = None
+            framework_ok = False
+        if not framework_ok:
+            print(json.dumps({"ok": False, "stage": "framework-runtime",
+                              "report": framework_report, "code": framework.returncode,
+                              "stdout": framework.stdout[-1000:],
+                              "stderr": framework.stderr[-1000:]}))
+            return 1
         proc = subprocess.Popen([str(EXE), "--config", str(path)], env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                encoding="utf-8", errors="replace")
         try:
             time.sleep(8)
             if proc.poll() is not None:
@@ -64,7 +107,8 @@ def main() -> int:
             out, err = proc.communicate(timeout=30)
             db = home / "data" / "svior.db"
             ok = db.is_file() and db.stat().st_size > 0
-            print(json.dumps({"ok": ok, "diagnose": json.loads(diagnose.stdout),
+            print(json.dumps({"ok": ok, "diagnose": report,
+                              "framework_runtime": framework_report,
                               "gui_launched": True, "database": str(db),
                               "exit_code": proc.returncode,
                               "stderr": err[-600:]}, ensure_ascii=False))

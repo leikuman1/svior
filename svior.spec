@@ -1,16 +1,40 @@
 # Build on Windows: uv run pyinstaller --noconfirm svior.spec
 from pathlib import Path
+import sys
+import sysconfig
+
+from PyInstaller.utils.hooks import copy_metadata
 
 root = Path(SPECPATH)
+# Pin CPython's own OpenSSL DLLs: a polluted PATH (e.g. Git's mingw64 during a
+# Git-Bash build) otherwise shadows them and _ssl.pyd fails to load frozen.
+_dlls = Path(sysconfig.get_config_var('DLLs_dir') or (Path(sys.base_prefix) / 'DLLs'))
+_ssl_dlls = [(str(p), '.') for pattern in ('libcrypto-*.dll', 'libssl-*.dll')
+             for p in sorted(_dlls.glob(pattern))]
+# Diagnose and the framework's version/profile discovery use distribution metadata.
+# Keep this explicit: recursive collection would include unused provider extras.
+datas = [(str(root / 'assets' / 'image' / 'background.png'), 'assets/image')]
+for distribution in (
+    'deepagents', 'langchain', 'langchain-core', 'langchain-openai',
+    'langgraph', 'langgraph-checkpoint', 'langgraph-checkpoint-sqlite',
+    'langgraph-prebuilt', 'langgraph-sdk', 'langsmith', 'urllib3',
+):
+    datas += copy_metadata(distribution)
+
 a = Analysis(
     [str(root / 'main.py')],
     pathex=[str(root)],
-    binaries=[],
-    datas=[(str(root / 'assets' / 'image' / 'background.png'), 'assets/image')],
+    binaries=_ssl_dlls,
+    datas=datas,
     hiddenimports=['svior.desktop', 'svior.runtime', 'svior.orchestration', 'svior.channels',
-                   'svior.memory', 'svior.governance', 'websockets.asyncio.client'],
+                   'svior.memory', 'svior.governance', 'websockets.asyncio.client',
+                   # tiktoken discovers this namespace plugin with pkgutil/importlib.
+                   'tiktoken_ext.openai_public', 'langgraph.checkpoint.sqlite.aio'],
     hookspath=[], hooksconfig={}, runtime_hooks=[],
-    excludes=['PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets', 'tkinter', 'pytest'],
+    # The hosted-model runtime does not use local ML stacks or data-science extras.
+    excludes=['PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets', 'tkinter', 'pytest',
+              'torch', 'tensorflow', 'transformers', 'sentence_transformers',
+              'numpy', 'pandas', 'scipy', 'sklearn', 'matplotlib'],
     noarchive=False,
 )
 pyz = PYZ(a.pure)
