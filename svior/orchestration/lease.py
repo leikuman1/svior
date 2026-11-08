@@ -10,6 +10,7 @@ renew fails the lease was stolen and the run must abort.
 from __future__ import annotations
 
 import json
+import math
 import time
 from typing import Optional
 
@@ -22,7 +23,7 @@ class LeaseManager:
     def __init__(self, storage: Storage, ttl: float = 60.0, heartbeat: float = 20.0):
         self.storage = storage
         self.ttl = max(ttl, 0.01)
-        self.heartbeat_interval = max(heartbeat, 0.5)
+        self.heartbeat_interval = max(0.001, min(heartbeat, self.ttl / 3))
 
     @staticmethod
     def key(task_id: str) -> str:
@@ -44,7 +45,11 @@ class LeaseManager:
             return True
         if data.get("released"):
             return True
-        return float(data.get("expires", 0)) < now_ts
+        try:
+            expires = float(data.get("expires", 0))
+            return not math.isfinite(expires) or expires <= now_ts
+        except (TypeError, ValueError):
+            return True
 
     async def acquire(self, task_id: str, worker: str) -> Optional[dict]:
         """Atomically claim the task lease. Returns the lease record or None."""
@@ -66,10 +71,21 @@ class LeaseManager:
             data = json.loads(current) if current else None
         except ValueError:
             data = None
-        if not isinstance(data, dict) or data.get("worker") != worker:
+        if (not isinstance(data, dict) or data.get("worker") != worker
+                or self._claimable(current, time.time())):
             return False
         new_value = self._encode(worker, time.time() + self.ttl)
         return await self.storage.kv_compare_set(key, current, new_value)
+
+    async def owns(self, task_id: str, worker: str) -> bool:
+        """Validate ownership and TTL immediately before committing stage results."""
+        current = await self.storage.kv_get(self.key(task_id))
+        try:
+            data = json.loads(current) if current else None
+        except ValueError:
+            return False
+        return (isinstance(data, dict) and data.get("worker") == worker
+                and not self._claimable(current, time.time()))
 
     async def release(self, task_id: str, worker: str) -> None:
         """Release the lease if (and only if) we still own it."""

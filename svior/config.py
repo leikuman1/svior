@@ -40,6 +40,53 @@ class LLMConfig:
 
 
 @dataclass
+class EmbeddingConfig:
+    enabled: bool = True
+    base_url: str = ""  # empty inherits llm.base_url
+    api_key: str = ""   # empty inherits llm key; SVIOR_EMBED_API_KEY overrides
+    model: str = "embedding-3"
+    request_timeout: float = 10.0
+    max_input_chars: int = 8000
+    concurrency: int = 2
+
+
+@dataclass
+class ContextConfig:
+    recent_turns: int = 12
+    history_chars: int = 12000
+    resident_chars: int = 4000
+    recall_chars: int = 6000
+    consolidate: bool = True
+
+
+@dataclass
+class IdentityConfig:
+    name: str = "svior"
+    persona: str = "你是用户的个人智能体中枢。保持长期协作，尊重用户偏好，以可核验成果推进目标。"
+    owner_id: str = "owner"
+
+
+@dataclass
+class ExplorationConfig:
+    enabled: bool = False  # user enables a standing exploration charter locally
+    goal: str = ""
+    interval_seconds: float = 3600.0
+    max_tasks_per_day: int = 3
+    max_tokens_per_day: int = 20000
+    max_task_seconds: float = 600.0
+    max_turns: int = 8
+    allowed_tools: list[str] = field(default_factory=lambda: ["read", "glob", "grep", "write", "edit"])
+
+
+@dataclass
+class AgentProfile:
+    model: str = ""  # empty inherits primary model
+    base_url: str = ""
+    api_key: str = ""
+    max_turns: int = 24
+
+
+@dataclass
 class NapcatConfig:
     enabled: bool = False
     ws_url: str = "ws://127.0.0.1:3001"   # napcat forward-ws server
@@ -70,6 +117,10 @@ class PolicyRule:
     max_reply_chars: int = 2000
     rate_per_minute: int = 12            # inbound msgs per chat
     allow_task_spawn: bool = True
+    allow_exploration: bool = False
+    model: str = ""  # optional model override per identity
+    max_tokens: int = 32000
+    knowledge_scopes: list[str] = field(default_factory=list)  # explicit extra sources
 
 
 @dataclass
@@ -96,6 +147,13 @@ class GovernanceConfig:
 @dataclass
 class SviorConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
+    embedding: EmbeddingConfig = field(default_factory=EmbeddingConfig)
+    context: ContextConfig = field(default_factory=ContextConfig)
+    identity: IdentityConfig = field(default_factory=IdentityConfig)
+    exploration: ExplorationConfig = field(default_factory=ExplorationConfig)
+    planner: AgentProfile = field(default_factory=AgentProfile)
+    executor: AgentProfile = field(default_factory=AgentProfile)
+    reviewer: AgentProfile = field(default_factory=AgentProfile)
     napcat: NapcatConfig = field(default_factory=NapcatConfig)
     governance: GovernanceConfig = field(default_factory=GovernanceConfig)
     data_dir: str = "data"               # db, workspaces, logs

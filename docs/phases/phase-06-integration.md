@@ -18,14 +18,14 @@ sviorApp（svior/app.py）把各阶段模块组装为单一应用：
 - 执行器产物记录为绝对路径，与编排器的相对路径校验冲突；工具运行时改输出相对路径。
 - 保存配置非原子；改为临时文件 + replace。
 - 三个编排测试自身缺陷：asyncio.wait 传裸协程（Python 3.11 禁止）、flaky 包装器漏记调用、两个用例未按 fail-closed 语义提供产物文件；逐一修正。
-- worktree 清理未处理脏工作树；加入 force 移除与 prune 兜底。
+- 当时曾以 force 移除处理脏 worktree；Phase 09 已纠正为保留有改动或包含产物的工作树，避免删除交付文件。
 - CJK 全文检索回退：FTS5 分词对中文整句分词效果差，增加 LIKE 字面子串回退。
 
 ## 验证
 
 - 全量测试：`138 passed, 1 skipped`（跳过项为 Windows 未授予符号链接创建权限的用例）。覆盖配置、总线、存储、运行时（含审批、降级、熔断）、编排（租约、返工、取消、接管、worktree）、记忆与治理、通道（本地 + 模拟 OneBot 服务器 35 项）、桌面（离屏交互 6 项）、应用集成（含模拟 OpenAI 兼容服务的完整任务链路与投递回执）。
 - 桌面：Qt 离屏渲染四页截图、真实门面记忆增删查、优雅关闭（scripts/smoke_desktop.py）。页面切换耗时为离屏测量值（最大 ~8ms），不代表真机性能结论。
-- 打包：PyInstaller onedir 构建成功（dist/svior.exe，约 54MB 一体文件），`--diagnose` 校验冻结环境 Python/SQLite/存储；`scripts/smoke_exe.py` 以隔离配置启动冻结 GUI。
+- 打包：PyInstaller onefile 构建成功（dist/svior.exe，约 54MB 一体文件），`--diagnose` 校验冻结环境 Python/SQLite/存储；`scripts/smoke_exe.py` 以隔离配置启动冻结 GUI。
 
 ## 边界（未验证项，如实记录）
 

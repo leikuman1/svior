@@ -74,7 +74,8 @@ class Governance:
         default = rules.get("default", PolicyRule())
         if remote:
             return replace(default, allowed_tools=["read", "glob", "grep"],
-                           approval_tools=[], allow_task_spawn=False)
+                           approval_tools=[], allow_task_spawn=False,
+                           allow_exploration=False, knowledge_scopes=[])
         return replace(default)
 
     def decide(self, tool_name: str, rule: PolicyRule) -> Decision:

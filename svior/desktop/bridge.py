@@ -54,12 +54,15 @@ class _RuntimeThread(QThread):
         try:
             self.app = self.factory()
             cfg = self.app.config
-            self.secrets = [getattr(cfg.llm, "api_key", ""), getattr(cfg.napcat, "token", "")]
             public = dataclasses.asdict(cfg)
-            public["llm"].pop("api_key", None)
-            public["napcat"].pop("token", None)
-            public["llm"]["key_configured"] = bool(self.secrets[0])
-            public["napcat"]["token_configured"] = bool(self.secrets[1])
+            for section in ("llm", "napcat", "embedding", "planner", "executor", "reviewer"):
+                values = public.get(section, {})
+                for key in ("api_key", "token"):
+                    secret = values.pop(key, None)
+                    if secret is not None:
+                        values[f"{key}_configured"] = bool(secret)
+                        if secret:
+                            self.secrets.append(secret)
             self.ready.emit(public)
             if self.closing.is_set():
                 return
@@ -97,19 +100,23 @@ class _RuntimeThread(QThread):
         self.pending.add(task)
         try:
             if method == "save_settings":
-                for section, key in (("llm", "api_key"), ("napcat", "token")):
+                for section, key in (("llm", "api_key"), ("napcat", "token"), ("embedding", "api_key"), ("planner", "api_key"), ("executor", "api_key"), ("reviewer", "api_key")):
                     secret = args[0].get(section, {}).get(key)
                     if secret:
                         self.secrets.append(secret)
             result = await self._call(method, *args, **kwargs)
+            if isinstance(result, dict) and result.get("ok") is False:
+                raise ValueError(str(result.get("error") or result.get("message") or "操作未生效。"))
             if method == "snapshot":
                 self.snapshot.emit(result)
             else:
-                # Mutations only acknowledge success; raw return values may
-                # contain provider traces or credential-bearing config objects.
+                # Mutations only acknowledge success. Explicit task inspection
+                # returns data to the UI's redacted text renderer.
                 acknowledgement = None
                 if method == "save_settings" and isinstance(result, dict):
                     acknowledgement = {"restart_required": bool(result.get("restart_required"))}
+                elif method == "task_details" and isinstance(result, dict):
+                    acknowledgement = result
                 if result is False:
                     raise ValueError("操作未生效，对象可能已结束或不存在。")
                 self.completed.emit(token, method, acknowledgement)

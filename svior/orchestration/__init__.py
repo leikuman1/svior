@@ -1,4 +1,4 @@
-"""Phase-03 orchestration: queue, workers, leases, plan->execute->review."""
+"""Durable event-driven role stages, bounded workers and artifact evidence."""
 from .orchestrator import Orchestrator
 
 __all__ = ["Orchestrator"]

@@ -28,17 +28,20 @@ class _Subscriber:
 
 
 class EventBus:
-    def __init__(self, queue_maxlen: int = 512, history_size: int = 1000):
+    def __init__(self, queue_maxlen: int = 512, history_size: int = 1000, journal: Handler | None = None):
         self._subs: list[_Subscriber] = []
         self._queue_maxlen = queue_maxlen
         self._history: collections.deque[Event] = collections.deque(maxlen=history_size)
         self._history_size = history_size
         self._closed = False
+        self._journal = journal
 
     # -- publish ---------------------------------------------------------
     async def publish(self, event: Event) -> None:
         if self._closed:
             return
+        if self._journal is not None:
+            await self._journal(event)
         self._history.append(event)
         for sub in self._subs:
             if not self._match(sub, event):
@@ -49,6 +52,7 @@ class EventBus:
                 # drop oldest, enqueue newest: runtime never blocks on UI
                 try:
                     sub.queue.get_nowait()
+                    sub.queue.task_done()
                 except asyncio.QueueEmpty:
                     pass
                 sub.dropped += 1

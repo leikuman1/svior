@@ -84,6 +84,21 @@ class TestBus:
         unsub()
         await bus.close()
 
+    async def test_journal_survives_subscriber_overflow_and_drain(self):
+        journal, received = [], []
+        async def persist(event):
+            journal.append(event.payload["i"])
+        async def handle(event):
+            received.append(event.payload["i"])
+        bus = EventBus(queue_maxlen=2, journal=persist)
+        bus.subscribe(handle)
+        for i in range(10):
+            await bus.publish(Event(EventKind.log, {"i": i}))
+        await asyncio.wait_for(bus.drain(), 1)
+        assert journal == list(range(10))
+        assert received == [8, 9]
+        await bus.close()
+
     async def test_history(self):
         bus = EventBus(history_size=3)
         for i in range(5):

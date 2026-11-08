@@ -259,6 +259,7 @@ class Storage:
 
     async def list_tasks(
         self, states: Optional[Iterable[TaskState]] = None, limit: int = 100,
+        offset: int = 0,
     ) -> list[Task]:
         state_list = list(states) if states is not None else []
         def fn(c: sqlite3.Connection):
@@ -266,12 +267,12 @@ class Storage:
                 marks = ",".join("?" for _ in state_list)
                 rows = c.execute(
                     f"SELECT * FROM tasks WHERE state IN ({marks})"
-                    " ORDER BY updated_at DESC LIMIT ?",
-                    (*[s.value for s in state_list], limit),
+                    " ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
+                    (*[s.value for s in state_list], limit, offset),
                 ).fetchall()
             else:
                 rows = c.execute(
-                    "SELECT * FROM tasks ORDER BY updated_at DESC LIMIT ?", (limit,)
+                    "SELECT * FROM tasks ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?", (limit, offset)
                 ).fetchall()
             return [self._row_to_task(r) for r in rows]
 

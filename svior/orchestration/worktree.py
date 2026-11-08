@@ -5,7 +5,7 @@ workspace lives inside a git repository, each task executes in a fresh
 detached worktree instead of the user's working tree.
 
 Safety rules:
-- only ``git worktree add --detach`` is ever run: no branches created, no
+- creation uses ``git worktree add --detach``: no branches created, no
   commits, no merges, nothing written into the original working tree;
 - the worktree destination always lives *outside* the repository (system
   temp dir), so the repo contents are never reparented or nested;
@@ -78,28 +78,49 @@ def create_worktree(repo_root: Path, dest: Path) -> Path | None:
 
 
 def remove_worktree(repo_root: Path, dest: Path) -> bool:
-    """Best-effort removal of a task worktree. The executor may have left
-    untracked files, which plain ``git worktree remove`` refuses; fall back
-    to a forced remove, then a manual prune."""
-    if not dest.exists():
-        return True
-    ok, _out = _git(["worktree", "remove", str(dest)], repo_root, timeout=60.0)
+    """Remove an explicitly selected, pristine linked worktree only.
+
+    Preserve tracked changes, untracked files, and ignored artifacts. Any
+    validation or Git failure leaves the worktree in place and returns False;
+    an already absent destination returns True. Callers must stop writers
+    before requesting removal so artifacts cannot appear after the check.
+    """
+    try:
+        repo_root = repo_root.resolve()
+        dest = dest.resolve()
+        if dest == repo_root:
+            return False
+        if not dest.exists():
+            return True
+        if not dest.is_dir():
+            return False
+    except (ValueError, OSError, RuntimeError):
+        return False
+
+    # NUL-delimited porcelain preserves paths containing whitespace/newlines.
+    # Git lists the main worktree first, even when invoked from a linked one.
+    ok, out = _git(["worktree", "list", "--porcelain", "-z"], repo_root)
     if not ok:
-        ok, _out = _git(["worktree", "remove", "--force", str(dest)],
-                        repo_root, timeout=60.0)
-    if not ok and dest.exists():
-        try:
-            shutil.rmtree(dest)
-            ok = True
-        except OSError:
-            pass
-    if not dest.exists():
-        _git(["worktree", "prune"], repo_root, timeout=30.0)
-        if dest.parent.is_dir() and dest.parent.name == "svior-worktrees":
-            try:
-                if not any(dest.parent.iterdir()):
-                    dest.parent.rmdir()
-            except OSError:
-                pass
-        return True
-    return ok
+        return False
+    try:
+        registered = [
+            Path(field.removeprefix("worktree ")).resolve()
+            for field in out.split("\0")
+            if field.startswith("worktree ")
+        ]
+    except (ValueError, OSError, RuntimeError):
+        return False
+    if not registered or dest == registered[0] or dest not in registered[1:]:
+        return False
+
+    # Plain removal can delete ignored files, so inspect them explicitly.
+    # Override submodule ignore settings to retain their produced files too.
+    ok, out = _git(
+        ["status", "--porcelain=v1", "--untracked-files=all",
+         "--ignored=matching", "--ignore-submodules=none"],
+        dest,
+    )
+    if not ok or out:
+        return False
+    ok, _out = _git(["worktree", "remove", str(dest)], repo_root, timeout=60.0)
+    return ok and not dest.exists()

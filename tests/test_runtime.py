@@ -39,7 +39,8 @@ async def runtime(tmp_path):
 
 
 def mock_http(engine, handler):
-    engine.llm.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    for client in engine.clients.values():
+        client.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
 
 async def wait_pending(engine):
@@ -363,3 +364,186 @@ async def test_memory_scope_is_session(runtime, tmp_path):
     mock_http(runtime, lambda request: httpx.Response(200, json=completion()))
     assert (await runtime.run("go", session_id="qq:g:123", workspace=str(tmp_path)))["ok"]
     assert scopes == ["qq:g:123", "qq:g:123"]
+
+
+class FakeContext:
+    def __init__(self):
+        self.builds = []
+        self.records = []
+
+    async def build(self, text, *, scope, rule, history):
+        self.builds.append((text, scope, rule, history))
+        return {"system": "private recalled preference", "messages": [
+                    {"role": "user", "content": "old question"},
+                    {"role": "assistant", "content": "old answer"}],
+                "metadata": {"scope": scope,
+                             "sources": [{"kind": "resident", "scope": scope, "id": "mem-test", "chars": 12}],
+                             "history_turns": 1, "limits": {"history_chars": 12000},
+                             "content": "private metadata text"}}
+
+    async def record(self, scope, user, assistant, metadata=None):
+        self.records.append((scope, user, assistant, metadata))
+
+
+async def test_context_history_and_record_only_success(runtime, tmp_path):
+    context = runtime.context = FakeContext()
+    class NoLegacyMemory:
+        async def context(self, *args, **kwargs):
+            pytest.fail("ContextHub must replace legacy memory injection")
+        async def remember_session(self, *args, **kwargs):
+            pytest.fail("ContextHub must replace legacy recording")
+    runtime.memory = NoLegacyMemory()
+    def handler(request):
+        messages = json.loads(request.content)["messages"]
+        assert "reference data" in messages[0]["content"]
+        assert "private recalled preference" in messages[0]["content"]
+        assert messages[1:] == [{"role": "user", "content": "old question"},
+                                {"role": "assistant", "content": "old answer"},
+                                {"role": "user", "content": "current question"}]
+        return httpx.Response(200, json=completion("current answer"))
+    mock_http(runtime, handler)
+    result = await runtime.run("current question", session_id="local:desktop", context_scope="local",
+                               workspace=str(tmp_path), include_history=True, record_context=True,
+                               run_id="shared-run")
+    assert result["ok"] and result["run_id"] == "shared-run"
+    assert context.builds[0][1:] == ("local", runtime.config.governance.rules[0], True)
+    assert context.records[0][:3] == ("local", "current question", "current answer")
+    for event in runtime.bus.history():
+        assert event.run_id == "shared-run" and event.session_id == "local:desktop"
+        assert event.payload["role"] == "executor"
+        assert "private" not in json.dumps(event.payload)
+    assert runtime.bus.history(kind=EventKind.llm_result)[0].payload["context"]["sources"]
+
+
+@pytest.mark.parametrize("role,task_id,record", [("planner", None, True), ("reviewer", None, True),
+                                                ("executor", "task-test", True), ("executor", None, False)])
+async def test_task_roles_never_record_personal_conversation(runtime, tmp_path, role, task_id, record):
+    runtime.context = FakeContext()
+    def handler(request):
+        messages = json.loads(request.content)["messages"]
+        assert len(messages) == 2
+        assert "private recalled preference" in messages[0]["content"]
+        return httpx.Response(200, json=completion())
+    mock_http(runtime, handler)
+    assert (await runtime.run("task", workspace=str(tmp_path), role=role, task_id=task_id,
+                              record_context=record))["ok"]
+    assert not runtime.context.records
+    assert not runtime.context.builds[0][-1]
+
+
+@pytest.mark.parametrize("finish_reason", ["length", "content_filter", "unknown"])
+async def test_incomplete_completion_fails_without_context_record(runtime, tmp_path, finish_reason):
+    runtime.context = FakeContext()
+    body = completion("partial", [tool("write", {"path": "bad", "content": "bad"})])
+    body["choices"][0]["finish_reason"] = finish_reason
+    mock_http(runtime, lambda request: httpx.Response(200, json=body))
+    result = await runtime.run("go", workspace=str(tmp_path), record_context=True)
+    assert not result["ok"] and result["usage"]["total_tokens"] == 13
+    assert not runtime.context.records and not (tmp_path / "bad").exists()
+
+
+async def test_independent_role_http_clients_and_profiles(runtime, tmp_path):
+    requests = []
+    for index, role in enumerate(("planner", "executor", "reviewer")):
+        profile = getattr(runtime.config, role)
+        profile.model = role + "-model"
+        profile.base_url = f"https://{role}.example.test/v1"
+        profile.api_key = role + "-key"
+        def handler(request, expected_role=role):
+            payload = json.loads(request.content)
+            assert request.url.host == expected_role + ".example.test"
+            assert payload["model"] == expected_role + "-model"
+            assert request.headers["authorization"] == "Bearer " + expected_role + "-key"
+            requests.append(expected_role)
+            return httpx.Response(200, json=completion(expected_role + "-key"))
+        runtime.clients[role].client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        result = await runtime.run("go", workspace=str(tmp_path), role=role)
+        assert result["ok"] and result["output"] == "[REDACTED]"
+    assert len({id(c) for c in runtime.clients.values()}) == 3
+    assert runtime.llm is runtime.clients["executor"]
+    assert requests == ["planner", "executor", "reviewer"]
+
+
+async def test_rule_model_override_reuses_primary_client(runtime, tmp_path):
+    identity = id(runtime.llm)
+    def handler(request):
+        assert json.loads(request.content)["model"] == "governed-model"
+        return httpx.Response(200, json=completion())
+    mock_http(runtime, handler)
+    assert (await runtime.run("go", workspace=str(tmp_path), rule=PolicyRule(model="governed-model")))["ok"]
+    assert id(runtime.llm) == identity
+    runtime.config.executor.base_url = "https://other.example.test/v1"
+    result = await runtime.run("go", workspace=str(tmp_path), rule=PolicyRule(model="governed-model"))
+    assert not result["ok"] and "primary LLM endpoint" in result["error"]
+
+
+async def test_role_turn_limit(runtime, tmp_path):
+    runtime.config.planner.max_turns = 1
+    mock_http(runtime, lambda request: httpx.Response(200, json=completion(None, [tool("read", {"path": "missing"})])))
+    result = await runtime.run("go", workspace=str(tmp_path), role="planner")
+    assert not result["ok"] and "maximum of 1 turns" in result["error"]
+    assert result["usage"]["calls"] == 1
+
+
+@pytest.mark.parametrize("quota,rule_quota", [(0, 10000), (-1, 10000), (True, 10000), (10, 0)])
+async def test_nonpositive_token_budgets_rejected(runtime, tmp_path, quota, rule_quota):
+    mock_http(runtime, lambda request: pytest.fail("Invalid budget sent HTTP"))
+    result = await runtime.run("go", workspace=str(tmp_path), token_budget=quota,
+                               rule=PolicyRule(max_tokens=rule_quota))
+    assert not result["ok"] and "positive integers" in result["error"]
+
+
+@pytest.mark.parametrize("quota,rule_quota", [(1800, 2000), (2000, 1800)])
+async def test_quota_reserves_prompt_and_cumulative_turns(runtime, tmp_path, quota, rule_quota):
+    from svior.runtime.llm import estimate_tokens
+    requests = []
+    accounted = 0
+    def handler(request):
+        nonlocal accounted
+        body = json.loads(request.content)
+        prompt = estimate_tokens({"messages": body["messages"], "tools": body["tools"]})
+        assert accounted + prompt + body["max_tokens"] <= 1800
+        requests.append(body)
+        response = completion(None, [tool("read", {"path": "missing"})],
+                              usage={"prompt_tokens": prompt, "completion_tokens": 40,
+                                     "total_tokens": prompt + 40})
+        accounted += prompt + 40
+        return httpx.Response(200, json=response)
+    mock_http(runtime, handler)
+    result = await runtime.run("go", workspace=str(tmp_path), token_budget=quota,
+                               rule=PolicyRule(max_tokens=rule_quota))
+    assert not result["ok"] and "Token budget exhausted" in result["error"]
+    assert result["usage"]["calls"] == len(requests) >= 1
+    assert result["usage"]["budget_tokens"] <= 1800
+
+
+async def test_missing_usage_is_estimated_and_budgeted(runtime, tmp_path):
+    body = completion("你好世界")
+    body.pop("usage")
+    mock_http(runtime, lambda request: httpx.Response(200, json=body))
+    result = await runtime.run("你好", workspace=str(tmp_path), token_budget=5000)
+    assert result["ok"] and result["usage"]["estimated"]
+    assert result["usage"]["prompt_tokens"] > 0
+    assert result["usage"]["completion_tokens"] >= 4
+    assert result["usage"]["total_tokens"] > 4
+    event_usage = runtime.bus.history(kind=EventKind.llm_result)[0].payload["usage"]
+    assert event_usage["estimated"] and event_usage["total_tokens"] > 0
+
+
+async def test_prompt_over_token_quota_sends_no_request(runtime, tmp_path):
+    mock_http(runtime, lambda request: pytest.fail("Over-quota prompt sent HTTP"))
+    result = await runtime.run("中文" * 100, workspace=str(tmp_path), token_budget=100)
+    assert not result["ok"] and "Token budget exhausted" in result["error"]
+    assert result["usage"]["calls"] == 0
+
+
+async def test_close_unique_clients_including_alias_replacement(runtime):
+    calls = []
+    class FakeClient:
+        async def close(self):
+            calls.append(self)
+    fake = FakeClient()
+    runtime.llm = fake
+    runtime.clients["planner"] = fake
+    await runtime.close()
+    assert calls == [fake]

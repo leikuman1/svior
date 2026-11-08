@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from .bridge import DesktopBridge
+from .hub import HubPages, sync_rows
 
 STYLES = """
 QWidget { font-family: 'Microsoft YaHei UI', 'Microsoft YaHei', 'Segoe UI';
@@ -124,7 +125,7 @@ def timestamp(value: Any) -> str:
         return str(value or "")[:20]
 
 
-class SviorWindow(QMainWindow):
+class SviorWindow(HubPages, QMainWindow):
     def __init__(self, bridge: DesktopBridge, config: Any, *, autostart: bool = True):
         super().__init__()
         # The offscreen Qt platform on Windows does not discover OS fonts.
@@ -134,7 +135,7 @@ class SviorWindow(QMainWindow):
             if font_path.is_file():
                 QFontDatabase.addApplicationFont(str(font_path))
         self.bridge = bridge
-        self.setWindowTitle("svior · 你的本地智能体工作空间")
+        self.setWindowTitle("svior · 个人智能体中枢")
         self.resize(1280, 840)
         # The initial desktop size exceeds 1100×720; the smaller minimum lets
         # Windows display scaling and narrow screens retain a usable layout.
@@ -144,6 +145,14 @@ class SviorWindow(QMainWindow):
         self._stopped = False
         self._ready = False
         self._tasks: list[dict] = []
+        self._task_details: dict = {}
+        self._details_request: tuple[str, str] | None = None
+        self._details_selected: str | None = None
+        self._details_versions: dict[str, tuple] = {}
+        self._agents: dict = {}
+        self._config_loaded = False
+        self._proposals: list[dict] = []
+        self._bindings: list[dict] = []
         self._memories: list[dict] = []
         self._approval_cache: list[dict] | None = None
         self._event_keys: deque = deque(maxlen=1000)
@@ -163,6 +172,10 @@ class SviorWindow(QMainWindow):
         self.poll_timer.setInterval(700)
         self.poll_timer.timeout.connect(bridge.poll)
         self.poll_timer.start()
+        self.details_timer = QTimer(self)
+        self.details_timer.setInterval(1400)
+        self.details_timer.timeout.connect(self._refresh_task_details)
+        self.details_timer.start()
         if autostart:
             bridge.start()
 
@@ -180,11 +193,11 @@ class SviorWindow(QMainWindow):
         side.setContentsMargins(18, 26, 18, 20)
         side.setSpacing(9)
         side.addWidget(label("svior", "brand"))
-        side.addWidget(label("本地 · 持续 · 可追溯", "muted"))
+        side.addWidget(label("个人智能体中枢", "muted"))
         side.addSpacing(27)
         self.nav_buttons = []
         self.pages = QStackedWidget()
-        for index, text in enumerate(("工作台", "对话", "记忆", "设置")):
+        for index, text in enumerate(("工作台", "对话", "记忆", "设置", "身份与上下文", "自主探索", "工具与权限")):
             nav = button(text, lambda checked=False, i=index: self.switch_page(i))
             nav.setObjectName("nav")
             nav.setCheckable(True)
@@ -216,6 +229,9 @@ class SviorWindow(QMainWindow):
         self.pages.addWidget(self._chat_page())
         self.pages.addWidget(self._memory_page())
         self.pages.addWidget(self._settings_page())
+        self.pages.addWidget(self._identity_page())
+        self.pages.addWidget(self._exploration_page())
+        self.pages.addWidget(self._governance_page())
         main.addWidget(self.pages, 1)
         root.addLayout(main, 1)
         self.switch_page(0)
@@ -378,7 +394,8 @@ class SviorWindow(QMainWindow):
         model_layout.addLayout(form)
         model_layout.addWidget(label("密钥以密码模式输入，不会回填已有值。配置保存在本机，请妥善保护配置文件。", "muted", True))
         layout.addWidget(model)
-        napcat, nap_layout = card("QQ · NapCat")
+        self._hub_settings(layout)
+        napcat, nap_layout = card("可选外部渠道 · QQ / NapCat")
         self.napcat_enabled = QCheckBox("启用 QQ 连接")
         nap_layout.addWidget(self.napcat_enabled)
         nap_form = QFormLayout()
@@ -390,7 +407,7 @@ class SviorWindow(QMainWindow):
         self.napcat_admins = QLineEdit()
         self.napcat_admins.setPlaceholderText("管理员 QQ 号，多个用逗号分隔")
         self.napcat_groups = QLineEdit()
-        self.napcat_groups.setPlaceholderText("群号，多个用逗号分隔；留空允许所有群")
+        self.napcat_groups.setPlaceholderText("群号，多个用逗号分隔；留空拒绝所有群")
         self.napcat_private = QCheckBox("允许私聊用户发送消息")
         nap_form.addRow("WebSocket", self.napcat_ws)
         nap_form.addRow("连接 Token", self.napcat_token)
@@ -412,13 +429,18 @@ class SviorWindow(QMainWindow):
     @Slot(int)
     def switch_page(self, index: int) -> None:
         self.pages.setCurrentIndex(index)
-        names = ("工作台", "对话", "记忆", "设置")
+        names = ("工作台", "对话", "记忆", "设置", "身份与上下文", "自主探索", "工具与权限")
         self.page_title.setText(names[index])
         for i, nav in enumerate(self.nav_buttons):
             nav.setChecked(i == index)
 
     @Slot(dict)
     def _load_config(self, config: dict) -> None:
+        # A late worker-ready signal must never replace text already being edited.
+        if self._config_loaded:
+            return
+        self._config_loaded = True
+        self._load_hub_config(config)
         llm, nap = config.get("llm", {}), config.get("napcat", {})
         self.api_base.setText(llm.get("base_url", ""))
         self.api_model.setText(llm.get("model", ""))
@@ -450,6 +472,7 @@ class SviorWindow(QMainWindow):
             control.setEnabled(self._ready and bool(has_input) and control not in pending_buttons)
         self.save_button.setEnabled(self._ready and self.save_button not in pending_buttons)
         self.export_button.setEnabled(self._ready and self.export_button not in pending_buttons)
+        self._hub_enabled(pending_buttons)
         selected = self._selected_task()
         enabled = self._ready and selected is not None and selected.get("state") not in TERMINAL
         for control in (self.cancel_button, self.takeover_button):
@@ -462,6 +485,7 @@ class SviorWindow(QMainWindow):
         self._notify("正在处理，请稍候…")
         token = self.bridge.submit(method, *args)
         self._pending[token] = (control, original, clear)
+        self._update_enabled()
 
     def _create_task(self) -> None:
         goal = self.goal_input.toPlainText().strip()
@@ -500,16 +524,42 @@ class SviorWindow(QMainWindow):
         if task:
             self._invoke(method, control, task["id"])
 
+    def _refresh_task_details(self) -> None:
+        task = self._selected_task()
+        if not self._ready or self._closing or self._details_request or not task:
+            return
+        task_id = task["id"]
+        version = (task.get("state"), task.get("updated_at"), task.get("attempts"))
+        if task.get("state") in TERMINAL and self._details_versions.get(task_id) == version:
+            return
+        token = self.bridge.submit("task_details", task_id)
+        self._details_request = (token, task_id)
+        self._details_versions[task_id] = version
+
     def _select_task(self, *_args) -> None:
         task = self._selected_task()
+        selected_id = task.get("id") if task else None
+        if selected_id != self._details_selected:
+            self._details_selected = selected_id
+            self._refresh_task_details()
         if not task:
             self.task_detail.clear()
         else:
             lines = [task.get("title") or "未命名任务", f"状态：{STATE_NAMES.get(task.get('state'), task.get('state', ''))}", f"编号：{task.get('id', '')}", "", task.get("goal", "")]
             if task.get("acceptance"):
                 lines.extend(["", "验收标准", *[f"· {value}" for value in task["acceptance"]]])
+            role = task.get("role") or task.get("active_role")
+            details = self._task_details.get(task.get("id"), {}) if isinstance(self._task_details, dict) else {}
+            if isinstance(details, dict):
+                role = details.get("active_role", details.get("phase", details.get("role", role)))
+            if role:
+                lines.extend(["", f"当前智能体：{role}"])
+            if self._agents:
+                lines.extend(["", "协作角色", self._display(self._agents, 5000)])
+            if details:
+                lines.extend(["", "规划 → 执行 → 验收 · 工作流与轨迹", self._display(details, 18000)])
             if task.get("result"):
-                lines.extend(["", "交付结果", self._display(task["result"], 18000)])
+                lines.extend(["", "交付结果 / 智能体阶段轨迹", self._display(task["result"], 18000)])
             text = "\n".join(lines)
             if self.task_detail.toPlainText() != text:
                 self.task_detail.setPlainText(text)
@@ -522,11 +572,20 @@ class SviorWindow(QMainWindow):
         if self.napcat_enabled.isChecked() and not self.napcat_ws.text().strip().startswith(("ws://", "wss://")):
             self._notify("NapCat 地址应以 ws:// 或 wss:// 开头。", True)
             return
+        embedding_base = self.embedding_base.text().strip()
+        if embedding_base and not embedding_base.startswith(("http://", "https://")):
+            self._notify("向量模型 API 地址应以 http:// 或 https:// 开头，或留空继承。", True)
+            return
+        if self.embedding_enabled.isChecked() and not self.embedding_model.text().strip():
+            self._notify("启用向量检索时请填写向量模型名称。", True)
+            return
         split = lambda text: [s for s in re.split(r"[,，\s]+", text.strip()) if s]
         settings = {
             "llm": {"base_url": self.api_base.text().strip(), "model": self.api_model.text().strip()},
             "napcat": {"enabled": self.napcat_enabled.isChecked(), "ws_url": self.napcat_ws.text().strip(), "admin_users": split(self.napcat_admins.text()), "allowed_groups": split(self.napcat_groups.text()), "allow_private": self.napcat_private.isChecked()},
         }
+        settings.update(self._hub_patch())
+        embedding_key = self.embedding_key.text()
         key, token = self.api_key.text(), self.napcat_token.text()
         if key:
             settings["llm"]["api_key"] = key
@@ -537,6 +596,8 @@ class SviorWindow(QMainWindow):
                 self.api_key.clear()
             if self.napcat_token.text() == token:
                 self.napcat_token.clear()
+            if self.embedding_key.text() == embedding_key:
+                self.embedding_key.clear()
         self._invoke("save_settings", self.save_button, settings, clear=clear)
 
     def _export(self) -> None:
@@ -546,6 +607,20 @@ class SviorWindow(QMainWindow):
 
     @Slot(str, str, object)
     def _completed(self, token: str, method: str, _result: Any) -> None:
+        if method == "task_details":
+            if self._details_request and token == self._details_request[0]:
+                _, task_id = self._details_request
+                self._details_request = None
+                if isinstance(_result, dict):
+                    self._task_details[task_id] = _result
+                    # Retain only details associated with the bounded task list.
+                    current_ids = {t.get("id") for t in self._tasks}
+                    self._task_details = {k: v for k, v in self._task_details.items() if k in current_ids}
+                    self._details_versions = {k: v for k, v in self._details_versions.items() if k in current_ids}
+                self._select_task()
+                if task_id != self._details_selected:
+                    self._refresh_task_details()
+            return
         entry = self._pending.pop(token, None)
         if entry:
             control, original, clear = entry
@@ -561,6 +636,12 @@ class SviorWindow(QMainWindow):
 
     @Slot(str, str, str)
     def _failed(self, token: str, method: str, error: str) -> None:
+        if method == "task_details":
+            if self._details_request and token == self._details_request[0]:
+                _, task_id = self._details_request
+                self._details_request = None
+                self._details_versions.pop(task_id, None)
+            return
         entry = self._pending.pop(token, None)
         if entry and isValid(entry[0]):
             entry[0].setText(entry[1])
@@ -571,7 +652,7 @@ class SviorWindow(QMainWindow):
 
     def _display(self, value: Any, limit: int | None = 1400) -> str:
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
-        for secret in (self.api_key.text(), self.napcat_token.text(), *getattr(self.bridge.worker, "secrets", [])):
+        for secret in (self.api_key.text(), self.napcat_token.text(), self.embedding_key.text(), *getattr(self.bridge.worker, "secrets", [])):
             if secret:
                 text = text.replace(secret, "[已隐藏]")
         text = re.sub(r'(?i)(api[_-]?key|authorization|access[_-]?token|bearer)([\s"\x27:=]+)[^\s,"\x27}]+', r'\1\2[已隐藏]', text)
@@ -626,26 +707,13 @@ class SviorWindow(QMainWindow):
             self._notify("本地运行时已就绪。开始一个目标，或继续对话。")
         if snapshot.get("error"):
             self._notify(self._display(snapshot["error"], 350), True)
+        self._apply_hub_snapshot(snapshot)
         tasks = snapshot.get("tasks", [])[:500]
         if tasks != self._tasks:
-            selected = self._selected_task()
-            selected_id = selected.get("id") if selected else None
             self._tasks = tasks
-            self.task_list.blockSignals(True)
-            self.task_list.setUpdatesEnabled(False)
-            self.task_list.clear()
-            for task in tasks:
-                item = QListWidgetItem(f"{task.get('title') or task.get('goal', '')[:50] or '未命名任务'}\n{STATE_NAMES.get(task.get('state'), task.get('state', ''))}")
-                item.setData(Qt.ItemDataRole.UserRole, task.get("id"))
-                self.task_list.addItem(item)
-                if task.get("id") == selected_id:
-                    self.task_list.setCurrentItem(item)
-            if self.task_list.currentRow() < 0 and tasks:
-                self.task_list.setCurrentRow(0)
-            self.task_list.setUpdatesEnabled(True)
-            self.task_list.blockSignals(False)
+            sync_rows(self.task_list, [(task.get("id"), self._display(f"{task.get('title') or task.get('goal', '')[:50] or '未命名任务'}\n{STATE_NAMES.get(task.get('state'), task.get('state', ''))}")) for task in tasks])
             self.task_empty.setVisible(not tasks)
-            self._select_task()
+        self._select_task()
         self._append_unique(self.event_list, snapshot.get("events", []), self._event_keys, self._event_seen)
         self._append_unique(self.message_list, snapshot.get("messages", []), self._message_keys, self._message_seen, messages=True)
         self.chat_empty.setVisible(self.message_list.count() == 0)
@@ -661,21 +729,14 @@ class SviorWindow(QMainWindow):
 
     def _render_memories(self, *_args) -> None:
         query = self.memory_search.text().strip().casefold()
-        selected = self.memory_list.currentItem()
-        selected_id = selected.data(Qt.ItemDataRole.UserRole) if selected else None
-        self.memory_list.setUpdatesEnabled(False)
-        self.memory_list.clear()
+        rows = []
         for memory in self._memories:
             layer = LAYER_NAMES.get(memory.get("layer"), memory.get("layer", ""))
             text = f"{layer}  ·  {memory.get('scope', 'global')}\n{self._display(memory.get('content', ''), 4000)}"
             if query and query not in text.casefold():
                 continue
-            item = QListWidgetItem(text)
-            item.setData(Qt.ItemDataRole.UserRole, memory.get("id"))
-            self.memory_list.addItem(item)
-            if memory.get("id") == selected_id:
-                self.memory_list.setCurrentItem(item)
-        self.memory_list.setUpdatesEnabled(True)
+            rows.append((memory.get("id"), text))
+        sync_rows(self.memory_list, rows)
         self.memory_empty.setText("没有找到匹配的记忆。" if query else "暂无记忆。")
         self.memory_empty.setVisible(self.memory_list.count() == 0)
         self._update_enabled()
@@ -729,6 +790,7 @@ class SviorWindow(QMainWindow):
         if not self._closing:
             self._closing = True
             self.poll_timer.stop()
+            self.details_timer.stop()
             self.pages.setEnabled(False)
             self._notify("正在停止任务与连接，窗口会在安全退出后关闭…")
             self.bridge.shutdown()

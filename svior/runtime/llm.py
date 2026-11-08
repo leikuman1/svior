@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import math
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -54,6 +56,30 @@ class CircuitBreaker:
         self.probe = False
 
 
+def estimate_tokens(value) -> int:
+    """Local reservation: four Latin characters/token, one non-ASCII/token.
+
+    This intentionally includes JSON framing and schemas. It is an estimate,
+    not a provider tokenizer; actual usage remains visible separately.
+    """
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    non_ascii = sum(ord(char) > 127 for char in text)
+    return max(1, non_ascii + math.ceil((len(text) - non_ascii) / 4))
+
+
+def completion_usage(raw, messages, tools, message) -> dict:
+    raw = raw if isinstance(raw, dict) else {}
+    measured = {key: max(0, int(value)) for key, value in raw.items()
+                if key in {"prompt_tokens", "completion_tokens", "total_tokens"}
+                and isinstance(value, (int, float)) and math.isfinite(value)}
+    estimated = not all(key in measured for key in ("prompt_tokens", "completion_tokens"))
+    prompt = measured.get("prompt_tokens", estimate_tokens({"messages": messages, "tools": tools}))
+    output = measured.get("completion_tokens", estimate_tokens(message))
+    return {"prompt_tokens": prompt, "completion_tokens": output,
+            "total_tokens": max(measured.get("total_tokens", 0), prompt + output),
+            "estimated": estimated}
+
+
 class LLMClient:
     def __init__(self, config: LLMConfig, client: httpx.AsyncClient | None = None):
         self.config = config
@@ -64,11 +90,14 @@ class LLMClient:
         await self.client.aclose()
 
     async def complete(self, messages: list[dict], tools: list[dict],
-                       emit: Callable[[str, dict], Awaitable[None]]) -> dict:
+                       emit: Callable[[str, dict], Awaitable[None]], *,
+                       model: str | None = None, max_tokens: int | None = None) -> dict:
+        if max_tokens is not None and (isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0):
+            raise ValueError("max_tokens must be a positive integer.")
         key = self.config.resolve_key()
         if not key:
             raise ProviderError("No LLM API key configured. Set SVIOR_API_KEY (or ZHIPU_API_KEY / OPENAI_API_KEY), or llm.api_key in svior.json.")
-        models = list(dict.fromkeys([self.config.model, *self.config.fallback_models]))[:8]
+        models = list(dict.fromkeys([model or self.config.model, *self.config.fallback_models]))[:8]
         last_error = "No LLM model is configured."
         for index, model in enumerate(models):
             breaker = self.breakers.setdefault(model, CircuitBreaker())
@@ -83,6 +112,8 @@ class LLMClient:
             try:
                 payload = {"model": model, "messages": messages,
                            "temperature": self.config.temperature, "stream": False}
+                if max_tokens is not None:
+                    payload["max_tokens"] = max_tokens
                 if tools:
                     payload["tools"] = tools
                 timeout = max(1.0, min(float(self.config.request_timeout), 300.0))
@@ -111,7 +142,9 @@ class LLMClient:
                         import json
                         try:
                             data = json.loads(body)
-                            message = data["choices"][0]["message"]
+                            choice = data["choices"][0]
+                            finish_reason = choice.get("finish_reason")
+                            message = choice["message"]
                             if not isinstance(message, dict):
                                 raise ValueError("invalid message")
                             if not isinstance(message.get("content"), (str, type(None))):
@@ -126,11 +159,10 @@ class LLMClient:
                 breaker.success()
                 if before != "closed":
                     await emit("breaker", {"model": model, "state": "closed"})
-                usage = data.get("usage") or {}
-                usage = {k: max(0, int(v)) for k, v in usage.items()
-                         if k in ("prompt_tokens", "completion_tokens", "total_tokens") and isinstance(v, (int, float))}
+                usage = completion_usage(data.get("usage"), messages, tools, message)
                 await emit("llm_result", {"model": model, "usage": usage, "degraded": index > 0})
-                return {"message": message, "usage": usage, "model": model}
+                return {"message": message, "usage": usage, "model": model,
+                        "finish_reason": finish_reason}
             except asyncio.CancelledError:
                 breaker.release()
                 raise
