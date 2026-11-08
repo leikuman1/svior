@@ -1,0 +1,96 @@
+/* svior web UI — minimal, token-driven, dark-mode aware. No layout animations. */
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --line: #d9dde3; --text: #1d2229;
+  --muted: #66707d; --accent: #2563eb; --accent-soft: #e8effd;
+  --ok: #15803d; --warn: #b45309; --bad: #b91c1c; --chip: #eef1f5;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14171c; --panel: #1c2027; --line: #2c333d; --text: #e4e8ee;
+    --muted: #98a2b0; --accent: #5b95f7; --accent-soft: #1d2a44;
+    --ok: #4ade80; --warn: #fbbf24; --bad: #f87171; --chip: #232933;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 14px/1.6 system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
+}
+#topbar {
+  display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+  padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line);
+}
+.brand { font-weight: 700; color: var(--accent); }
+#nav { display: flex; gap: 4px; flex-wrap: wrap; }
+#nav button {
+  border: 0; background: transparent; color: var(--muted); cursor: pointer;
+  padding: 6px 12px; border-radius: 8px; font: inherit;
+}
+#nav button:hover { background: var(--chip); color: var(--text); }
+#nav button[aria-current="page"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+#global-status { margin-left: auto; }
+#pages { max-width: 1080px; margin: 0 auto; padding: 16px; }
+.card {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+  padding: 14px 16px; margin-bottom: 14px;
+}
+.card h2 { margin: 0 0 10px; font-size: 15px; }
+.muted { color: var(--muted); font-size: 12px; }
+.row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
+label.field { display: block; margin-bottom: 8px; }
+label.field span { display: block; font-size: 12px; color: var(--muted); margin-bottom: 3px; }
+input, textarea, select {
+  width: 100%; padding: 7px 10px; font: inherit; color: var(--text);
+  background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+}
+textarea { resize: vertical; min-height: 64px; }
+input[type="checkbox"] { width: auto; }
+button.btn {
+  font: inherit; cursor: pointer; padding: 7px 14px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--panel); color: var(--text);
+}
+button.btn:hover { background: var(--chip); }
+button.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.btn.primary:hover { opacity: 0.92; }
+button.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+button.btn.small { padding: 3px 9px; font-size: 12px; }
+.list { display: flex; flex-direction: column; gap: 6px; max-height: 420px; overflow-y: auto; }
+.list-item {
+  border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
+  cursor: pointer; background: var(--panel);
+}
+.list-item:hover { background: var(--chip); }
+.list-item.selected { border-color: var(--accent); background: var(--accent-soft); }
+.badge {
+  display: inline-block; padding: 1px 8px; border-radius: 999px;
+  background: var(--chip); color: var(--muted); font-size: 12px;
+}
+.badge.ok { background: #dcfce7; color: var(--ok); }
+.badge.bad { background: #fee2e2; color: var(--bad); }
+.badge.active { background: var(--accent-soft); color: var(--accent); }
+@media (prefers-color-scheme: dark) {
+  .badge.ok { background: #14321f; }
+  .badge.bad { background: #3a1a1a; }
+}
+#notice {
+  position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%);
+  max-width: min(640px, 92vw); padding: 8px 16px; border-radius: 10px;
+  background: var(--panel); border: 1px solid var(--line); box-shadow: 0 4px 16px rgba(0,0,0,.15);
+  display: none; font-size: 13px;
+}
+#notice.error { border-color: var(--bad); color: var(--bad); }
+#notice.show { display: block; }
+.msg { padding: 6px 10px; border-radius: 8px; margin-bottom: 6px; max-width: 88%; }
+.msg.in { background: var(--accent-soft); }
+.msg.out { background: var(--chip); margin-left: auto; }
+.kv { font-size: 13px; }
+.kv b { color: var(--muted); font-weight: 500; margin-right: 4px; }
+pre.detail {
+  white-space: pre-wrap; word-break: break-all; background: var(--bg);
+  border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
+  max-height: 260px; overflow: auto; font-size: 12px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .card, .btn { transition: background 120ms, border-color 120ms, opacity 120ms; }
+}

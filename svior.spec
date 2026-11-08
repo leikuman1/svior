@@ -13,7 +13,8 @@ _ssl_dlls = [(str(p), '.') for pattern in ('libcrypto-*.dll', 'libssl-*.dll')
              for p in sorted(_dlls.glob(pattern))]
 # Diagnose and the framework's version/profile discovery use distribution metadata.
 # Keep this explicit: recursive collection would include unused provider extras.
-datas = [(str(root / 'assets' / 'image' / 'background.png'), 'assets/image')]
+datas = [(str(root / 'assets' / 'image' / 'background.png'), 'assets/image'),
+         (str(root / 'svior' / 'web' / 'static'), 'svior/web/static')]
 for distribution in (
     'deepagents', 'langchain', 'langchain-core', 'langchain-openai',
     'langgraph', 'langgraph-checkpoint', 'langgraph-checkpoint-sqlite',
@@ -26,15 +27,19 @@ a = Analysis(
     pathex=[str(root)],
     binaries=_ssl_dlls,
     datas=datas,
-    hiddenimports=['svior.desktop', 'svior.runtime', 'svior.orchestration', 'svior.channels',
-                   'svior.memory', 'svior.governance', 'websockets.asyncio.client',
+    hiddenimports=['svior.web', 'websockets.asyncio.client',
                    # tiktoken discovers this namespace plugin with pkgutil/importlib.
-                   'tiktoken_ext.openai_public', 'langgraph.checkpoint.sqlite.aio'],
+                   'tiktoken_ext.openai_public', 'langgraph.checkpoint.sqlite.aio',
+                   # uvicorn resolves loop/protocol/lifespan implementations by name.
+                   'uvicorn.loops.auto', 'uvicorn.loops.asyncio',
+                   'uvicorn.protocols.http.auto', 'uvicorn.protocols.http.h11_impl',
+                   'uvicorn.protocols.websockets.auto', 'uvicorn.protocols.websockets.websockets_impl',
+                   'uvicorn.lifespan.on', 'anyio._backends._asyncio'],
     hookspath=[], hooksconfig={}, runtime_hooks=[],
     # The hosted-model runtime does not use local ML stacks or data-science extras.
-    excludes=['PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets', 'tkinter', 'pytest',
-              'torch', 'tensorflow', 'transformers', 'sentence_transformers',
-              'numpy', 'pandas', 'scipy', 'sklearn', 'matplotlib'],
+    excludes=['tkinter', 'pytest', 'torch', 'tensorflow', 'transformers',
+              'sentence_transformers', 'numpy', 'pandas', 'scipy', 'sklearn',
+              'matplotlib'],
     noarchive=False,
 )
 pyz = PYZ(a.pure)

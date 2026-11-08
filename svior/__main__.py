@@ -1,4 +1,4 @@
-"""Windows desktop entry; headless mode is available for diagnostics."""
+"""Web service entry; headless mode runs the backend without serving pages."""
 from __future__ import annotations
 
 import argparse
@@ -9,9 +9,11 @@ import sys
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="svior", description="svior — Personal Agent Harness")
+    parser = argparse.ArgumentParser(prog="svior", description="svior — Personal Agent Hub")
     parser.add_argument("--config", help="配置 JSON 路径")
-    parser.add_argument("--headless", action="store_true", help="只启动后台运行时")
+    parser.add_argument("--headless", action="store_true", help="只启动后台运行时，不提供 Web 页面")
+    parser.add_argument("--port", type=int, default=8000, help="Web 服务端口（默认 8000）")
+    parser.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
     parser.add_argument("--diagnose", action="store_true", help="检查安装和持久化后退出，不调用模型或 QQ")
     parser.add_argument("--framework-smoke", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -26,11 +28,9 @@ def main() -> int:
         except KeyboardInterrupt:
             return 0
     try:
-        from .desktop import run_desktop
-        return run_desktop(args.config)
-    except ImportError as exc:
-        print(f"桌面组件无法加载：{exc}\n开发环境请执行 uv sync --all-extras", file=sys.stderr)
-        return 1
+        return asyncio.run(_web(args.config, args.port, open_browser=not args.no_browser))
+    except KeyboardInterrupt:
+        return 0
 
 
 async def _diagnose(config_path):
@@ -54,6 +54,30 @@ async def _diagnose(config_path):
                       "storage": "ok", "database": str(path.resolve()), "frameworks": frameworks,
                       "api_key_configured": bool(config.llm.resolve_key()),
                       "napcat_enabled": config.napcat.enabled}, ensure_ascii=False, indent=2))
+    return 0
+
+
+async def _web(config_path, port: int, open_browser: bool = True) -> int:
+    from .app import SviorApp
+    from .web import serve
+    app = SviorApp(config_path)
+    if open_browser:
+        # Best effort: the browser opens once the server is accepting; a
+        # failure (e.g. no default browser on a server) never blocks service.
+        import threading
+        import time
+        import webbrowser
+
+        def _open():
+            time.sleep(1.5)
+            try:
+                webbrowser.open(f"http://127.0.0.1:{port}")
+            except Exception:
+                pass
+
+        threading.Thread(target=_open, daemon=True).start()
+    print(f"svior Web 服务启动中：http://127.0.0.1:{port}（Ctrl+C 退出）")
+    await serve(app, port=port)
     return 0
 
 

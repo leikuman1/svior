@@ -9,6 +9,9 @@ wheels/
 # Virtual environments
 .venv
 
+# Frontend build dependencies
+node_modules/
+
 # Local credentials and runtime state
 .env
 svior.json

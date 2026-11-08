@@ -1,12 +1,12 @@
-"""One-command frozen-exe Windows desktop smoke.
+"""One-command frozen-exe Windows smoke.
 
 Runs the PyInstaller bundle offscreen with an isolated config:
 - verifies the frozen bundle imports the frameworks at their locked versions
 - drives a mocked planner/executor/reviewer cycle through --framework-smoke
-- launches the real QWidget UI for 8 seconds
+- launches the web service and polls /api/snapshot until it answers
 - forcibly stops the PyInstaller process tree and checks database creation
-This verifies frozen startup and framework wiring only; graceful GUI shutdown
-is out of scope. No real model key, LLM endpoint, or QQ connection is used.
+This verifies frozen startup, framework wiring and web serving only. No real
+model key, LLM endpoint, or QQ connection is used.
 """
 from __future__ import annotations
 
@@ -18,10 +18,11 @@ import sys
 import tempfile
 import time
 import tomllib
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-EXE = ROOT / "dist" / "svior.exe"
+EXE = ROOT / "dist" / "hub" / "svior.exe"
 FRAMEWORKS = ("deepagents", "langchain", "langchain-openai", "langgraph",
               "langgraph-checkpoint-sqlite")
 
@@ -41,7 +42,7 @@ def main() -> int:
                   "napcat": {"enabled": False}, "data_dir": str(home / "data")}
         path = home / "svior.json"
         path.write_text(json.dumps(config), "utf-8")
-        env = dict(os.environ, QT_QPA_PLATFORM="offscreen", SVIOR_HOME=str(home))
+        env = dict(os.environ)
         for name in list(env):
             if name.upper().endswith(("_API_KEY", "_API_TOKEN")):
                 env.pop(name, None)
@@ -89,33 +90,49 @@ def main() -> int:
                               "stdout": framework.stdout[-1000:],
                               "stderr": framework.stderr[-1000:]}))
             return 1
-        proc = subprocess.Popen([str(EXE), "--config", str(path)], env=env,
+        port = 18790
+        proc = subprocess.Popen([str(EXE), "--config", str(path), "--port", str(port),
+                                 "--no-browser"], env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                 encoding="utf-8", errors="replace")
         try:
-            time.sleep(8)
+            served = False
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                try:
+                    with urllib.request.urlopen(
+                            f"http://127.0.0.1:{port}/api/snapshot", timeout=2) as r:
+                        served = r.status == 200 and json.loads(r.read()).get("status") is not None
+                        if served:
+                            break
+                except Exception:
+                    time.sleep(0.5)
             if proc.poll() is not None:
                 out, err = proc.communicate(timeout=10)
                 print(json.dumps({"ok": False, "stage": "startup", "code": proc.returncode,
                                   "stdout": out[-1000:], "stderr": err[-1000:]}))
                 return 1
-            # PyInstaller onefile runs a bootloader parent + GUI child; a
+            # PyInstaller onefile runs a bootloader parent + server child; a
             # plain terminate kills only the parent and leaves the child
             # holding the pipes. Kill the whole tree instead.
             subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
                            capture_output=True, timeout=15)
             out, err = proc.communicate(timeout=30)
             db = home / "data" / "svior.db"
-            ok = db.is_file() and db.stat().st_size > 0
+            ok = served and db.is_file() and db.stat().st_size > 0
             print(json.dumps({"ok": ok, "diagnose": report,
                               "framework_runtime": framework_report,
-                              "gui_launched": True, "database": str(db),
+                              "web_served": served, "port": port,
+                              "database": str(db),
                               "exit_code": proc.returncode,
                               "stderr": err[-600:]}, ensure_ascii=False))
             return 0 if ok else 1
         finally:
             if proc.poll() is None:
-                proc.kill()
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                               capture_output=True, timeout=15)
                 proc.communicate(timeout=10)
 
 

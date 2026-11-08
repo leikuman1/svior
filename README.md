@@ -1,6 +1,6 @@
 # svior
 
-面向 Windows 的个人智能体中枢。Python 后端、PySide6 原生桌面、SQLite 本地持久化；QQ（NapCat / OneBot 11）是可选的远程操作与信息入口，不是主要功能。
+面向 Windows 的个人智能体中枢。Python 后端（Deep Agents / LangGraph 运行时）+ FastAPI Web 服务 + TypeScript 单页前端；SQLite 本地持久化；QQ（NapCat / OneBot 11）是可选的远程操作与信息入口，不是主要功能。
 
 ## 启动
 
@@ -9,9 +9,11 @@ uv sync --all-extras
 uv run svior
 ```
 
-第一次启动无需 API Key，可以设置连接、管理记忆和查看任务记录。实际对话与规划执行需要配置可用的模型接口。
+启动后自动打开浏览器进入 `http://127.0.0.1:8000`（可用 `--port` 换端口，`--no-browser` 不自动打开）。服务只绑定本机回环地址，请勿直接暴露到公网。
 
-在“设置”填写 OpenAI 兼容接口地址（不含 `/chat/completions`）、模型和 API Key，保存后重启。当前默认接口为智谱 GLM，可自行修改。也可使用 `SVIOR_API_KEY`、`ZHIPU_API_KEY` 或 `OPENAI_API_KEY` 环境变量。
+第一次启动无需 API Key，可以在“设置”页管理连接、记忆和权限。实际对话与规划执行需要配置可用的模型接口。
+
+在“设置”页填写 OpenAI 兼容接口地址（不含 `/chat/completions`）、模型和 API Key，保存后重启生效。当前默认接口为智谱 GLM，可自行修改。也可使用 `SVIOR_API_KEY`、`ZHIPU_API_KEY` 或 `OPENAI_API_KEY` 环境变量。
 
 源码运行的数据默认写入当前目录 `data/`；exe 默认使用 `%LOCALAPPDATA%\svior`。其中 `svior.json` 保存本地设置，`svior.db` 保存任务、执行轨迹、聊天、记忆、投递回执。API Key / NapCat Token 如在设置输入，将保存在该本地 JSON 文件，请妥善管理。日志避免输出凭据。
 
@@ -25,7 +27,7 @@ uv run svior
 - 有界自主探索：默认关闭。本地开启章程后按间隔生成提案（问题/假设/实验/验收标准），经人工批准才执行；每日任务数限制、Token 预留及请求预算限制，探索角色只读规划、受限工具、限时。
 - 细粒度治理：工具允许 / 拒绝 / 审批、群 / 用户 / 会话规则、速率限制、模型与知识范围策略；QQ 审批只允许管理员私聊处理本会话请求，且不再被正在执行的同会话任务阻塞。
 - 可靠投递：任务完成通知持久化对账，发送失败自动重试；事件先落库再分发，订阅者溢出不再影响持久化与关停。
-- 桌面：工作台 / 对话 / 记忆 / 设置之外，新增"身份与上下文"、"自主探索"、"工具与权限"页面。
+- Web 界面：工作台（任务与审批）/ 对话 / 记忆 / 设置 / 身份与上下文 / 自主探索 / 工具与权限；事件通过 WebSocket 推送，1 秒快照轮询兜底。
 - 观测：事件记录、Token 用量、审批列表、JSONL 导出。
 
 ## 接入 NapCat
@@ -66,7 +68,7 @@ uv run svior --diagnose
 powershell -ExecutionPolicy Bypass -File scripts/build.ps1
 ```
 
-常规构建结果为 `dist/svior.exe`。本次框架重构包位于 `dist/hub/svior.exe`（旧根目录 exe 被运行中的旧实例占用，因此保留并另行输出新版）。这是未签名的本地应用；PyInstaller 单文件模式会在首次启动解压 Qt 依赖。同一个数据目录只允许一个实例运行，启动新版前请关闭使用该目录的旧版。
+常规构建结果为 `dist/svior.exe`。本次 Web 重构包位于 `dist/hub/svior.exe`（旧根目录 exe 被运行中的旧实例占用，因此保留并另行输出新版）。这是未签名的本地应用；PyInstaller 单文件模式会在首次启动解压依赖；构建脚本会先构建 `webui/` 前端再打包。同一个数据目录只允许一个实例运行，启动新版前请关闭使用该目录的旧版。
 
 ```powershell
 uv run svior --headless --config path/to/svior.json
@@ -88,6 +90,7 @@ uv run svior --headless --config path/to/svior.json
 - [桌面中枢界面记录](docs/front/phase-03-personal-hub.md)
 - [Phase 11 中枢集成验证](docs/phases/phase-11-hub-integration.md)
 - [Phase 12 Deep Agents / LangGraph 框架重构](docs/phases/phase-12-framework-refactor.md)
+- [Phase 13 Web 服务重构（去 PySide6）](docs/phases/phase-13-web-service.md)
 
 ## 当前范围
 

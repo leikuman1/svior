@@ -4,7 +4,7 @@
 
 ## 1. 项目概述
 
-**部分完成。** 当前是 Python 原生桌面个人智能体中枢，支持持久会话、个性化上下文、多角色任务、分层记忆、有界探索和权限治理。QQ 是可选入口，按项目要求替代 Telegram。
+**部分完成。** 当前是 Python + FastAPI Web 服务与 TypeScript 单页前端的个人智能体中枢，支持持久会话、个性化上下文、多角色任务、分层记忆、有界探索和权限治理。QQ 是可选入口，按项目要求替代 Telegram。
 
 - 应用组装：[app.py](../svior/app.py#L57)；身份与上下文：[context.py](../svior/context.py#L35)。
 - 后台任务：[orchestrator.py](../svior/orchestration/orchestrator.py#L46)；QQ：[napcat.py](../svior/channels/napcat.py#L51)。
@@ -12,15 +12,15 @@
 
 ## 2. 技术栈
 
-- 已使用：Python、Deep Agents（0.7.34）/ LangChain / LangGraph（Phase 12 起）、SQLite、PySide6、httpx、websockets、pytest、PyInstaller。依赖见 [pyproject.toml](../pyproject.toml)。
-- 原文中的 TypeScript、Pi SDK、Herdr、mem0、Turso、React、promptfoo：**暂未完成**，当前以 Deep Agents/LangGraph 运行时与原生桌面替代其中部分职责。
+- 已使用：Python、FastAPI/uvicorn（Phase 13 起）、Deep Agents（0.7.34）/ LangChain / LangGraph（Phase 12 起）、SQLite、TypeScript + esbuild（webui/）、httpx、websockets、pytest、PyInstaller。依赖见 [pyproject.toml](../pyproject.toml)。
+- 原文中的 TypeScript 框架栈（React）、Pi SDK、Herdr、mem0、Turso、promptfoo：**暂未完成**，当前以 Deep Agents/LangGraph 运行时与自写 TypeScript 单页替代其中部分职责。
 - 标题、时间与技术标签属于项目描述，不对应独立实现。
 
 ## 3. Agent Runtime：模块化架构与高韧性运行时
 
 **部分完成。**
 
-- 会话、任务、工具、记忆、交付分模块，通过构造函数注入和事件总线协作；事件落库、桌面异步读取后台状态。见 [app.py](../svior/app.py#L57)、[bus.py](../svior/bus.py)、[bridge.py](../svior/desktop/bridge.py)。
+- 会话、任务、工具、记忆、交付分模块，通过构造函数注入和事件总线协作；事件落库、Web 前端经 FastAPI 异步读取后台状态。见 [app.py](../svior/app.py#L57)、[bus.py](../svior/bus.py)、[web/server.py](../svior/web/server.py)。
 - Agent 循环由 Deep Agents 真实执行（摘要压缩、运行内文件卸载、遥测关闭），预算/治理/审批以运行时中间件保留；模型连续失败后熔断，冷却后允许单个半开探测。见 [engine.py](../svior/runtime/engine.py)、[middleware.py](../svior/runtime/middleware.py)、[CircuitBreaker](../svior/runtime/llm.py#L40)。
 - 配额错误触发备用模型回退；真实账号余额查询、账号级额度调度：**暂未完成**。见 [llm.py](../svior/runtime/llm.py)。
 - 有 [uv.lock](../uv.lock) 锁定依赖、[框架诊断](../svior/__main__.py#L36) 和 [真实 exe 隔离启动 + 框架链路烟测](../scripts/smoke_exe.py)。这不等于安装、升级与修复验证。
@@ -78,4 +78,4 @@
 
 ## 验证边界
 
-已有源码测试、真实桌面离屏交互及冻结 exe 启动记录，见 [集成验证](../docs/phases/phase-11-hub-integration.md)；Phase 12 起冻结烟测还包含框架版本核对与离线框架链路执行，见 [Phase 12 实施记录](../docs/phases/phase-12-framework-refactor.md)。真实模型、embedding 和 QQ 账户尚未实连；模拟测试不代表真实服务验收，也不代表原文全部完成。
+已有源码测试、真实桌面离屏交互（历史记录）及冻结 exe 启动记录，见 [集成验证](../docs/phases/phase-11-hub-integration.md)；Phase 12 起冻结烟测包含框架版本核对与离线框架链路执行，见 [Phase 12 实施记录](../docs/phases/phase-12-framework-refactor.md)；Phase 13 起为 FastAPI Web 服务 + HTTP 冻结烟测，见 [Phase 13 实施记录](../docs/phases/phase-13-web-service.md)。真实模型、embedding 和 QQ 账户尚未实连；模拟测试不代表真实服务验收，也不代表原文全部完成。
