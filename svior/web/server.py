@@ -93,8 +93,12 @@ def create_server(app, *, static_dir: Path | None = None) -> FastAPI:
     @web.post("/api/tasks")
     async def create_task(request: Request):
         body = await request.json()
-        return _json(await facade("create_task")(goal=body.get("goal", ""),
-            title=body.get("title", ""), acceptance=body.get("acceptance") or []), secrets)
+        kwargs = {"goal": body.get("goal", ""),
+                  "title": body.get("title", ""),
+                  "acceptance": body.get("acceptance") or []}
+        if body.get("dedupe_key"):
+            kwargs["dedupe_key"] = body["dedupe_key"]
+        return _json(await facade("create_task")(**kwargs), secrets)
 
     @web.get("/api/tasks/{task_id}")
     async def task_details(task_id: str):

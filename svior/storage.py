@@ -11,6 +11,7 @@ import json
 import sqlite3
 import struct
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -26,6 +27,29 @@ from .types import (
     TaskState,
     to_json,
 )
+
+RECOVERY_OWNER = "recovery"
+TERMINAL_TASK_STATES = (
+    TaskState.accepted,
+    TaskState.failed,
+    TaskState.cancelled,
+    TaskState.takeover,
+)
+CLAIMABLE_TASK_STATES = (
+    TaskState.created, TaskState.queued, TaskState.rework, TaskState.planned,
+    TaskState.leased, TaskState.executing, TaskState.reviewing,
+)
+_TERMINAL_VALUES = tuple(s.value for s in TERMINAL_TASK_STATES)
+_TERMINAL_SQL = ", ".join(f"'{s}'" for s in _TERMINAL_VALUES)
+_CLAIMABLE_VALUES = tuple(s.value for s in CLAIMABLE_TASK_STATES)
+_CLAIMABLE_SQL = ", ".join(f"'{s}'" for s in _CLAIMABLE_VALUES)
+_TASK_COLUMNS = (
+    "id", "title", "goal", "acceptance", "state", "created_at", "updated_at",
+    "attempts", "max_rework", "origin", "session_id", "workspace", "result",
+    "dedupe_key", "claim_owner", "claim_generation",
+)
+_TASK_SELECT = ", ".join(_TASK_COLUMNS)
+_TASK_MARKS = ", ".join("?" for _ in _TASK_COLUMNS)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -53,7 +77,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     origin TEXT NOT NULL DEFAULT '{}',
     session_id TEXT,
     workspace TEXT,
-    result TEXT NOT NULL DEFAULT '{}'
+    result TEXT NOT NULL DEFAULT '{}',
+    dedupe_key TEXT,
+    claim_owner TEXT,
+    claim_generation INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state, updated_at);
 
@@ -121,6 +148,17 @@ CREATE TABLE IF NOT EXISTS kv (
 );
 """
 
+_TASK_INDEXES = f"""
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_dedupe ON tasks(dedupe_key)
+    WHERE dedupe_key IS NOT NULL AND dedupe_key != '';
+CREATE INDEX IF NOT EXISTS idx_tasks_claimable
+    ON tasks(created_at, id)
+    WHERE claim_owner IS NULL AND state IN ({_CLAIMABLE_SQL});
+CREATE INDEX IF NOT EXISTS idx_tasks_recovery
+    ON tasks(claim_owner, created_at, id)
+    WHERE state NOT IN ({_TERMINAL_SQL});
+"""
+
 _HARD_DELETE_TRIGGERS = """
 CREATE TRIGGER IF NOT EXISTS memories_fts_ai AFTER INSERT ON memories BEGIN
     INSERT INTO memories_fts(rowid, content, memid) VALUES (new.rowid, new.content, new.id);
@@ -133,6 +171,102 @@ CREATE TRIGGER IF NOT EXISTS memories_fts_au AFTER UPDATE OF content ON memories
     INSERT INTO memories_fts(rowid, content, memid) VALUES (new.rowid, new.content, new.id);
 END;
 """
+
+
+class ClaimLost(RuntimeError):
+    """A guarded write found a stale claim, missing task, or terminal task."""
+
+    def __init__(self, task_id: str, reason: str = "claim is stale or task is terminal"):
+        super().__init__(f"{task_id}: {reason}")
+        self.task_id = task_id
+
+
+def _state_value(state: TaskState | str) -> str:
+    return state.value if isinstance(state, TaskState) else str(state)
+
+
+def _json_value(value: Any) -> str:
+    return value if isinstance(value, str) else to_json(value)
+
+
+def _task_values(task: Task) -> tuple[Any, ...]:
+    return (
+        task.id, task.title, task.goal, to_json(task.acceptance),
+        _state_value(task.state), task.created_at, task.updated_at,
+        task.attempts, task.max_rework, to_json(task.origin),
+        task.session_id, task.workspace, to_json(task.result),
+        task.dedupe_key or None, task.claim_owner,
+        int(task.claim_generation or 0),
+    )
+
+
+def _task_update_values(
+    task: Task, owner: Optional[str], generation: int,
+) -> tuple[Any, ...]:
+    return (
+        task.title, task.goal, to_json(task.acceptance),
+        _state_value(task.state), task.updated_at, task.attempts,
+        task.max_rework, to_json(task.origin), task.session_id,
+        task.workspace, to_json(task.result), owner, generation,
+    )
+
+
+def _write_kv(c: sqlite3.Connection, key: str, value: str) -> None:
+    c.execute(
+        "INSERT INTO kv(key, value) VALUES (?,?)"
+        " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value),
+    )
+
+
+def _write_run(c: sqlite3.Connection, run: Run) -> None:
+    c.execute(
+        "INSERT INTO runs(id, task_id, state, started_at, ended_at, result,"
+        " artifacts, worker, token_usage) VALUES (?,?,?,?,?,?,?,?,?)"
+        " ON CONFLICT(id) DO UPDATE SET state=excluded.state,"
+        " started_at=excluded.started_at, ended_at=excluded.ended_at,"
+        " result=excluded.result, artifacts=excluded.artifacts,"
+        " worker=excluded.worker, token_usage=excluded.token_usage",
+        (run.id, run.task_id, run.state.value, run.started_at, run.ended_at,
+         to_json(run.result), to_json(run.artifacts), run.worker,
+         to_json(run.token_usage)),
+    )
+
+
+@contextmanager
+def _transaction(c: sqlite3.Connection):
+    c.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        c.commit()
+    except BaseException:
+        try:
+            c.rollback()
+        except sqlite3.Error:
+            pass
+        raise
+
+
+def _resolve_claim(
+    task_id: Optional[str], expected_owner: Optional[str],
+    expected_generation: int,
+) -> Optional[tuple[str, Optional[str], int]]:
+    if task_id is None:
+        return None
+    return task_id, expected_owner, int(expected_generation or 0)
+
+
+def _assert_claim(
+    c: sqlite3.Connection, guard: tuple[str, Optional[str], int],
+) -> None:
+    task_id, owner, generation = guard
+    row = c.execute(
+        "SELECT claim_owner, claim_generation, state FROM tasks WHERE id=?",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        raise ClaimLost(task_id, "task not found")
+    if row[0] != owner or row[1] != generation or row[2] in _TERMINAL_VALUES:
+        raise ClaimLost(task_id)
 
 
 def pack_floats(vec: list[float]) -> bytes:
@@ -160,13 +294,28 @@ class Storage:
     def _init_sync(self) -> None:
         with self._lock:
             conn = sqlite3.connect(self.path, check_same_thread=False)
+            conn.isolation_level = None
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(SCHEMA)
+            self._migrate_sync(conn)
             conn.executescript(_HARD_DELETE_TRIGGERS)
             conn.commit()
             self._conn = conn
+
+    @staticmethod
+    def _migrate_sync(c: sqlite3.Connection) -> None:
+        columns = {row[1] for row in c.execute("PRAGMA table_info(tasks)")}
+        if "dedupe_key" not in columns:
+            c.execute("ALTER TABLE tasks ADD COLUMN dedupe_key TEXT")
+        if "claim_owner" not in columns:
+            c.execute("ALTER TABLE tasks ADD COLUMN claim_owner TEXT")
+        if "claim_generation" not in columns:
+            c.execute(
+                "ALTER TABLE tasks ADD COLUMN claim_generation"
+                " INTEGER NOT NULL DEFAULT 0")
+        c.executescript(_TASK_INDEXES)
 
     async def close(self) -> None:
         await asyncio.to_thread(self._close_sync)
@@ -230,29 +379,94 @@ class Storage:
         return await self._run(fn)
 
     # -- tasks ---------------------------------------------------------------
+    async def create_task(self, task: Task, records: Any, records_key: str) -> Task:
+        """Atomically INSERT a fresh task and its initial stage records.
+
+        A duplicate ``dedupe_key`` returns the existing Task without changing
+        that task or writing the supplied initial records.
+        """
+        if not records_key:
+            raise ValueError("records_key is required")
+        encoded = _json_value(records)
+        dedupe_key = task.dedupe_key or None
+        task.dedupe_key = dedupe_key
+        task.claim_owner = None
+        task.claim_generation = 0
+        insert_sql = (
+            f"INSERT INTO tasks({_TASK_SELECT}) VALUES ({_TASK_MARKS})"
+            f" RETURNING {_TASK_SELECT}"
+        )
+
+        def fn(c: sqlite3.Connection) -> Task:
+            created: Optional[Task] = None
+            with _transaction(c):
+                if dedupe_key is not None:
+                    row = c.execute(
+                        f"SELECT {_TASK_SELECT} FROM tasks WHERE dedupe_key=?",
+                        (dedupe_key,),
+                    ).fetchone()
+                    if row is not None:
+                        created = self._row_to_task(row)
+                if created is None:
+                    row = c.execute(insert_sql, _task_values(task)).fetchone()
+                    if row is None:
+                        raise RuntimeError("task INSERT did not return a row")
+                    c.execute(
+                        "INSERT INTO kv(key, value) VALUES (?,?)",
+                        (records_key, encoded),
+                    )
+                    created = self._row_to_task(row)
+            assert created is not None
+            return created
+
+        return await self._run(fn)
+
+    async def get_task_by_dedupe_key(self, dedupe_key: Optional[str]) -> Optional[Task]:
+        key = dedupe_key or None
+        if key is None:
+            return None
+
+        def fn(c: sqlite3.Connection) -> Optional[Task]:
+            row = c.execute(
+                f"SELECT {_TASK_SELECT} FROM tasks WHERE dedupe_key=?", (key,)
+            ).fetchone()
+            return self._row_to_task(row) if row else None
+
+        return await self._run(fn)
+
     async def upsert_task(self, task: Task) -> None:
+        """Legacy projection path.
+
+        INSERT is unrestricted for fixtures and old state rows, but an UPDATE
+        may only touch an unclaimed, generation-zero, non-terminal task. The
+        scheduler must use ``update_task`` with an explicit claim token.
+        """
+        sql = (
+            f"INSERT INTO tasks({_TASK_SELECT}) VALUES ({_TASK_MARKS})"
+            " ON CONFLICT(id) DO UPDATE SET title=excluded.title,"
+            " goal=excluded.goal, acceptance=excluded.acceptance,"
+            " state=excluded.state, updated_at=excluded.updated_at,"
+            " attempts=excluded.attempts, max_rework=excluded.max_rework,"
+            " origin=excluded.origin, session_id=excluded.session_id,"
+            " workspace=excluded.workspace, result=excluded.result,"
+            " dedupe_key=excluded.dedupe_key"
+            f" WHERE claim_owner IS NULL AND claim_generation=0"
+            f" AND state NOT IN ({_TERMINAL_SQL})"
+        )
+
         def fn(c: sqlite3.Connection) -> None:
-            c.execute(
-                "INSERT INTO tasks(id, title, goal, acceptance, state, created_at,"
-                " updated_at, attempts, max_rework, origin, session_id, workspace, result)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
-                " ON CONFLICT(id) DO UPDATE SET title=excluded.title, goal=excluded.goal,"
-                " acceptance=excluded.acceptance, state=excluded.state,"
-                " updated_at=excluded.updated_at, attempts=excluded.attempts,"
-                " origin=excluded.origin, session_id=excluded.session_id,"
-                " workspace=excluded.workspace, result=excluded.result",
-                (task.id, task.title, task.goal, to_json(task.acceptance),
-                 task.state.value, task.created_at, task.updated_at, task.attempts,
-                 task.max_rework, to_json(task.origin), task.session_id,
-                 task.workspace, to_json(task.result)),
-            )
+            cur = c.execute(sql, _task_values(task))
             c.commit()
+            if cur.rowcount != 1:
+                raise ClaimLost(task.id, "legacy upsert cannot overwrite a claimed or terminal task")
 
         await self._run(fn)
 
     async def get_task(self, task_id: str) -> Optional[Task]:
         def fn(c: sqlite3.Connection):
-            r = c.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            r = c.execute(
+                f"SELECT {_TASK_SELECT} FROM tasks WHERE id=?", (task_id,)
+            ).fetchone()
             return self._row_to_task(r) if r else None
 
         return await self._run(fn)
@@ -266,17 +480,142 @@ class Storage:
             if state_list:
                 marks = ",".join("?" for _ in state_list)
                 rows = c.execute(
-                    f"SELECT * FROM tasks WHERE state IN ({marks})"
+                    f"SELECT {_TASK_SELECT} FROM tasks WHERE state IN ({marks})"
                     " ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
-                    (*[s.value for s in state_list], limit, offset),
+                    (*[_state_value(s) for s in state_list], limit, offset),
                 ).fetchall()
             else:
                 rows = c.execute(
-                    "SELECT * FROM tasks ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?", (limit, offset)
+                    f"SELECT {_TASK_SELECT} FROM tasks"
+                    " ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
+                    (limit, offset),
                 ).fetchall()
             return [self._row_to_task(r) for r in rows]
 
         return await self._run(fn)
+
+    async def claim_next(self, worker_id: str) -> Optional[Task]:
+        sql = f"""
+            UPDATE tasks SET claim_owner=?, claim_generation=claim_generation+1
+            WHERE id = (
+                SELECT id FROM tasks INDEXED BY idx_tasks_claimable
+                WHERE claim_owner IS NULL AND state IN ({_CLAIMABLE_SQL})
+                ORDER BY created_at, id LIMIT 1
+            )
+            AND claim_owner IS NULL AND state IN ({_CLAIMABLE_SQL})
+            RETURNING {_TASK_SELECT}
+        """
+
+        def fn(c: sqlite3.Connection) -> Optional[Task]:
+            with _transaction(c):
+                row = c.execute(sql, (worker_id,)).fetchone()
+            return self._row_to_task(row) if row else None
+
+        return await self._run(fn)
+
+    async def claim_task(self, task_id: str, worker_id: str) -> Optional[Task]:
+        """Recovery/interrupt claim: take over any non-terminal task.
+
+        Startup classification uses this before Workers start; a concurrent
+        interrupt also uses it to fence an active Worker. Old owners are
+        replaced and the generation increments to invalidate stale writes.
+        """
+        sql = f"""
+            UPDATE tasks SET claim_owner=?, claim_generation=claim_generation+1
+            WHERE id=? AND state NOT IN ({_TERMINAL_SQL})
+            RETURNING {_TASK_SELECT}
+        """
+
+        def fn(c: sqlite3.Connection) -> Optional[Task]:
+            with _transaction(c):
+                row = c.execute(sql, (worker_id, task_id)).fetchone()
+            return self._row_to_task(row) if row else None
+
+        return await self._run(fn)
+
+    async def prepare_recovery(self) -> int:
+        """Quarantine every preexisting non-terminal task before classification."""
+        sql = f"""
+            UPDATE tasks SET claim_owner=?, claim_generation=claim_generation+1
+            WHERE state NOT IN ({_TERMINAL_SQL})
+            AND claim_owner IS NOT ?
+        """
+
+        def fn(c: sqlite3.Connection) -> int:
+            with _transaction(c):
+                cur = c.execute(sql, (RECOVERY_OWNER, RECOVERY_OWNER))
+                return cur.rowcount
+
+        return await self._run(fn)
+
+    async def release_claim(
+        self, task_id: str, *, expected_owner: Optional[str],
+        expected_generation: int,
+    ) -> bool:
+        sql = (
+            "UPDATE tasks SET claim_owner=NULL WHERE id=?"
+            " AND claim_owner IS ? AND claim_generation=?"
+            f" AND state NOT IN ({_TERMINAL_SQL})"
+        )
+
+        def fn(c: sqlite3.Connection) -> bool:
+            with _transaction(c):
+                cur = c.execute(
+                    sql, (task_id, expected_owner, int(expected_generation)),
+                )
+                return cur.rowcount == 1
+
+        return await self._run(fn)
+
+    async def update_task(
+        self, task: Task, *, expected_owner: Optional[str],
+        expected_generation: int, release: bool = False,
+        records: Any = None, records_key: Optional[str] = None,
+        runs: Iterable[Run] = (),
+    ) -> bool:
+        """Conditionally commit task, stage records, and Run projections.
+
+        ``expected_owner`` is a null-safe token: pass None for an unclaimed
+        task. A terminal target state always releases the claim. All supplied
+        writes and the release are one SQLite transaction.
+        """
+        if records is not None and not records_key:
+            raise ValueError("records_key is required when records are supplied")
+        encoded = _json_value(records) if records is not None else None
+        run_values = tuple(runs)
+        generation = int(expected_generation)
+        target = _state_value(task.state)
+        should_release = release or target in _TERMINAL_VALUES
+        new_owner = None if should_release else expected_owner
+        sql = (
+            "UPDATE tasks SET title=?, goal=?, acceptance=?, state=?,"
+            " updated_at=?, attempts=?, max_rework=?, origin=?,"
+            " session_id=?, workspace=?, result=?, claim_owner=?,"
+            " claim_generation=? WHERE id=? AND claim_owner IS ?"
+            f" AND claim_generation=? AND state NOT IN ({_TERMINAL_SQL})"
+        )
+        args = (
+            *_task_update_values(task, new_owner, generation),
+            task.id, expected_owner, generation,
+        )
+
+        def fn(c: sqlite3.Connection) -> bool:
+            with _transaction(c):
+                cur = c.execute(sql, args)
+                if cur.rowcount != 1:
+                    return False
+                if encoded is not None:
+                    assert records_key is not None
+                    _write_kv(c, records_key, encoded)
+                for run in run_values:
+                    _write_run(c, run)
+            return True
+
+        ok = await self._run(fn)
+        if ok:
+            task.claim_owner = new_owner
+            task.claim_generation = generation
+        return ok
 
     @staticmethod
     def _row_to_task(r) -> Task:
@@ -285,30 +624,39 @@ class Storage:
             state=TaskState(r[4]), created_at=r[5], updated_at=r[6],
             attempts=r[7], max_rework=r[8], origin=json.loads(r[9]),
             session_id=r[10], workspace=r[11], result=json.loads(r[12]),
+            dedupe_key=r[13] if len(r) > 13 else None,
+            claim_owner=r[14] if len(r) > 14 else None,
+            claim_generation=int(r[15] or 0) if len(r) > 15 else 0,
         )
 
     # -- runs ------------------------------------------------------------------
-    async def upsert_run(self, run: Run) -> None:
+    async def upsert_run(
+        self, run: Run, *, task_id: Optional[str] = None,
+        expected_owner: Optional[str] = None,
+        expected_generation: int = 0,
+    ) -> None:
+        guard = _resolve_claim(
+            task_id, expected_owner, expected_generation)
+        if guard is not None and run.task_id and run.task_id != guard[0]:
+            raise ValueError("run belongs to a different task")
+
         def fn(c: sqlite3.Connection) -> None:
-            c.execute(
-                "INSERT INTO runs(id, task_id, state, started_at, ended_at, result,"
-                " artifacts, worker, token_usage) VALUES (?,?,?,?,?,?,?,?,?)"
-                " ON CONFLICT(id) DO UPDATE SET state=excluded.state,"
-                " started_at=excluded.started_at, ended_at=excluded.ended_at,"
-                " result=excluded.result, artifacts=excluded.artifacts,"
-                " worker=excluded.worker, token_usage=excluded.token_usage",
-                (run.id, run.task_id, run.state.value, run.started_at, run.ended_at,
-                 to_json(run.result), to_json(run.artifacts), run.worker,
-                 to_json(run.token_usage)),
-            )
-            c.commit()
+            if guard is None:
+                _write_run(c, run)
+                c.commit()
+                return
+            with _transaction(c):
+                _assert_claim(c, guard)
+                _write_run(c, run)
 
         await self._run(fn)
 
     async def list_runs(self, task_id: str) -> list[Run]:
         def fn(c: sqlite3.Connection):
             rows = c.execute(
-                "SELECT * FROM runs WHERE task_id=? ORDER BY started_at", (task_id,)
+                "SELECT id, task_id, state, started_at, ended_at, result,"
+                " artifacts, worker, token_usage FROM runs"
+                " WHERE task_id=? ORDER BY started_at", (task_id,)
             ).fetchall()
             out = []
             for r in rows:
@@ -500,29 +848,36 @@ class Storage:
 
         return await self._run(fn)
 
-    async def kv_set(self, key: str, value: str) -> None:
+    async def kv_set(
+        self, key: str, value: str, *, task_id: Optional[str] = None,
+        expected_owner: Optional[str] = None,
+        expected_generation: int = 0,
+    ) -> None:
+        """Write a kv value, optionally fenced by a task claim token."""
+        guard = _resolve_claim(
+            task_id, expected_owner, expected_generation)
+        encoded = _json_value(value)
+
         def fn(c: sqlite3.Connection) -> None:
-            c.execute(
-                "INSERT INTO kv(key, value) VALUES (?,?)"
-                " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value),
-            )
-            c.commit()
+            if guard is None:
+                _write_kv(c, key, encoded)
+                c.commit()
+                return
+            with _transaction(c):
+                _assert_claim(c, guard)
+                _write_kv(c, key, encoded)
 
         await self._run(fn)
 
     async def kv_compare_set(self, key: str, expect: Optional[str], new: str) -> bool:
         """Atomic compare-and-set used for lease claiming."""
         def fn(c: sqlite3.Connection) -> bool:
-            with c:
-                c.execute("BEGIN IMMEDIATE")
+            with _transaction(c):
                 r = c.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
                 cur = r[0] if r else None
                 if cur != expect:
                     return False
-                c.execute(
-                    "INSERT INTO kv(key, value) VALUES (?,?)"
-                    " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, new),
-                )
+                _write_kv(c, key, new)
                 return True
 
         return await self._run(fn)

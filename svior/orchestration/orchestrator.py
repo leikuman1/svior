@@ -1,39 +1,42 @@
 """LangGraph-backed plan/execute/verify/review orchestration.
 
-The workflow is a real LangGraph StateGraph (see ``graph.py``). One worker
-per dequeue runs a task's graph to completion via ``astream``; nodes invoke
-the injected runtime executor for planner/executor/reviewer roles and
-perform independent artifact verification. LangGraph checkpoints (one per
-completed node) live in their own SQLite database next to the workspace
-root, namespaced per task through the checkpointer thread id. svior's
-Storage keeps the domain projection — Task/Run rows, the public event log
-and per-stage records — and remains the single source of truth for the app
-and desktop.
+The workflow is a real LangGraph StateGraph (see ``graph.py``). Workers
+claim tasks directly from the SQLite Task table and run a task's graph to
+completion via ``astream``; nodes invoke the injected runtime executor for
+planner/executor/reviewer roles and perform independent artifact
+verification. LangGraph checkpoints (one per completed node) live in their
+own SQLite database next to the workspace root, namespaced per task through
+the checkpointer thread id. svior's Storage keeps the domain projection —
+Task/Run rows, the public event log and per-stage records — and remains the
+single source of truth for the app and web service.
 
 Crash safety: a checkpoint is written only after a node completes, so a
 resume would replay an interrupted node from its start. Durable stage
 records make that safe — a completed record is replayed as pure state (the
 role is never re-invoked, so external effects are not repeated), a record
 found mid-run escalates to human takeover, and only a missing record runs
-the role. Startup classifies every non-terminal task against its records
-and checkpoint before resuming anything.
+the role. Startup claims and classifies every non-terminal task against its
+records and checkpoint before any Worker is allowed to claim a task. An
+owner/generation claim fences all subsequent task, Run and stage writes.
 """
 from __future__ import annotations
 
 import asyncio
 import inspect
 import json
+import math
 import os
 import uuid
+from contextvars import ContextVar
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Iterable, Optional
 
 import aiosqlite
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from ..bus import EventBus
-from ..storage import Storage
+from ..storage import ClaimLost as StorageClaimLost, Storage
 from ..types import Artifact, Event, EventKind, Run, RunState, Task, TaskState, now
 from .artifacts import all_present, validate_all
 from .graph import GraphState, build_graph
@@ -52,6 +55,13 @@ RECORDS_PREFIX = "orch:stages:"          # durable stage records (v2)
 LEGACY_PREFIX = "orch:state:"            # pre-LangGraph orchestrator blob
 CHECKPOINT_DB_NAME = "graph-checkpoints.db"
 THREAD_NAMESPACE = "svior.v1"           # task ids never mix inside the DB
+POLL_INTERVAL = 0.25                    # short idle poll, never a busy loop
+_current_claim: ContextVar[Optional[Task]] = ContextVar(
+    "svior_task_claim", default=None)
+
+
+class ClaimLost(RuntimeError):
+    """The task was cancelled, taken over or reclaimed while a role ran."""
 
 
 def _short(text: Any, limit: int = 300) -> str:
@@ -80,11 +90,12 @@ class Orchestrator:
                  workspace_root: Path, workers: int = 2, queue_size: int = 32, *,
                  max_rework: int = 1, role_timeout: float = 900.0,
                  lease_ttl: float = 60.0, heartbeat: float = 20.0,
-                 use_worktree: bool = False, keep_worktrees: bool = False):
-        # lease_ttl/heartbeat are accepted for API compatibility; worker
-        # fencing is now single-process (bounded queue + durable records).
-        if workers < 1 or queue_size < 1:
-            raise ValueError("workers and queue_size must be >= 1")
+                 use_worktree: bool = False, keep_worktrees: bool = False,
+                 poll_interval: float = POLL_INTERVAL):
+        # lease_ttl/heartbeat are accepted for API compatibility; a short
+        # poll (optionally woken by submit) replaces the in-memory queue.
+        if workers < 1 or queue_size < 1 or not math.isfinite(poll_interval) or poll_interval <= 0:
+            raise ValueError("workers and queue_size must be >= 1; poll_interval must be > 0")
         self.storage, self.bus, self._executor = storage, bus, executor
         try:
             params = inspect.signature(executor).parameters
@@ -97,18 +108,60 @@ class Orchestrator:
         self.max_rework, self.role_timeout = max_rework, role_timeout
         self.use_worktree, self.keep_worktrees = use_worktree, keep_worktrees
         self.checkpoint_path = self.workspace_root.parent / CHECKPOINT_DB_NAME
-        self._queue: asyncio.Queue[str] = asyncio.Queue(queue_size)
-        self._workers: list[asyncio.Task] = []
         self._graph = None
         self._saver: Optional[AsyncSqliteSaver] = None
         self._conn: Optional[aiosqlite.Connection] = None
         self._started = self._stopping = False
-        self._queued: set[str] = set()
-        self._inflight: set[str] = set()
+        self._workers: list[asyncio.Task] = []
+        self._wakeup = asyncio.Event()
+        self._poll_interval = poll_interval
         self._cancel_events: dict[str, asyncio.Event] = {}
-        self._refill_pending = False
         self._instance = uuid.uuid4().hex
         self._owner = f"orch-{os.getpid()}-{self._instance[:8]}"
+
+    def _claim(self) -> Optional[Task]:
+        return _current_claim.get()
+
+    def _claim_args(self, claim: Optional[Task] = None) -> dict:
+        claim = claim or self._claim()
+        if claim is None:
+            return {"task_id": None, "expected_owner": None,
+                    "expected_generation": None}
+        return {"task_id": claim.id,
+                "expected_owner": claim.claim_owner,
+                "expected_generation": claim.claim_generation}
+
+    async def _save_records(self, task_id: str, records: dict) -> None:
+        await self.storage.kv_set(
+            RECORDS_PREFIX + task_id,
+            json.dumps(records, ensure_ascii=False),
+            **self._claim_args())
+
+    async def _save_run(self, run: Run, claim: Optional[Task] = None) -> None:
+        await self.storage.upsert_run(run, **self._claim_args(claim))
+
+    async def _save_task(self, task: Task, *, release: bool = False,
+                         records: Optional[dict] = None,
+                         runs: Iterable[Run] = ()) -> None:
+        claim = self._claim()
+        expected = (task.claim_owner, task.claim_generation)
+        if claim is not None and claim.id == task.id:
+            expected = (claim.claim_owner, claim.claim_generation)
+        if not await self.storage.update_task(
+                task, expected_owner=expected[0],
+                expected_generation=expected[1], release=release,
+                records=records, records_key=RECORDS_PREFIX + task.id
+                if records is not None else None, runs=runs):
+            raise ClaimLost(task.id)
+
+    async def _refresh(self, task_id: str) -> Optional[Task]:
+        """The claim token survives business-state projections in a worker."""
+        claim = self._claim()
+        task = await self.storage.get_task(task_id)
+        if claim is not None and claim.id == task_id and task is not None:
+            task.claim_owner = claim.claim_owner
+            task.claim_generation = claim.claim_generation
+        return task
 
     # ------------------------------------------------------------------
     # durable stage records (effect log + task_details projection)
@@ -120,14 +173,12 @@ class Orchestrator:
             return None
         try:
             records = json.loads(raw)
-        except ValueError:
-            return None
-        return records if isinstance(records, dict) else None
+        except ValueError as exc:
+            raise UncertainInterrupt("unreadable durable stage records") from exc
+        if not isinstance(records, dict) or not isinstance(records.get("stages"), dict):
+            raise UncertainInterrupt("invalid durable stage records")
+        return records
 
-    async def _save_records(self, task_id: str, records: dict) -> None:
-        await self.storage.kv_set(
-            RECORDS_PREFIX + task_id,
-            json.dumps(records, ensure_ascii=False))
 
     @staticmethod
     def _init_records(task: Task, retention: Optional[dict] = None) -> dict:
@@ -155,10 +206,11 @@ class Orchestrator:
         self._conn, self._saver = conn, saver
         self._graph = build_graph(self, checkpointer=saver)
         self._started, self._stopping = True, False
+        await self.storage.prepare_recovery()
+        await self._recover()
         self._workers = [asyncio.create_task(self._worker(
             f"orch-{os.getpid()}-{self._instance}-{i}"))
             for i in range(self.workers_count)]
-        await self._recover()
         await self._emit(EventKind.lifecycle, {
             "component": "orchestrator", "state": "started",
             "workers": self.workers_count, "queue_size": self.queue_size})
@@ -169,6 +221,7 @@ class Orchestrator:
         self._stopping = True
         for event in self._cancel_events.values():
             event.set()
+        self._wakeup.set()
         for worker in self._workers:
             worker.cancel()
         await asyncio.gather(*self._workers, return_exceptions=True)
@@ -182,9 +235,7 @@ class Orchestrator:
         # Records of a stage interrupted by stop deliberately survive: the
         # role may have performed effects before cancellation reached its
         # runtime, so restart must demand inspection instead of replaying.
-        self._queue = asyncio.Queue(self.queue_size)
-        self._queued.clear()
-        self._inflight.clear()
+        # Claims also survive; only startup classification may release them.
         self._started = False
         await self._emit(EventKind.lifecycle,
                          {"component": "orchestrator", "state": "stopped"})
@@ -192,15 +243,21 @@ class Orchestrator:
     async def submit(self, goal: str, title: str = "",
                      acceptance: Optional[list[str]] = None,
                      origin: Optional[dict] = None, session_id: str = "local",
-                     workspace: Optional[str] = None) -> Task:
+                     workspace: Optional[str] = None,
+                     dedupe_key: Optional[str] = None) -> Task:
         goal = (goal or "").strip()
         if not goal:
             raise ValueError("goal must be a non-empty string")
+        key = (dedupe_key or "").strip() or None
+        if key:
+            existing = await self.storage.get_task_by_dedupe_key(key)
+            if existing is not None:
+                return existing
         task = Task(title=(title or goal[:60]).strip(), goal=goal,
                     acceptance=[a for a in (acceptance or [])
                                 if isinstance(a, str) and a.strip()],
                     origin=dict(origin or {}), session_id=session_id,
-                    max_rework=self.max_rework)
+                    max_rework=self.max_rework, dedupe_key=key)
         ws = Path(workspace) if workspace else self.workspace_root / task.id
         await asyncio.to_thread(ws.mkdir, parents=True, exist_ok=True)
         retention = None
@@ -216,15 +273,18 @@ class Orchestrator:
         task.workspace = str(ws)
         task.transition(TaskState.queued)
         records = self._init_records(task, retention)
-        await self.storage.upsert_task(task)
-        await self._save_records(task.id, records)
-        await self._emit(EventKind.task_created, {
+        submitted_id = task.id
+        # A task and its initial stage records become visible together.
+        task = await self.storage.create_task(
+            task, records, RECORDS_PREFIX + task.id)
+        if task.id != submitted_id:
+            # A concurrent identical request won; its Task/record pair is
+            # already complete and this submission must not emit a duplicate.
+            return task
+        await self._safe_emit(EventKind.task_created, {
             "component": "orchestrator", "action": "task.created",
             "title": task.title, "session_id": session_id}, task)
-        if not self._enqueue(task.id):
-            await self._close_task(task, TaskState.failed, "task queue full",
-                                   {"accepted": False, "error": "task queue full",
-                                    "output": ""}, RunState.error)
+        self._wakeup.set()
         return task
 
     async def cancel(self, task_id: str) -> bool:
@@ -262,68 +322,65 @@ class Orchestrator:
     # worker pool
     # ------------------------------------------------------------------
 
-    def _enqueue(self, task_id: str) -> bool:
-        if task_id in self._queued or task_id in self._inflight:
-            return True
-        try:
-            self._queue.put_nowait(task_id)
-        except asyncio.QueueFull:
-            return False
-        self._queued.add(task_id)
-        return True
-
-    async def _refill(self) -> None:
-        """Pull waiting tasks into queue capacity as workers free up."""
-        if self._stopping or not self._started or self._refill_pending:
-            return
-        self._refill_pending = True
-        try:
-            tasks = await self.storage.list_tasks(
-                states=[*FRESH_STATES, TaskState.rework], limit=2147483647)
-            for old in reversed(tasks):  # oldest first
-                if self._stopping:
-                    return
-                if not self._enqueue(old.id):
-                    return
-        finally:
-            self._refill_pending = False
-
     async def _worker(self, worker_id: str) -> None:
         while not self._stopping:
-            task_id = await self._queue.get()
-            self._queued.discard(task_id)
-            if task_id in self._inflight:
-                self._queue.task_done()
-                continue
-            self._inflight.add(task_id)
             try:
-                await self._run_task(task_id)
+                task = await self.storage.claim_next(worker_id)
+            except Exception as exc:
+                await self._safe_publish(EventKind.error, {
+                    "component": "orchestrator", "reason": repr(exc),
+                    "worker": worker_id})
+                task = None
+            if task is None:
+                self._wakeup.clear()
+                try:
+                    await asyncio.wait_for(self._wakeup.wait(),
+                                           self._poll_interval)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+            token = _current_claim.set(task)
+            try:
+                await self._run_task(task)
             except asyncio.CancelledError:
                 raise
+            except (ClaimLost, StorageClaimLost):
+                pass  # A newer terminal state or claim already won.
             except UncertainInterrupt as exc:
-                await self._best_effort_uncertain(task_id, str(exc))
+                await self._best_effort_uncertain(task.id, str(exc))
             except Exception as exc:
-                await self._emit(EventKind.error, {
+                await self._safe_emit(EventKind.error, {
                     "component": "orchestrator", "reason": repr(exc),
-                    "task_id": task_id})
-                await self._best_effort_uncertain(task_id, repr(exc))
+                    "task_id": task.id})
+                await self._best_effort_uncertain(task.id, repr(exc))
             finally:
-                self._cancel_events.pop(task_id, None)
-                self._inflight.discard(task_id)
-                self._queue.task_done()
-                asyncio.create_task(self._refill())
+                self._cancel_events.pop(task.id, None)
+                # Completion releases the claim atomically with its result.
+                # An interrupted or unprojected workflow remains claimed for
+                # startup classification; it must never be blindly retried.
+                _current_claim.reset(token)
+                self._wakeup.set()
 
     async def _best_effort_uncertain(self, task_id: str, reason: str) -> None:
         try:
-            await self._uncertain(task_id, reason)
+            snapshot = await self._graph.aget_state(
+                {"configurable": {"thread_id": thread_id(task_id)}})
+            outcome = (snapshot.values or {}).get("outcome") if snapshot else None
+            if outcome:
+                # Preserve an already durable outcome through a projection
+                # outage; failed persistence leaves the claim quarantined.
+                await self._project_terminal_outcome(task_id, outcome)
+            else:
+                await self._uncertain(task_id, reason)
         except Exception as exc:
             # Storage itself may be the failure; never kill the worker pool.
             await self._safe_publish(EventKind.error, {
                 "component": "orchestrator", "reason": repr(exc),
                 "task_id": task_id})
 
-    async def _run_task(self, task_id: str) -> None:
-        task = await self.storage.get_task(task_id)
+    async def _run_task(self, claim: Task) -> None:
+        task_id = claim.id
+        task = await self._refresh(task_id)
         if task is None or task.state in TERMINAL_STATES:
             return
         cancel = asyncio.Event()
@@ -346,12 +403,12 @@ class Orchestrator:
                             config: dict) -> None:
         try:
             async for chunk in self._graph.astream(
-                    payload, config, stream_mode="updates"):
+                    payload, config, stream_mode="updates", durability="sync"):
                 for node, update in (chunk or {}).items():
                     if node == "finish" and isinstance(update, dict) \
                             and update.get("outcome"):
                         await self._project_terminal_outcome(task_id, update["outcome"])
-        except TaskAborted:
+        except (TaskAborted, ClaimLost, StorageClaimLost):
             pass  # terminal state already projected by cancel/takeover
 
     async def _project_terminal_outcome(self, task_id: str, outcome: dict) -> None:
@@ -364,6 +421,8 @@ class Orchestrator:
                 return
             except asyncio.CancelledError:
                 raise
+            except (ClaimLost, StorageClaimLost):
+                raise  # Never retry against a newer claim or terminal state.
             except Exception:
                 if attempt == 2:
                     raise
@@ -377,14 +436,16 @@ class Orchestrator:
         return Path(task.workspace) if task.workspace else self.workspace_root / task.id
 
     async def _live_task(self, task_id: str) -> Task:
-        task = await self.storage.get_task(task_id)
+        task = await self._refresh(task_id)
         if task is None or task.state in TERMINAL_STATES:
             raise TaskAborted(task_id)
         return task
 
     async def _role_node(self, state: GraphState, role: str) -> dict:
         """Shared planner/executor/reviewer node body with replay safety."""
-        task = await self._live_task(state["task_id"])
+        task = await self._refresh(state["task_id"])
+        if task is None or task.state in TERMINAL_STATES:
+            raise TaskAborted(state["task_id"])
         task_id = task.id
         attempt = int(state.get("attempt", 0))
         records = await self._load_records(task_id) or self._init_records(task)
@@ -410,7 +471,6 @@ class Orchestrator:
                 update["run_id"], update["started_at"] = run.id, run.started_at
                 records.setdefault("runs", {})[str(attempt)] = {
                     "id": run.id, "started_at": run.started_at}
-                await self.storage.upsert_run(run)
             records["seq"] = records.get("seq", 0) + 1
             records["stages"][key] = {
                 "role": role, "attempt": attempt,
@@ -418,7 +478,9 @@ class Orchestrator:
                 "status": "running", "started_at": now(), "owner": self._owner}
             records["attempt"] = attempt
             records["phase"], records["status"] = role, "running"
-            await self._save_records(task_id, records)
+            # Stage "running" and its Run must be durable before effects.
+            runs = [run] if not state.get("run_id") else []
+            await self._save_task(task, records=records, runs=runs)
             await self._set_state(task, {"planner": TaskState.leased,
                 "executor": TaskState.executing,
                 "reviewer": TaskState.reviewing}[role],
@@ -438,6 +500,7 @@ class Orchestrator:
             # late role result: re-check terminal state before committing.
             task = await self._live_task(task_id)
             update[f"{role}_result"] = result
+
             if role == "planner":
                 update["plan"] = self._parse_plan(result["output"])
             if not result["ok"]:
@@ -450,11 +513,13 @@ class Orchestrator:
             if role == "planner":
                 record["plan"] = update["plan"]
             records["phase"], records["status"] = role, "completed"
-            await self._save_records(task_id, records)
+            run = await self._run_projection(task, attempt, records=records)
+            await self._save_task(task, records=records,
+                                  runs=[run] if run else ())
         # Idempotent projections run on both the fresh and the replay path.
         # A concurrent cancel/takeover wins: never project a non-terminal
         # transition or a running Run onto a terminal task.
-        task = await self.storage.get_task(task_id)
+        task = await self._refresh(task_id)
         if task is None or task.state in TERMINAL_STATES:
             raise TaskAborted(task_id)
         if role == "planner":
@@ -529,7 +594,7 @@ class Orchestrator:
                 update["failure"] = {"reason": reason, "run_state": "done"}
         # Persist the verdict inside the stage record so replays route the
         # same way without re-invoking the reviewer.
-        task = await self.storage.get_task(state["task_id"])
+        task = await self._refresh(state["task_id"])
         if task is not None and task.state not in TERMINAL_STATES:
             records = await self._load_records(task.id)
             if records is not None:
@@ -550,7 +615,9 @@ class Orchestrator:
         task.attempts = failures
         task.result = {"accepted": False, "error": failure["reason"],
                        "output": "", "attempts": failures}
-        await self._set_state(task, TaskState.queued, "rework scheduled")
+        # Keep the Worker's claim through rework; releasing here would let
+        # another Worker claim the same graph before it has finished.
+        await self._set_state(task, TaskState.rework, "rework scheduled")
         return {"attempt": failures, "run_id": "", "started_at": 0.0,
                 "plan": {}, "planner_result": {}, "executor_result": {},
                 "evidence": [], "evidence_ok": False, "reviewer_result": {},
@@ -592,27 +659,31 @@ class Orchestrator:
     # ------------------------------------------------------------------
 
     async def _project_outcome(self, task_id: str, outcome: dict) -> None:
-        task = await self.storage.get_task(task_id)
+        task = await self._refresh(task_id)
         if task is None or task.state in TERMINAL_STATES:
             return
         records = await self._load_records(task_id) or {}
         attempt = int(outcome.get("attempts", records.get("attempt", task.attempts)))
         result = dict(outcome.get("result") or {})
         result.setdefault("attempts", attempt)
-        await self._sync_run(task, min(attempt, records.get("attempt", attempt)),
-                             RunState(outcome.get("run_state", "error")), result)
+        run = await self._run_projection(
+            task, min(attempt, records.get("attempt", attempt)),
+            RunState(outcome.get("run_state", "error")), result)
         task.attempts = max(task.attempts, attempt)
         await self._close_task(task, TaskState(outcome["state"]),
                                outcome.get("reason", ""), result,
-                               RunState(outcome.get("run_state", "error")))
+                               RunState(outcome.get("run_state", "error")),
+                               runs=[run] if run else ())
 
     async def _close_task(self, task: Task, target: TaskState, reason: str,
                           result: dict, run_state: RunState,
-                          run_id: Optional[str] = None) -> None:
+                          run_id: Optional[str] = None,
+                          records: Optional[dict] = None,
+                          runs: Iterable[Run] = ()) -> None:
         previous = task.state
         task.result = result
         task.transition(target)
-        await self.storage.upsert_task(task)
+        await self._save_task(task, release=True, records=records, runs=runs)
         if previous != target:
             await self._safe_emit(EventKind.task_state, {
                 "from": previous.value, "to": target.value, "reason": reason,
@@ -627,29 +698,42 @@ class Orchestrator:
                 "summary": reason}, task, run_id)
 
     async def _interrupt(self, task_id: str, target: TaskState, reason: str) -> bool:
-        task = await self.storage.get_task(task_id)
-        if task is None or task.state in TERMINAL_STATES:
+        # Startup classification exclusively holds the claim; a concurrent
+        # user cancel must fence that classifier before writing a terminal row.
+        claim = await self.storage.claim_task(task_id, f"interrupt-{uuid.uuid4().hex}")
+        if claim is None or claim.state in TERMINAL_STATES:
             return False
-        records = await self._load_records(task_id) or self._init_records(task)
-        attempt = int(records.get("attempt", task.attempts))
-        run_id = (records.get("runs", {}).get(str(attempt)) or {}).get("id")
-        for record in records["stages"].values():
-            if record.get("status") == "running":
-                record.update(status="interrupted", ended_at=now(), error=reason)
-        await self._save_records(task_id, records)
-        if run_id:
-            await self._sync_run(task, attempt, RunState.cancelled,
-                                 {"accepted": False, "error": reason})
-        event = self._cancel_events.get(task_id)
-        if event:
-            event.set()
-        await self._close_task(task, target, reason,
-                               {"accepted": False, "error": reason, "output": ""},
-                               RunState.cancelled, run_id)
-        return True
+        token = _current_claim.set(claim)
+        cancel = self._cancel_events.get(task_id)
+        try:
+            task = claim
+            records = await self._load_records(task_id) or self._init_records(task)
+            attempt = int(records.get("attempt", task.attempts))
+            run_id = (records.get("runs", {}).get(str(attempt)) or {}).get("id")
+            for record in records["stages"].values():
+                if record.get("status") == "running":
+                    record.update(status="interrupted", ended_at=now(), error=reason)
+            run = await self._run_projection(task, attempt, RunState.cancelled,
+                                             {"accepted": False, "error": reason}, records)
+            # Terminal Task, stage records, Run and claim release are committed
+            # together; a late Worker write can no longer win after this point.
+            await self._close_task(
+                task, target, reason,
+                {"accepted": False, "error": reason, "output": ""},
+                RunState.cancelled, run_id,
+                records=records, runs=[run] if run else ())
+            return True
+        except (ClaimLost, StorageClaimLost):
+            return False
+        finally:
+            # Revocation has already fenced the Worker. Stop its runtime
+            # even if storing the interrupted projection failed.
+            if cancel is not None:
+                cancel.set()
+            _current_claim.reset(token)
 
     async def _uncertain(self, task_id: str, reason: str) -> None:
-        task = await self.storage.get_task(task_id)
+        task = await self._refresh(task_id)
         if task is None or task.state in TERMINAL_STATES:
             return
         records = await self._load_records(task_id) or self._init_records(task)
@@ -658,17 +742,16 @@ class Orchestrator:
         for record in records["stages"].values():
             if record.get("status") == "running":
                 record.update(status="interrupted", ended_at=now(), error=reason)
-        await self._save_records(task_id, records)
-        if run_id:
-            await self._sync_run(task, attempt, RunState.error,
-                                 {"accepted": False, "error": reason})
+        run = await self._run_projection(task, attempt, RunState.error,
+                                         {"accepted": False, "error": reason}, records)
         task.attempts = max(task.attempts, attempt)
         await self._close_task(
             task, TaskState.takeover,
             f"recovered: {reason}; external effects uncertain, inspect retained workspace",
             {"accepted": False, "error": reason, "output": "", "uncertain": True,
              "workspace": task.workspace, "retention": records.get("retention", {})},
-            RunState.error, run_id)
+            RunState.error, run_id, records=records,
+            runs=[run] if run else ())
 
     # ------------------------------------------------------------------
     # startup recovery
@@ -678,17 +761,21 @@ class Orchestrator:
         for task in await self.storage.list_tasks(
                 states=list(TERMINAL_STATES), limit=2147483647):
             await self._catch_up_terminal_events(task)
+        # Startup recovery owns all pre-existing non-terminal claims before
+        # Workers start; each classification either closes or releases one.
         pending = await self.storage.list_tasks(
-            states=[*FRESH_STATES, TaskState.rework, *ACTIVE_STATES],
-            limit=2147483647)
+            states=[*FRESH_STATES, TaskState.rework, *ACTIVE_STATES,
+                    TaskState.delivered], limit=2147483647)
         for old in reversed(pending):  # oldest first
             try:
                 await self._recover_task(old)
             except asyncio.CancelledError:
                 raise
+            except (ClaimLost, StorageClaimLost):
+                pass  # A concurrent cancel/takeover won.
             except Exception as exc:
-                # One unreadable task must not prevent the app from starting;
-                # its task row remains non-terminal for the next scan.
+                # An unclassified task stays quarantined by its recovery
+                # claim, so Workers cannot replay it.
                 await self._safe_publish(EventKind.error, {
                     "component": "orchestrator", "reason": repr(exc),
                     "task_id": old.id})
@@ -716,9 +803,21 @@ class Orchestrator:
     async def _recover_task(self, task: Task) -> None:
         if task.state in TERMINAL_STATES or self._stopping:
             return
+        # Only this startup classifier may advance an existing claim.
+        claim = await self.storage.claim_task(
+            task.id, f"recovery-{self._instance[:8]}")
+        if claim is None or claim.state in TERMINAL_STATES:
+            return
+        token = _current_claim.set(claim)
+        try:
+            await self._classify_task(claim)
+        finally:
+            _current_claim.reset(token)
+
+    async def _classify_task(self, task: Task) -> None:
         records = await self._load_records(task.id)
         stages = (records or {}).get("stages", {})
-        if any(s.get("status") == "running" for s in stages.values()):
+        if any(s.get("status") in ("running", "interrupted") for s in stages.values()):
             # A role was in flight when the process died: its external
             # effects cannot be proven complete or absent.
             await self._uncertain(task.id, "interrupted role without durable completion")
@@ -731,7 +830,7 @@ class Orchestrator:
                 await self._project_outcome(task.id, outcome)
                 return
             if snapshot.next:
-                self._enqueue(task.id)  # resume at the pending node
+                await self._resume_after_recovery(task)
                 return
             await self._uncertain(task.id, "workflow ended without a durable outcome")
             return
@@ -757,9 +856,15 @@ class Orchestrator:
                 await self._uncertain(task.id, "legacy interrupted run")
                 return
         if task.state in FRESH_STATES:
-            self._enqueue(task.id)
+            await self._resume_after_recovery(task)
             return
         await self._uncertain(task.id, "task started without workflow state")
+
+    async def _resume_after_recovery(self, task: Task) -> None:
+        if task.state not in FRESH_STATES:
+            task.transition(TaskState.queued)
+        # The release is the durable scheduling handoff to Workers.
+        await self._save_task(task, release=True)
 
     # ------------------------------------------------------------------
     # role invocation and projections
@@ -768,6 +873,8 @@ class Orchestrator:
     async def _call_role(self, role: str, *, text: str, task: Task,
                          ws: Path, cancel_event: asyncio.Event,
                          run_id: Optional[str] = None) -> dict:
+        if cancel_event.is_set():
+            raise TaskAborted(task.id)
         kwargs = dict(text=text, session_id=task.session_id or "local", task_id=task.id,
                       workspace=str(ws), cancel_event=cancel_event, role=role)
         if self._accepts_run_id:
@@ -796,15 +903,17 @@ class Orchestrator:
                     pending.cancel()
             await asyncio.gather(exec_task, cancel_task, return_exceptions=True)
 
-    async def _sync_run(self, task: Task, attempt: int,
-                        run_state: RunState = RunState.running,
-                        result: Optional[dict] = None) -> None:
-        records = await self._load_records(task.id)
+    async def _run_projection(self, task: Task, attempt: int,
+                              run_state: RunState = RunState.running,
+                              result: Optional[dict] = None,
+                              records: Optional[dict] = None) -> Optional[Run]:
         if records is None:
-            return
+            records = await self._load_records(task.id)
+        if records is None:
+            return None
         run_meta = (records.get("runs") or {}).get(str(attempt))
         if not run_meta:
-            return
+            return None
         stages = sorted((s for s in records["stages"].values()
                          if s.get("attempt") == attempt),
                         key=lambda s: s.get("generation", 0))
@@ -816,13 +925,20 @@ class Orchestrator:
         usage: dict = {}
         for stage in stages:
             self._merge_usage(usage, stage.get("usage"))
-        await self.storage.upsert_run(Run(
+        return Run(
             id=run_meta["id"], task_id=task.id, state=run_state,
             started_at=run_meta.get("started_at"),
             ended_at=now() if run_state != RunState.running else None,
             result=run_result, token_usage=usage,
             artifacts=[Artifact(**a) for a in (execution or {}).get("evidence", [])],
-            worker=stages[-1].get("owner", "") if stages else ""))
+            worker=stages[-1].get("owner", "") if stages else "")
+
+    async def _sync_run(self, task: Task, attempt: int,
+                        run_state: RunState = RunState.running,
+                        result: Optional[dict] = None) -> None:
+        run = await self._run_projection(task, attempt, run_state, result)
+        if run is not None:
+            await self._save_run(run)
 
     async def _set_state(self, task: Task, target: TaskState, reason: str = "",
                          run_id: Optional[str] = None) -> None:
@@ -830,7 +946,7 @@ class Orchestrator:
         if previous == target:
             return
         task.transition(target)
-        await self.storage.upsert_task(task)
+        await self._save_task(task)
         await self._safe_emit(EventKind.task_state,
             {"from": previous.value, "to": target.value, "reason": reason},
             task, run_id)

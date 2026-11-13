@@ -143,6 +143,9 @@ class Task:
     session_id: Optional[str] = None
     workspace: Optional[str] = None    # executor working dir
     result: dict[str, Any] = field(default_factory=dict)
+    dedupe_key: Optional[str] = None    # stable request idempotency key
+    claim_owner: Optional[str] = None   # current worker / startup recovery owner
+    claim_generation: int = 0           # increments on every (re)claim
 
     def transition(self, to: TaskState) -> None:
         self.state = to

@@ -55,7 +55,8 @@ class Orch:
     async def cancel(self, task_id):
         self.cancelled.append(task_id)
         task = await self.storage.get_task(task_id)
-        if task:
+        if task and task.state not in (TaskState.accepted, TaskState.failed,
+                                       TaskState.cancelled, TaskState.takeover):
             task.state = TaskState.cancelled
             await self.storage.upsert_task(task)
         return bool(task)

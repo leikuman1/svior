@@ -169,13 +169,18 @@ class TestReplaySafety:
         ex = FakeExecutor(artifact_writer=write_result)
         orch = await make_orch(env, ex, workers=1)
 
+        checkpointed = asyncio.Event()
+
         async def crash_after_first_node(task_id, payload, config):
-            async for chunk in orch._graph.astream(
-                    payload, config, stream_mode="updates"):
-                return  # simulated process death after first checkpoint
+            # Streaming updates arrive before the checkpoint commit. Use an
+            # interrupt boundary so this test actually crashes after it.
+            await orch._graph.ainvoke(payload, config,
+                interrupt_after=["planner"], durability="sync")
+            checkpointed.set()
 
         orch._stream_graph = crash_after_first_node
         task = await orch.submit("write it")
+        await asyncio.wait_for(checkpointed.wait(), 8)
         assert await eventually(state_is(env["storage"], task.id, TaskState.planned))
         await orch.stop()
 
@@ -217,11 +222,9 @@ class TestReplaySafety:
         seen = {"n": 0}
 
         async def crash_after_finish(task_id, payload, config):
-            async for chunk in orch._graph.astream(
-                    payload, config, stream_mode="updates"):
-                seen["n"] += 1  # planner, executor, verify, reviewer, finish
-                if seen["n"] >= 5:
-                    return  # die after the finish checkpoint, skip projection
+            # Finish the graph durably, skipping the domain projection.
+            await orch._graph.ainvoke(payload, config, durability="sync")
+            seen["n"] = 5
 
         orch._stream_graph = crash_after_finish
         task = await orch.submit("write it")

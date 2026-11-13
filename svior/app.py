@@ -265,13 +265,15 @@ class SviorApp:
             raise ValueError("消息最长 24000 字符")
         await self.local.receive(text)
 
-    async def create_task(self, goal: str, title: str = "", acceptance=None):
+    async def create_task(self, goal: str, title: str = "", acceptance=None,
+                          dedupe_key: str = ""):
         if not goal.strip():
             raise ValueError("请填写目标")
         if not self._origin_rule({}, "local").allow_task_spawn:
             raise PermissionError("当前策略禁止创建任务")
         return asdict(await self.orchestrator.submit(goal, title=title, acceptance=acceptance,
-                             origin={"channel": "local", "chat_id": "desktop", "sender_id": "local-user"}, session_id="local"))
+                             origin={"channel": "local", "chat_id": "desktop", "sender_id": "local-user"},
+                             session_id="local", dedupe_key=dedupe_key or None))
 
     async def task_details(self, task_id: str):
         return await self.orchestrator.task_details(task_id)

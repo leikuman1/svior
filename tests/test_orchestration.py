@@ -360,7 +360,7 @@ class TestPipeline:
 
 
 class TestQueue:
-    async def test_queue_full_fails_task_not_orphaned(self, env):
+    async def test_busy_worker_keeps_durable_backlog(self, env):
         started = asyncio.Event()
         release = asyncio.Event()
 
@@ -373,18 +373,19 @@ class TestQueue:
         orch = await make_orch(env, executor, workers=1, queue_size=1)
         t1 = await orch.submit("first")
         assert await eventually(_is_set(started))
-        t2 = await orch.submit("second")   # fills the queue
-        t3 = await orch.submit("third")    # queue full -> explicit failure
-        assert t3.state == TaskState.failed
+        t2 = await orch.submit("second")
+        t3 = await orch.submit("third")
+        assert t2.state == t3.state == TaskState.queued
         t3_db = await env["storage"].get_task(t3.id)
-        assert t3_db.state == TaskState.failed
-        assert "queue full" in t3_db.result["error"]
-        # A dispatch request is a cue; no fabricated outbound delivery event.
-        evs = await env["storage"].recent_events(limit=100, task_id=t3.id)
-        assert any(e.kind == EventKind.lifecycle
-                   and e.payload.get("component") == "dispatch"
-                   and e.payload.get("action") == "requested" for e in evs)
+        assert t3_db.state == TaskState.queued
+        assert t3_db.claim_owner is None
         release.set()
+        # This fake reviewer rejects, but every persisted task is scheduled.
+        for task in (t1, t2, t3):
+            assert await eventually(state_is(env["storage"], task.id, TaskState.failed))
+            stored = await env["storage"].get_task(task.id)
+            assert "queue full" not in stored.result.get("error", "")
+            assert stored.claim_owner is None
 
     async def test_rework_requeue_not_lost_with_two_workers(self, env):
         # Regression: the rework cycle must reach the second attempt even
@@ -761,15 +762,18 @@ class TestDurableStages:
         # pending node and the completed role is never re-invoked.
         ex = FakeExecutor(artifacts=["out/result.txt"], artifact_writer=write_result)
         orch = await make_orch(env, ex, workers=1)
-        original = orch._stream_graph
+        checkpointed = asyncio.Event()
 
         async def crash_after_first_node(task_id, payload, config):
-            async for chunk in orch._graph.astream(
-                    payload, config, stream_mode="updates"):
-                return  # simulate process death after the first checkpoint
+            # Updates stream before the checkpoint commits; interrupt_after
+            # gives a deterministic committed planner checkpoint.
+            await orch._graph.ainvoke(payload, config,
+                interrupt_after=["planner"], durability="sync")
+            checkpointed.set()
 
         orch._stream_graph = crash_after_first_node
         task = await orch.submit("write it")
+        await asyncio.wait_for(checkpointed.wait(), 8)
         assert await eventually(state_is(env["storage"], task.id, TaskState.planned))
         before = [c["role"] for c in ex.calls]
         assert before == ["planner"]
@@ -900,4 +904,4 @@ class TestDurableStages:
         task = await orch.submit("write it")
         assert await eventually(state_is(env["storage"], task.id, TaskState.accepted))
         assert all(not worker.done() for worker in orch._workers)
-        assert task.id not in orch._inflight
+        assert (await env["storage"].get_task(task.id)).claim_owner is None
