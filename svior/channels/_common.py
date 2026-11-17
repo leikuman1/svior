@@ -19,7 +19,7 @@ class ChannelPersistence:
         self.on_message = on_message
 
     async def _event(self, kind: EventKind, payload: dict) -> None:
-        event = Event(kind=kind, payload=payload)
+        event = Event(kind=kind, payload=payload, task_id=payload.get("task_id"), run_id=payload.get("run_id"))
         await self.storage.append_event(event)
         await self.bus.publish(event)
 
@@ -35,32 +35,35 @@ class ChannelPersistence:
         })
         await self.on_message(message)
 
-    async def _record_delivery(self, receipt: DeliveryReceipt, text: str) -> None:
+    async def _record_delivery(self, receipt: DeliveryReceipt, text: str, association: dict | None = None) -> None:
         # Complete journaling before cancellation can return control to a caller
         # that may close storage. This is bounded local persistence, no network.
-        task = asyncio.create_task(self._write_delivery(receipt, text))
+        task = asyncio.create_task(self._write_delivery(receipt, text, association))
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
             await task
             raise
 
-    async def _write_delivery(self, receipt: DeliveryReceipt, text: str) -> None:
+    async def _write_delivery(self, receipt: DeliveryReceipt, text: str, association: dict | None = None) -> None:
         content_hash = sha256_text(text)
         payload = {
             "channel": receipt.channel, "chat_id": receipt.chat_id,
             "receipt": asdict(receipt), "content_hash": content_hash,
+            **(association or {}),
         }
         await self.storage.add_receipt(
             receipt.channel, receipt.chat_id, content_hash,
             "delivered" if receipt.ok else "failed", asdict(receipt),
         )
         if receipt.ok:
-            await self.storage.add_message(
+            inserted = await self.storage.add_message(
                 receipt.channel, receipt.chat_id, "self", "out", text,
                 # Incoming platform replays need dedup; outgoing requests are
                 # distinct attempts and IDs may collide across QQ accounts.
-                raw=payload, ts=receipt.ts,
+                raw=payload, ts=receipt.ts, msg_key=(association or {}).get("delivery_key", ""),
+                **{k: v for k, v in (association or {}).items() if k in {"request_id", "task_id", "run_id"}},
             )
-            await self._event(EventKind.message_out, {**payload, "text": text})
+            if inserted:
+                await self._event(EventKind.message_out, {**payload, "text": text})
         await self._event(EventKind.delivery, payload)

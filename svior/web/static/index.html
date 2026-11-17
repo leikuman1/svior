@@ -2,17 +2,47 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f9f9f7">
 <title>svior · 个人智能体中枢</title>
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<header id="topbar">
-  <span class="brand">svior</span>
-  <nav id="nav" aria-label="页面导航"></nav>
-  <span id="global-status" class="muted">连接中…</span>
-</header>
-<main id="pages"></main>
+<a class="skip-link" href="#chat-input">跳到输入框</a>
+<div id="app-shell">
+  <aside id="sidebar" aria-label="会话与导航">
+    <div class="sidebar-brand"><a class="brand" href="#/">svior<span class="brand-dot">.</span></a><button id="sidebar-close" class="icon-button" aria-label="收起侧栏" title="收起侧栏">◧</button></div>
+    <button id="new-session" class="new-session"><span aria-hidden="true">＋</span> 新对话 <span class="new-session-arrow" aria-hidden="true">↗</span></button>
+    <div class="sidebar-section-label">你的会话</div>
+    <div id="session-scroll"><div id="sessions" aria-label="会话列表"></div><p id="session-empty" class="muted">还没有会话。</p><p id="session-error" class="inline-error" hidden></p><button id="more-sessions" class="text-button more-sessions" hidden>加载更多会话</button></div>
+    <div class="sidebar-bottom">
+      <button id="all-tasks" class="nav-task"><span class="nav-symbol" aria-hidden="true">▤</span>全部任务与审批 <span id="approval-count" class="approval-count" hidden></span></button>
+      <nav id="nav" aria-label="更多功能"></nav>
+      <div class="sidebar-footer"><span class="status-dot" aria-hidden="true"></span><span id="global-status">连接中…</span><span class="local-label">个人工作区</span></div>
+    </div>
+  </aside>
+  <button id="drawer-backdrop" aria-label="关闭会话侧栏" tabindex="-1" hidden></button>
+  <main id="main-shell">
+    <header id="workspace-header"><button id="drawer-toggle" class="icon-button" aria-label="切换会话侧栏" aria-controls="sidebar" aria-expanded="false" title="切换会话侧栏">☰</button><div class="header-titles"><h1 id="workspace-title">新对话</h1><p id="workspace-subtitle">会话内容持续保存在本机</p></div><button id="rename-current" class="icon-button" aria-label="重命名当前会话" title="重命名当前会话">✎</button><span class="header-wordmark" aria-hidden="true">svior</span></header>
+    <section id="workspace" aria-label="会话工作区">
+      <div id="transcript-scroll" tabindex="0" aria-label="消息时间线"></div>
+      <button id="jump-latest" class="jump-latest" hidden>↓ 有新消息，回到底部</button>
+      <form id="composer" class="composer-area">
+        <div class="composer-box">
+          <div class="composer-modes" aria-label="输入模式"><button id="mode-chat" type="button" aria-pressed="true">对话</button><button id="mode-task" type="button" aria-pressed="false">↗ 后台任务</button><span id="composer-label" class="sr-only">对话</span></div>
+          <div id="task-fields" hidden><label class="field"><span>任务标题（可选）</span><input id="task-title" maxlength="120" placeholder="为这个目标起个名字"></label><label class="field"><span>验收标准（可选，每行一条）</span><textarea id="task-acceptance" rows="2" placeholder="怎样才算完成？"></textarea></label></div>
+          <textarea id="chat-input" rows="1" placeholder="向 svior 发送消息…" aria-label="消息"></textarea>
+          <div class="composer-bottom"><span class="composer-note">svior · 和你一起，把想法变成结果</span><button id="send" class="send-button" type="submit" disabled>发送 ↑</button></div>
+        </div>
+        <p id="composer-hint" class="composer-hint">Enter 发送 · Shift + Enter 换行</p>
+      </form>
+    </section>
+    <section id="global-work" class="secondary-scroll" aria-label="全部任务与审批" hidden><div class="secondary-content"><p class="eyebrow">WORK ACROSS YOUR WORLD</p><h2 class="page-heading">每一件事，都有着落。</h2><h3 class="section-title">待审批</h3><div id="global-approvals"></div><p id="global-approval-empty" class="empty-panel">当前没有等待审批的请求。</p><h3 class="section-title">全部后台任务</h3><div id="global-task-list"></div><p id="global-task-empty" class="empty-panel">尚无后台任务。在任意会话中选择「后台任务」即可开始。</p><button id="global-more" class="btn" hidden>加载更多任务</button></div></section>
+    <div id="pages" class="secondary-scroll" hidden></div>
+  </main>
+</div>
+<dialog id="rename-dialog" aria-labelledby="rename-heading"><form id="rename-form"><h2 id="rename-heading">重命名对话</h2><label class="field"><span>会话名称</span><input id="rename-input" maxlength="120" required autocomplete="off"></label><div class="dialog-actions"><button id="rename-cancel" type="button" class="btn">取消</button><button id="rename-save" type="submit" class="btn primary">保存名称</button></div></form></dialog>
 <div id="notice" role="status" aria-live="polite"></div>
 <script src="app.js"></script>
 </body>

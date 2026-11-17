@@ -27,7 +27,7 @@ uv run svior
 - 有界自主探索：默认关闭。本地开启章程后按间隔生成提案（问题/假设/实验/验收标准），经人工批准才执行；每日任务数限制、Token 预留及请求预算限制，探索角色只读规划、受限工具、限时。
 - 细粒度治理：工具允许 / 拒绝 / 审批、群 / 用户 / 会话规则、速率限制、模型与知识范围策略；QQ 审批只允许管理员私聊处理本会话请求，且不再被正在执行的同会话任务阻塞。
 - 可靠投递：任务完成通知持久化对账，发送失败自动重试；事件先落库再分发，订阅者溢出不再影响持久化与关停。
-- Web 界面：工作台（任务与审批）/ 对话 / 记忆 / 设置 / 身份与上下文 / 自主探索 / 工具与权限；事件通过 WebSocket 推送，1 秒快照轮询兜底。
+- Web 界面：左侧持久会话列表、主对话区与底部输入框；对话和后台任务共用一个工作区，任务卡片、完整执行记录与审批在会话内可操作，全局入口保留所有来源的任务与审批；记忆、设置、身份、自主探索和权限作为次级页面。WebSocket 唤醒查询，定期轮询恢复状态，回复目前整段显示。
 - 观测：事件记录、Token 用量、审批列表、JSONL 导出。
 
 ## Debian 部署
@@ -101,6 +101,7 @@ uv run svior --headless --config path/to/svior.json
 - [Phase 15 Agent Memory 重设计（方案）](docs/backend/phase-15-agent-memory.md)
 - [Phase 16 SQLite 持久任务调度](docs/backend/phase-16-durabletask.md)
 - [Phase 17 Debian 单机部署与运行维护（已实现，实机验收待完成）](docs/backend/phase-17-debian-deployment.md)
+- [Phase 18 会话式工作区：合并对话与工作台（已实现，验收范围见文档）](docs/front/phase-18-conversation-workspace.md)
 
 ## 当前范围
 

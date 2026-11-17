@@ -24,12 +24,12 @@ class LocalChannel(ChannelPersistence):
             text=text, msg_key=new_id("local-in"),
         ))
 
-    async def send(self, chat_id: str, text: str) -> DeliveryReceipt:
+    async def send(self, chat_id: str, text: str, *, association: dict | None = None) -> DeliveryReceipt:
         connected = self.status == "connected"
         receipt = DeliveryReceipt(
             ok=connected, channel=CHANNEL_LOCAL, chat_id=chat_id,
             msg_id=new_id("local-out") if connected else "",
             detail="stored locally" if connected else "local channel is not started",
         )
-        await self._record_delivery(receipt, text)
+        await self._record_delivery(receipt, text, association)
         return receipt

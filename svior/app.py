@@ -14,7 +14,8 @@ from pathlib import Path
 from .bus import EventBus
 from .config import SviorConfig, _merge
 from .storage import Storage
-from .types import ChannelMessage, Event, EventKind, MemoryLayer, TaskState, sha256_text, to_json
+from .sessions import session_route, web_session_id
+from .types import ChannelMessage, Event, EventKind, MemoryLayer, TaskState, new_id, sha256_text, to_json
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,8 @@ class SviorApp:
         self._delivery_locks: dict[str, asyncio.Lock] = {}
         self._delivery_job = None
         self._settings_lock = asyncio.Lock()
+        self._accept_lock = asyncio.Lock()
+        self._chat_runs: dict[str, tuple[str, str]] = {}
         from .instance import InstanceLock
         self._instance = InstanceLock(self.data_dir / "svior.lock")
         self._started = False
@@ -74,6 +77,7 @@ class SviorApp:
         from .exploration import ExplorationManager
 
         await self.storage.init()
+        await self.storage.interrupt_chats()
         self.embedding = EmbeddingClient(self.config, self.bus)
         self.memory = MemoryStore(self.storage, self.bus,
                                   embedder=self.embedding if self.config.embedding.enabled else None)
@@ -98,6 +102,25 @@ class SviorApp:
         await self.bus.publish(Event(EventKind.lifecycle, {"component": "svior", "state": "running"}))
 
     async def _persist_event(self, event: Event):
+        runtime = event.session_id
+        if not runtime and event.payload.get("channel") == "local":
+            chat = event.payload.get("chat_id", "")
+            if chat == "desktop":
+                runtime = "local"
+            elif chat.startswith("web:"):
+                runtime = session_route(chat[4:])[1]
+        sid = web_session_id(runtime)
+        if sid:
+            event.payload.setdefault("web_session_id", sid)
+            event.session_id = runtime
+        association = self._chat_runs.get(event.run_id or "") if not event.task_id else None
+        if association:
+            rid, sid = association
+            event.payload.setdefault("request_id", rid)
+            event.payload.setdefault("web_session_id", sid)
+            if event.kind in {EventKind.approval_requested, EventKind.approval_resolved}:
+                await self.storage.update_chat_request(rid,
+                    "waiting_approval" if event.kind == EventKind.approval_requested else "running", event.run_id)
         if event.id is None:
             await self.storage.append_event(event)
         if event.kind == EventKind.llm_result:
@@ -158,22 +181,38 @@ class SviorApp:
         job.add_done_callback(self._active_chats.discard)
 
     async def _handle_message(self, message: ChannelMessage):
+        request_id = message.raw.get("request_id") if message.channel == "local" else None
         try:
-            session = ("local" if message.channel == "local" and message.chat_id == "desktop"
-                       else self.governance.session_id_for(message))
+            if message.channel == "local" and (message.chat_id == "desktop" or message.chat_id.startswith("web:")):
+                session = session_route(message.chat_id[4:] if message.chat_id.startswith("web:") else "legacy")[1]
+            else:
+                session = self.governance.session_id_for(message)
             # Approval control must bypass both execution locks and occupied chat slots.
             if message.text.strip().startswith(("/approve ", "/deny ")):
                 await self._respond(message, session)
+                if request_id:
+                    await self.storage.update_chat_request(request_id, "completed")
                 return
             scope = await self.context.resolve_scope(message) if message.channel == "qq" else session
             async with self._chat_slots:
                 async with self._session_locks.setdefault(scope, asyncio.Lock()):
+                    if request_id:
+                        await self.storage.update_chat_request(request_id, "running")
                     await self._respond(message, session, scope)
+                    if request_id:
+                        await self.storage.update_chat_request(request_id, "completed")
         except asyncio.CancelledError:
+            if request_id:
+                await self.storage.update_chat_request(request_id, "interrupted", error="聊天已中断，请作为新请求重试。")
             raise
         except Exception as exc:
-            await self.bus.publish(Event(EventKind.error, {"component": "chat", "error": type(exc).__name__}))
-            await self._send(message.channel, message.chat_id, "处理失败，请查看本地执行记录。")
+            error = f"处理失败（{type(exc).__name__}），请查看本地执行记录。"
+            if request_id:
+                await self.storage.update_chat_request(request_id, "failed", error=error)
+            await self.bus.publish(Event(EventKind.error, {"component": "chat", "error": type(exc).__name__,
+                "request_id": request_id}, session_id=session))
+            await self._send(message.channel, message.chat_id, error,
+                             association={"request_id": request_id} if request_id else None)
         finally:
             self._chat_count -= 1
 
@@ -191,29 +230,53 @@ class SviorApp:
                     await self._send(message.channel, message.chat_id, "该审批不属于当前会话，请在本地窗口处理。")
                     return
             approved = await self.resolve_approval(text.split(maxsplit=1)[1].strip(), text.startswith("/approve "))
-            await self._send(message.channel, message.chat_id, "已处理审批。" if approved else "审批不存在或已经过期。")
+            await self._send(message.channel, message.chat_id, "已处理审批。" if approved else "审批不存在或已经过期。",
+                association={"request_id": message.raw["request_id"]} if message.channel == "local" and message.raw.get("request_id") else None)
             return
         if text.startswith("/svior "):
             text = text[7:].strip()
         if text.startswith("/task "):
             if not rule.allow_task_spawn:
-                await self._send(message.channel, message.chat_id, "当前会话没有创建后台任务的权限。")
+                await self._send(message.channel, message.chat_id, "当前会话没有创建后台任务的权限。",
+                    association={"request_id": message.raw["request_id"]} if message.channel == "local" and message.raw.get("request_id") else None)
                 return
             task = await self.orchestrator.submit(text[6:].strip(), origin={
                 "channel": message.channel, "chat_id": message.chat_id, "sender_id": message.sender_id,
             }, session_id=session)
-            await self._send(message.channel, message.chat_id, f"任务已排队：{task.id}")
+            if message.raw.get("request_id"):
+                await self.storage.link_chat_task(message.raw["request_id"], task.id)
+            await self._send(message.channel, message.chat_id, f"任务已排队：{task.id}",
+                association={"request_id": message.raw.get("request_id"), "task_id": task.id} if message.channel == "local" else None)
             return
         workspace = self.data_dir / "workspaces" / sha256_text(session)[:16]
         await asyncio.to_thread(workspace.mkdir, parents=True, exist_ok=True)
-        result = await self.engine.run(text=text, session_id=session, context_scope=scope or session,
-                                       workspace=str(workspace), rule=rule,
-                                       include_history=True, record_context=True)
-        reply = result.get("output") or result.get("error") or "未生成回复。"
-        await self._send(message.channel, message.chat_id, str(reply)[:rule.max_reply_chars])
+        request_id = message.raw.get("request_id") if message.channel == "local" else None
+        run_id = new_id("run")
+        if request_id:
+            await self.storage.update_chat_request(request_id, "running", run_id)
+            self._chat_runs[run_id] = (request_id, web_session_id(session))
+        try:
+            result = await self.engine.run(text=text, session_id=session, context_scope=scope or session,
+                                           workspace=str(workspace), rule=rule, run_id=run_id,
+                                           include_history=True, record_context=True)
+            reply = result.get("output") or result.get("error") or "未生成回复。"
+            # Local durable history retains full replies. QQ keeps its established limit.
+            body = str(reply) if message.channel == "local" else str(reply)[:rule.max_reply_chars]
+            await self._send(message.channel, message.chat_id, body,
+                association={"request_id": request_id, "run_id": run_id} if request_id else None)
+            if request_id:
+                state = "completed" if result.get("ok") else "failed"
+                if not self.running or asyncio.current_task().cancelling():
+                    state = "interrupted"
+                await self.storage.update_chat_request(request_id, state, run_id,
+                    str(result.get("error", "")))
+        finally:
+            self._chat_runs.pop(run_id, None)
 
-    async def _send(self, channel: str, chat_id: str, text: str):
-        return await (self.napcat if channel == "qq" else self.local).send(chat_id, text)
+    async def _send(self, channel: str, chat_id: str, text: str, association: dict | None = None):
+        if channel == "qq":
+            return await self.napcat.send(chat_id, text)
+        return await self.local.send(chat_id, text, association=association)
 
     async def _task_event(self, event: Event):
         await self.exploration.on_task_event(event)
@@ -240,8 +303,11 @@ class SviorApp:
             origin = task.origin
             rule = self._origin_rule(origin, task.session_id or "local")
             output = task.result.get("output", task.result.get("error", ""))
-            body = f"任务 {task.title or task.id}：{task.state.value}\n{output}"[:rule.max_reply_chars]
-            receipt = await self._send(origin.get("channel", "local"), origin.get("chat_id", "desktop"), body)
+            body = f"任务 {task.title or task.id}：{task.state.value}\n{output}"
+            if origin.get("channel") == "qq":
+                body = body[:rule.max_reply_chars]
+            receipt = await self._send(origin.get("channel", "local"), origin.get("chat_id", "desktop"), body,
+                association={"task_id": task.id, "delivery_key": f"task-result:{task.id}"})
             if receipt.ok:
                 await self.storage.kv_set(f"task-delivered:{task_id}", to_json({"hash": sha256_text(body), "receipt": receipt}))
             scope = await self._origin_scope(origin, task.session_id or "local")
@@ -268,25 +334,117 @@ class SviorApp:
                 raise
             await asyncio.sleep(5)
 
-    async def chat(self, text: str):
-        if not text.strip():
-            return
-        if len(text) > 24000:
-            raise ValueError("消息最长 24000 字符")
-        await self.local.receive(text)
+    async def _session_output(self, item: dict) -> dict:
+        activity = await self.storage.session_activity(item["runtime_session_id"], item["id"])
+        pending = sum(r.session_id == item["runtime_session_id"] for r in self.engine.approvals.pending())
+        return {**item, **activity, "pending_approvals": pending}
+
+    async def list_sessions(self, cursor: str = "", limit: int = 30):
+        page = await self.storage.list_sessions(cursor, limit)
+        page["items"] = [await self._session_output(item) for item in page["items"]]
+        return page
+
+    async def get_session(self, session_id: str):
+        return await self._session_output(await self.storage.get_session(session_id))
+
+    async def create_session(self):
+        return await self._session_output(await self.storage.create_session())
+
+    async def rename_session(self, session_id: str, title: str):
+        return await self._session_output(await self.storage.rename_session(session_id, title))
+
+    async def session_messages(self, session_id: str, before: int = 0, limit: int = 50):
+        session = await self.storage.get_session(session_id)
+        return await self.storage.message_page("local", session["chat_id"], before, limit)
+
+    async def session_requests(self, session_id: str):
+        await self.storage.get_session(session_id)
+        return {"items": await self.storage.chat_requests(session_id)}
+
+    @staticmethod
+    def _task_output(task):
+        return {**asdict(task), "web_session_id": web_session_id(task.session_id)}
+
+    async def session_tasks(self, session_id: str, cursor: str = "", limit: int = 30):
+        session = await self.storage.get_session(session_id)
+        page = await self.storage.paged_tasks(session["runtime_session_id"], cursor, limit)
+        page["items"] = [self._task_output(task) for task in page["items"]]
+        return page
+
+    async def all_tasks(self, cursor: str = "", limit: int = 30):
+        page = await self.storage.paged_tasks(cursor=cursor, limit=limit)
+        page["items"] = [self._task_output(task) for task in page["items"]]
+        return page
+
+    async def chat(self, text: str, session_id: str = "legacy", client_request_id: str = ""):
+        if not isinstance(text, str) or not text.strip() or len(text) > 24000:
+            raise ValueError("消息须为 1 到 24000 个字符")
+        if not isinstance(client_request_id, str) or len(client_request_id) > 128 or any(ord(c) < 32 for c in client_request_id):
+            raise ValueError("无效的请求 ID")
+        session = await self.storage.get_session(session_id)
+        client_request_id = client_request_id or new_id("client")
+        # Shield the short acceptance + scheduling section: HTTP disconnect must
+        # not leave a persisted accepted request stranded without its worker.
+        operation = asyncio.create_task(self._accept_chat(text, session, client_request_id))
+        try:
+            return await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            await operation
+            raise
+
+    async def _accept_chat(self, text: str, session: dict, client_request_id: str):
+        async with self._accept_lock:
+            if not self.running:
+                raise ValueError("服务尚未启动")
+            existing = await self.storage.get_chat_request_by_client(session["id"], client_request_id)
+            if not existing and self._chat_count >= 32:
+                raise ValueError("当前队列已满，请稍后重试")
+            if not existing and not self.governance.inbound_allowed(ChannelMessage(
+                    channel="local", chat_id=session["chat_id"], sender_id="local-user", text=text)):
+                raise PermissionError("当前会话发送过于频繁或已被策略禁用")
+            request, created = await self.storage.accept_chat(session["id"], text, client_request_id)
+            if created:
+                message = ChannelMessage(channel="local", chat_id=session["chat_id"], sender_id="local-user",
+                    text=text, raw={"request_id": request["id"], "web_session_id": session["id"], "message_id": request["message_id"]})
+                self._chat_count += 1
+                job = asyncio.create_task(self._handle_message(message))
+                self._active_chats.add(job)
+                job.add_done_callback(self._active_chats.discard)
+                await self.bus.publish(Event(EventKind.message_in,
+                    {**asdict(message), **message.raw}, session_id=session["runtime_session_id"]))
+            return {"ok": True, "message_id": request["message_id"], "request_id": request["id"],
+                    "session_id": session["id"], "state": request["state"], "run_id": request["run_id"], "duplicate": not created}
 
     async def create_task(self, goal: str, title: str = "", acceptance=None,
-                          dedupe_key: str = ""):
-        if not goal.strip():
-            raise ValueError("请填写目标")
-        if not self._origin_rule({}, "local").allow_task_spawn:
+                          dedupe_key: str = "", session_id: str = "legacy"):
+        session = await self.storage.get_session(session_id)
+        if not isinstance(goal, str) or not goal.strip() or len(goal) > 24000:
+            raise ValueError("目标须为 1 到 24000 个字符")
+        if not isinstance(title, str) or len(title) > 120:
+            raise ValueError("任务标题最长 120 字符")
+        if not isinstance(dedupe_key, str) or len(dedupe_key) > 128:
+            raise ValueError("无效的任务请求 ID")
+        if acceptance is not None and (not isinstance(acceptance, list) or len(acceptance) > 100
+                or any(not isinstance(x, str) or len(x) > 4000 for x in acceptance)):
+            raise ValueError("无效的验收标准")
+        origin = {"channel": "local", "chat_id": session["chat_id"], "sender_id": "local-user"}
+        if not self._origin_rule(origin, session["runtime_session_id"]).allow_task_spawn:
             raise PermissionError("当前策略禁止创建任务")
-        return asdict(await self.orchestrator.submit(goal, title=title, acceptance=acceptance,
-                             origin={"channel": "local", "chat_id": "desktop", "sender_id": "local-user"},
-                             session_id="local", dedupe_key=dedupe_key or None))
+        # Preserve old keys for legacy, namespace new keys by immutable runtime scope.
+        key = (f"web-task:{session_id}:{dedupe_key}" if session_id != "legacy" and dedupe_key else dedupe_key) or None
+        task = await self.orchestrator.submit(goal, title=title, acceptance=acceptance,
+                    origin=origin, session_id=session["runtime_session_id"], dedupe_key=key)
+        task_chat = task.origin.get("chat_id", "desktop" if session_id == "legacy" else None)
+        if (task.session_id != session["runtime_session_id"] or task_chat != session["chat_id"]
+                or task.origin.get("channel", "local") != "local"):
+            raise ValueError("任务请求 ID 已用于其他来源")
+        return self._task_output(task)
 
     async def task_details(self, task_id: str):
-        return await self.orchestrator.task_details(task_id)
+        details = await self.orchestrator.task_details(task_id)
+        if details.get("task"):
+            details["task"]["web_session_id"] = web_session_id(details["task"].get("session_id"))
+        return details
 
     async def cancel_task(self, task_id: str):
         return await self.orchestrator.cancel(task_id)
@@ -413,6 +571,8 @@ class SviorApp:
                 job.cancel()
             if self._active_chats:
                 await asyncio.gather(*self._active_chats, return_exceptions=True)
+            if self.storage._conn is not None:
+                await self.storage.interrupt_chats()
             await close_component("orchestrator", "stop")
             await close_component("engine", "close")
             await close_component("bus", "drain")

@@ -249,11 +249,12 @@ async def test_ws_events_stream_and_unsubscribe(client):
     fake, web, http = client
     with TestClient(web) as sync:
         with sync.websocket_connect("/api/events") as ws:
-            event = Event(EventKind.lifecycle, {"hello": "svior"})
+            event = Event(EventKind.lifecycle, {"hello": "svior", "text": "private-existing-key"})
             sync.portal.call(fake.bus.publish, event)
             received = json.loads(ws.receive_text())
             assert received["kind"] == "lifecycle"
             assert received["payload"]["hello"] == "svior"
+            assert received["payload"]["text"] == "[已隐藏]"
         # The unsubscribe ran on disconnect: a later publish fans out to nobody.
         assert len(fake.bus._subs) == 0
 

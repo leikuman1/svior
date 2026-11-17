@@ -2,6 +2,8 @@
    all dynamic strings via textContent. Interactions stay synchronous-feeling:
    buttons disable while their request is in flight and re-enable right after. */
 
+import { startWorkspace } from "./workspace";
+
 // ---------- types (loose: backend payloads evolve) ----------
 type Dict<T = any> = Record<string, T>;
 interface Snapshot {
@@ -46,12 +48,6 @@ function fmt(value: unknown, max = 3000): string {
   const text = value === null || value === undefined ? "" : typeof value === "string" ? value : JSON.stringify(value);
   return text.length > max ? text.slice(0, max) + "…" : text;
 }
-function stateBadge(state: unknown): HTMLElement {
-  const s = String(state ?? "");
-  const cls = ["accepted", "done"].includes(s) ? "ok" : ["failed", "cancelled", "takeover"].includes(s) ? "bad"
-    : ["created", "queued", "planned", "leased", "executing", "reviewing", "running"].includes(s) ? "active" : "";
-  return h("span", { class: `badge ${cls}`, text: s || "未知" });
-}
 
 // ---------- state ----------
 let snap: Snapshot | null = null;
@@ -59,11 +55,8 @@ let cfg: Dict | null = null;
 let pollBusy = false;
 let wsDebounce: number | undefined;
 let noticeTimer: number | undefined;
-const selectedTask: { id: string | null } = { id: null };
-let detailsBusy = false;
 const rules: { rules: Dict[]; index: number } = { rules: [], index: -1 };
 let cfgLoaded = false;
-const approvalDetailsOpen: Dict<boolean> = {};
 
 // ---------- api ----------
 async function api(method: string, path: string, body?: unknown): Promise<unknown> {
@@ -97,10 +90,9 @@ async function refresh(): Promise<void> {
     const next = await api("GET", "/api/snapshot") as Snapshot;
     const changed = JSON.stringify(next) !== JSON.stringify(snap);
     snap = next;
-    $("global-status").textContent = snap.status?.running
-      ? `运行中 · 活跃任务 ${snap.status.tasks_active ?? 0} · Token ${snap.status.token_total ?? 0}`
-      : "启动中…";
-    if (changed) renderAll(true);
+    $("global-status").textContent = snap.status?.running ? "已连接" : "启动中…";
+    workspace?.updateSnapshot(snap);
+    if (changed && currentPage) renderAll(true);
   } catch (e) {
     $("global-status").textContent = "后台不可达";
   } finally { pollBusy = false; }
@@ -121,6 +113,7 @@ function renderAll(background = false): void {
 }
 function wake(): void {
   window.clearTimeout(wsDebounce);
+  workspace?.wake();
   wsDebounce = window.setTimeout(refresh, 300);
 }
 function connectWs(): void {
@@ -142,7 +135,9 @@ function initNav(): void {
     const container = h("section", { id: `page-${page.id}`, style: "display:none" });
     main.append(container);
     page.render();
-    const button = h("button", { text: page.title, onclick: () => switchPage(page) });
+    const symbols: Dict<string> = { memory: "◇", settings: "⚙", identity: "◎", exploration: "⌁", governance: "⊞" };
+    const button = h("button", { "data-page": page.id, onclick: () => workspace.openSecondary(page.id) },
+      h("span", { class: "nav-symbol", "aria-hidden": "true", text: symbols[page.id] ?? "·" }), h("span", { text: page.title }));
     page._button = button;
     nav.append(button);
   }
@@ -163,134 +158,6 @@ function showPage(page: Page, ...nodes: Node[]): void {
 function card(title: string, ...nodes: (Node | null)[]): HTMLElement {
   return h("div", { class: "card" }, h("h2", { text: title }), ...nodes);
 }
-
-// ---------- 工作台 ----------
-const createForm = {
-  goal: h("textarea", { placeholder: "要完成的目标…" }) as HTMLTextAreaElement,
-  title: textInput("任务标题（可选）"),
-  acceptance: h("textarea", { placeholder: "验收标准，用分号或换行分隔…" }) as HTMLTextAreaElement,
-};
-const taskSubmit = h("button", { class: "btn primary", text: "创建任务" }) as HTMLButtonElement;
-taskSubmit.addEventListener("click", () => action(taskSubmit, async () => {
-  const { goal, title, acceptance } = createForm;
-  const draft = [goal.value, title.value, acceptance.value];
-  const items = draft[2].split(/[;；\n]+/).map((t) => t.trim()).filter(Boolean);
-  await api("POST", "/api/tasks", { goal: draft[0], title: draft[1], acceptance: items });
-  notice("任务已创建。");
-  [goal, title, acceptance].forEach((input, i) => { if (input.value === draft[i]) input.value = ""; });
-  void refresh();
-}));
-
-pages.push({
-  id: "workbench", title: "工作台",
-  render() {
-    const s = snap ?? {};
-    const nodes: Node[] = [];
-    // pending approvals first: they block runtime work
-    for (const a of (s.approvals ?? []).slice(0, LIST_CAP)) {
-      const open = approvalDetailsOpen[a.id] === true;
-      const detail = h("pre", { class: "detail", text: fmt(a.detail, 20000), style: open ? "" : "display:none" });
-      const toggle = h("button", { class: "btn small", text: open ? "收起完整请求" : "查看完整请求",
-        onclick: (ev: Event) => {
-          approvalDetailsOpen[a.id] = !open;
-          (ev.target as HTMLElement).textContent = !open ? "收起完整请求" : "查看完整请求";
-          detail.style.display = !open ? "" : "none";
-        } });
-      nodes.push(card("待审批", h("div", { class: "kv" }, h("b", { text: "请求：" }), a.summary as string), detail,
-        h("div", { class: "row" }, toggle,
-          h("button", { class: "btn small primary", text: "允许",
-            onclick: (ev: Event) => action(ev.target as HTMLButtonElement, async () => { await api("POST", `/api/approvals/${a.id}/resolve`, { allow: true }); notice("已允许该审批。"); refresh(); }) }),
-          h("button", { class: "btn small", text: "拒绝",
-            onclick: (ev: Event) => action(ev.target as HTMLButtonElement, async () => { await api("POST", `/api/approvals/${a.id}/resolve`, { allow: false }); notice("已拒绝该审批。"); refresh(); }) }))));
-    }
-    // create form
-    const { goal, title, acceptance } = createForm;
-    nodes.push(card("创建后台任务", goal, field("任务标题（可选）", title), acceptance,
-      h("div", { class: "row" }, taskSubmit)));
-    // task list
-    const taskRows: HTMLElement[] = [];
-    for (const t of (s.tasks ?? []).slice(0, LIST_CAP)) {
-      const row = h("div", { class: `list-item${selectedTask.id === t.id ? " selected" : ""}` },
-        h("span", { class: "row" }, stateBadge(t.state), h("span", { text: fmt(t.title || t.goal, 120) })));
-      row.addEventListener("click", () => { selectedTask.id = t.id as string; renderAll(); });
-      taskRows.push(row);
-    }
-    const taskCount = (s.tasks ?? []).length;
-    nodes.push(card(`任务列表（${taskCount}）`,
-      taskRows.length ? h("div", { class: "list" }, ...taskRows) : h("span", { class: "muted", text: "暂无任务。" })));
-    // selected task details + cancel/takeover
-    const detail = h("pre", { class: "detail", text: "选中任务后显示阶段与证据…" });
-    if (selectedTask.id) {
-      const task = (s.tasks ?? []).find((t: Dict) => t.id === selectedTask.id);
-      if (task) {
-        const active = !["accepted", "failed", "cancelled", "takeover"].includes(String(task.state));
-        const controls = h("div", { class: "row" },
-          active ? h("button", { class: "btn small", text: "取消任务", onclick: (ev: Event) => action(ev.target as HTMLButtonElement, async () => { await api("POST", `/api/tasks/${task.id}/cancel`); notice("已请求取消。"); refresh(); }) }) : null,
-          active ? h("button", { class: "btn small", text: "人工接管", onclick: (ev: Event) => action(ev.target as HTMLButtonElement, async () => { await api("POST", `/api/tasks/${task.id}/takeover`); notice("已请求接管。"); refresh(); }) }) : null);
-        nodes.push(card("任务详情", h("div", { class: "kv" }, h("b", { text: "目标：" }), fmt(task.goal, 600), h("br"), h("b", { text: "状态：" }), stateBadge(task.state)), controls, detail));
-        void loadDetails(detail);
-      } else {
-        selectedTask.id = null;
-        nodes.push(card("任务详情", detail));
-      }
-    } else {
-      nodes.push(card("任务详情", detail));
-    }
-    showPage(this, ...nodes);
-  },
-});
-
-async function loadDetails(target: HTMLElement): Promise<void> {
-  if (detailsBusy || !selectedTask.id) return;
-  detailsBusy = true;
-  try {
-    const d = await api("GET", `/api/tasks/${selectedTask.id}`) as Dict;
-    const lines: string[] = [`阶段：${d.phase ?? "?"} · ${d.status ?? ""}`];
-    for (const stage of (d.stages ?? []).slice(0, 20)) {
-      lines.push(`— ${stage.role} [${stage.status}]`);
-      if (stage.plan?.steps) lines.push(`  计划：${fmt(stage.plan.steps, 800)}`);
-      if (stage.result?.output) lines.push(`  输出：${fmt(stage.result.output, 1500)}`);
-      if (stage.evidence) lines.push(`  证据：${fmt(stage.evidence, 800)}`);
-    }
-    const text = lines.join("\n");
-    if (target.textContent !== text) target.textContent = text;
-  } catch (e) { /* snapshot may lag a just-created task */ }
-  finally { detailsBusy = false; }
-}
-
-// ---------- 对话 ----------
-const chatInput = h("textarea", { placeholder: "和 svior 聊天…" }) as HTMLTextAreaElement;
-let chatBusy = false;
-const chatSend = h("button", { class: "btn primary", text: "发送" }) as HTMLButtonElement;
-chatSend.addEventListener("click", () => action(chatSend, async () => {
-  if (chatBusy) return;
-  chatBusy = true;
-  const text = chatInput.value;
-  try {
-    await api("POST", "/api/chat", { text });
-    if (chatInput.value === text) chatInput.value = "";
-    void refresh();
-  } finally { chatBusy = false; }
-}));
-chatInput.addEventListener("keydown", (ev) => {
-  if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && !chatBusy) {
-    ev.preventDefault(); chatSend.click();
-  }
-});
-
-pages.push({
-  id: "chat", title: "对话",
-  render() {
-    const msgs: HTMLElement[] = [];
-    for (const m of (snap?.messages ?? []).slice(-LIST_CAP)) {
-      msgs.push(h("div", { class: `msg ${m.direction === "in" ? "in" : "out"}`, text: fmt(m.text, 4000) }));
-    }
-    const list = h("div", { class: "list", style: "max-height:60vh" }, ...msgs);
-    const send = chatSend;
-    showPage(this, card("对话", msgs.length ? list : h("span", { class: "muted", text: "还没有消息。" })),
-      card("发送消息", chatInput, h("div", { class: "row" }, send)));
-  },
-});
 
 // ---------- 记忆 ----------
 const memorySearch = textInput("在当前列表中过滤…");
@@ -491,7 +358,7 @@ pages.push({
       field("每日任务上限", exploration.tasks as HTMLInputElement),
       field("每日 token 上限", exploration.tokens as HTMLInputElement),
       field("单任务时限（秒）", exploration.seconds as HTMLInputElement),
-      h("span", { class: "muted", text: "提案需审核后执行；执行中的任务可在工作台取消。" }),
+      h("span", { class: "muted", text: "提案需审核后执行；执行中的任务可在全部任务与审批中取消。" }),
       h("div", { class: "row" }, save, propose))];
     const proposals: Dict[] = snap?.exploration?.proposals ?? [];
     const items: HTMLElement[] = [];
@@ -609,9 +476,20 @@ pages.push({
 });
 
 // ---------- boot ----------
+// The conversation workspace replaces the former workbench and chat pages.
+// The existing secondary page editors keep their configuration and API behavior.
+const workspace = startWorkspace({ api, notice, secondary(id) {
+  if (id) {
+    const page = pages.find(p => p.id === id);
+    if (page) switchPage(page);
+    else { currentPage = null; notice("找不到这个页面。", true); }
+  } else {
+    currentPage = null;
+    for (const p of pages) p._button?.setAttribute("aria-current", "false");
+  }
+} });
 initNav();
-switchPage(pages[0]);
 void refresh();
-setInterval(refresh, 1000);
-document.addEventListener("visibilitychange", () => { if (!document.hidden) void refresh(); });
+setInterval(refresh, 2000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { void refresh(); workspace.wake(); } });
 connectWs();

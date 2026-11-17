@@ -106,6 +106,12 @@ class ContextHub:
         raw = await self.storage.kv_get(self._history_key(scope))
         return self._trim(json.loads(raw)) if raw else []
 
+    @staticmethod
+    def personal_scope(scope: str) -> str:
+        # Web conversations belong to the local owner, but only profile layers
+        # are shared. Recent turns and task summaries remain in their source scope.
+        return "local" if scope.startswith("local:web:") else scope
+
     async def build(self, query: str, scope: str, rule=None, history: bool = True) -> dict:
         scope = _scope(scope)
         identity, limits = await self.identity(), self._limits()
@@ -119,12 +125,12 @@ class ContextHub:
         if MemoryLayer.preference.value in allowed:
             # Administrative list is always supplied the exact scope. Preferences
             # are resident, so query lexical overlap is deliberately irrelevant.
-            for record in await self.memory.list(MemoryLayer.preference, scope):
+            for record in await self.memory.list(MemoryLayer.preference, self.personal_scope(scope)):
                 line = record.content + "\n"
                 if remaining <= 0:
                     break
                 resident.append(line[:remaining])
-                sources.append({"kind": "resident", "scope": scope, "id": record.id,
+                sources.append({"kind": "resident", "scope": record.scope, "id": record.id,
                                 "chars": min(remaining, len(line))})
                 remaining -= len(line)
         if resident:
@@ -147,6 +153,12 @@ class ContextHub:
                 system += "\n" + text
                 sources.append({"kind": "recall", "scope": source_scope, "chars": len(text)})
                 remaining -= len(text)
+        personal = self.personal_scope(scope)
+        if personal != scope and remaining > 0 and "semantic_fact" in allowed:
+            text = (await self.memory.context(query, personal, ["semantic_fact"], max_chars=remaining))[:remaining]
+            if text:
+                system += "\n" + text
+                sources.append({"kind": "recall", "scope": personal, "chars": len(text)})
         messages = []
         turns = await self._history(scope) if history else []
         for turn in turns:
@@ -182,6 +194,7 @@ class ContextHub:
     async def _consolidate(self, scope: str, user: str, turn_id: str, turns: list[dict]) -> None:
         # Deliberately bounded deterministic extraction. Questions, quotations,
         # hypothetical statements and assistant prose are never fact sources.
+        profile_scope = self.personal_scope(scope)
         provenance = {"source": "user", "method": "deterministic_explicit",
                       "turn_id": turn_id, "scope": scope}
         for sentence in re.split(r"[。！!；;\n]+", user[:8000]):
@@ -193,21 +206,21 @@ class ContextHub:
                 target = sentence[2:].lstrip("：:,， ")
                 # Exact content only; no substring, fuzzy or scope-wide deletion.
                 if target:
-                    for record in await self.memory.list(scope=scope):
+                    for record in await self.memory.list(scope=profile_scope):
                         if record.layer in (MemoryLayer.preference, MemoryLayer.semantic_fact) and record.content == target:
                             await self.memory.revoke(record.id)
                 continue
             correction = re.fullmatch(r"(?:更正|纠正)[：:]\s*(.+?)\s*(?:=>|→)\s*(.+)", sentence)
             if correction:
                 old, new = correction.groups()
-                for record in await self.memory.list(scope=scope):
+                for record in await self.memory.list(scope=profile_scope):
                     if record.content == old and record.layer in (MemoryLayer.preference, MemoryLayer.semantic_fact):
                         await self.memory.revoke(record.id)
-                        await self.memory.add(new, record.layer, scope,
+                        await self.memory.add(new, record.layer, profile_scope,
                                               {**provenance, "evidence": sentence, "replaces": record.id})
                 continue
             if _PREFERENCE.fullmatch(sentence):
-                await self.memory.add(sentence, MemoryLayer.preference, scope,
+                await self.memory.add(sentence, MemoryLayer.preference, profile_scope,
                                       {**provenance, "evidence": sentence})
             else:
                 match = _FACT.fullmatch(sentence)
@@ -216,10 +229,10 @@ class ContextHub:
                     # correction; only this extractor's own records are replaced.
                     slot = match.group(1) if match.group(1).startswith("我的") else None
                     if slot is not None:
-                        for record in await self.memory.list(MemoryLayer.semantic_fact, scope):
+                        for record in await self.memory.list(MemoryLayer.semantic_fact, profile_scope):
                             if record.meta.get("slot") == slot and record.meta.get("source") == "user" and record.content != sentence:
                                 await self.memory.revoke(record.id)
-                    await self.memory.add(sentence, MemoryLayer.semantic_fact, scope,
+                    await self.memory.add(sentence, MemoryLayer.semantic_fact, profile_scope,
                                           {**provenance, "evidence": sentence, "slot": slot})
         if turns:
             # This is a real extractive rolling session digest, explicitly labeled
@@ -290,7 +303,9 @@ class ContextHub:
 
     async def resolve_scope(self, message) -> str:
         if message.channel == "local":
-            return "local"
+            from .sessions import session_route
+            chat = str(message.chat_id)
+            return session_route(chat[4:])[1] if chat.startswith("web:") else "local"
         if message.channel != "qq":
             raise ValueError("unsupported identity channel")
         chat = str(message.chat_id)
