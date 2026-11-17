@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import os
 import sys
@@ -14,6 +15,8 @@ from .bus import EventBus
 from .config import SviorConfig, _merge
 from .storage import Storage
 from .types import ChannelMessage, Event, EventKind, MemoryLayer, TaskState, sha256_text, to_json
+
+logger = logging.getLogger(__name__)
 
 
 class SviorApp:
@@ -30,6 +33,7 @@ class SviorApp:
         self.storage = Storage(self.data_dir / "svior.db")
         self.bus = EventBus(journal=self._persist_event)
         self.running = False
+        self.ready = False
         self._subscriptions = []
         self._active_chats: set[asyncio.Task] = set()
         self._chat_slots = asyncio.Semaphore(4)
@@ -50,7 +54,12 @@ class SviorApp:
         self._started = True
         try:
             await self._start_services()
+            self.ready = True
+            from . import __version__
+            logger.info("Application ready version=%s", __version__)
         except BaseException:
+            self.ready = False
+            logger.error("Application startup failed")
             await self.stop()
             raise
 
@@ -213,6 +222,7 @@ class SviorApp:
             return
         task_id = event.task_id or event.payload.get("task_id")
         if task_id:
+            logger.info("Task finished task_id=%s state=%s", task_id, state)
             await self._deliver_task(task_id)
 
     async def _deliver_task(self, task_id: str):
@@ -379,9 +389,11 @@ class SviorApp:
         return {"ok": True, "count": len(events)}
 
     async def stop(self):
+        self.ready = False
         if not self._started:
             return
         self.running = False
+        logger.info("Application stopping")
         errors = []
         async def close_component(name, method):
             component = getattr(self, name, None)
@@ -389,6 +401,7 @@ class SviorApp:
                 try:
                     await getattr(component, method)()
                 except Exception as exc:
+                    logger.error("Component shutdown failed: %s", name)
                     errors.append(exc)
         try:
             await close_component("exploration", "stop")
@@ -412,5 +425,6 @@ class SviorApp:
         finally:
             self._instance.release()
             self._started = False
+            logger.info("Application stopped")
         if errors:
             raise errors[0]

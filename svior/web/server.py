@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+from contextlib import asynccontextmanager
 from pathlib import Path
+
+from .. import __version__
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response
@@ -51,9 +54,38 @@ def _json(data, secrets: list[str]) -> Response:
     return Response(content=body, media_type="application/json")
 
 
-def create_server(app, *, static_dir: Path | None = None) -> FastAPI:
-    web = FastAPI(title="svior", docs_url=None, redoc_url=None, openapi_url=None)
+def create_server(app, *, static_dir: Path | None = None, manage_lifecycle: bool = False) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(web):
+        try:
+            await app.start()
+            yield
+        finally:
+            app.ready = False
+            async with asyncio.timeout(30):
+                await app.stop()
+
+    web = FastAPI(title="svior", docs_url=None, redoc_url=None, openapi_url=None,
+                  lifespan=lifespan if manage_lifecycle else None)
     secrets = _collect_secrets(app.config)
+
+    @web.get("/health/live")
+    async def live():
+        return {"status": "alive", "version": __version__}
+
+    @web.get("/health/ready")
+    async def ready():
+        available = False
+        if getattr(app, "ready", False):
+            try:
+                async with asyncio.timeout(1):
+                    available = await app.storage.ping()
+            except Exception:
+                pass
+        available = available and getattr(app, "ready", False)
+        return JSONResponse(status_code=200 if available else 503,
+                            content={"status": "ready" if available else "not_ready",
+                                     "version": __version__})
 
     def facade(method):
         """Call an app facade method, mapping domain errors to redacted HTTP errors."""
@@ -192,31 +224,12 @@ def create_server(app, *, static_dir: Path | None = None) -> FastAPI:
 
 
 async def serve(app, *, host: str = "127.0.0.1", port: int = 8000) -> None:
-    """Run the web server together with the SviorApp lifecycle."""
-    import signal
-
+    """Let Uvicorn own signals and ASGI lifespan own application cleanup."""
     import uvicorn
 
-    web = create_server(app)
-    stopped = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, stopped.set)
-        except (NotImplementedError, RuntimeError):
-            pass
-    config = uvicorn.Config(web, host=host, port=port, log_level="warning")
-    server = uvicorn.Server(config)
-    # app.start() returns once services are up; only the server run and the
-    # stop signal decide the process lifetime.
-    await app.start()
-    server_task = asyncio.create_task(server.serve())
-    stop_task = asyncio.create_task(stopped.wait())
-    await asyncio.wait({server_task, stop_task},
-                       return_when=asyncio.FIRST_COMPLETED)
-    stop_task.cancel()
-    try:
-        server.should_exit = True
-        await asyncio.wait_for(server_task, timeout=10)
-    finally:
-        await app.stop()
+    web = create_server(app, manage_lifecycle=True)
+    config = uvicorn.Config(web, host=host, port=port, log_level="warning",
+                            timeout_graceful_shutdown=5)
+    # Await directly: a bind failure raises SystemExit in this coroutine,
+    # after lifespan shutdown, rather than escaping from a detached task.
+    await uvicorn.Server(config).serve()

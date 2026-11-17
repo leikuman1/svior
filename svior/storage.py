@@ -334,6 +334,10 @@ class Storage:
 
         return asyncio.to_thread(_wrapped)
 
+    async def ping(self) -> bool:
+        """Check the existing connection without initializing or migrating it."""
+        return await self._run(lambda c: c.execute("SELECT 1").fetchone()[0] == 1)
+
     # -- events -------------------------------------------------------------
     async def append_event(self, event: Event) -> int:
         def fn(c: sqlite3.Connection) -> int:

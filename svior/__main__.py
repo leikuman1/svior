@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import signal
 import sys
 
@@ -17,6 +18,14 @@ def main() -> int:
     parser.add_argument("--diagnose", action="store_true", help="检查安装和持久化后退出，不调用模型或 QQ")
     parser.add_argument("--framework-smoke", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if not 1 <= args.port <= 65535:
+        parser.error("port must be between 1 and 65535")
+    logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    logging.getLogger("svior").setLevel(logging.INFO)
+    if args.config:
+        from pathlib import Path
+        if not Path(args.config).is_file():
+            parser.error("explicit configuration file does not exist")
     if args.framework_smoke:
         from .diagnostics import framework_smoke
         return asyncio.run(framework_smoke())

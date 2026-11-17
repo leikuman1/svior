@@ -1,0 +1,33 @@
+[Unit]
+Description=Svior Personal Agent Hub
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=svior
+Group=svior
+WorkingDirectory=/var/lib/svior
+Environment=PYTHONUNBUFFERED=1
+# Deliberately outside service-writable /etc/svior: root:root 0600.
+EnvironmentFile=-/etc/svior.env
+ExecStart=/opt/svior/current/.venv/bin/python -m svior --config /etc/svior/svior.json --no-browser --port 8000
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
+KillSignal=SIGTERM
+KillMode=control-group
+SendSIGKILL=yes
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/etc/svior /var/lib/svior
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

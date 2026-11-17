@@ -1,0 +1,22 @@
+{
+  "data_dir": "/var/lib/svior",
+  "llm": {
+    "base_url": "https://open.bigmodel.cn/api/paas/v4",
+    "api_key": "",
+    "model": "glm-4.6",
+    "fallback_models": []
+  },
+  "embedding": {
+    "enabled": false
+  },
+  "napcat": {
+    "enabled": false,
+    "ws_url": "ws://127.0.0.1:3001",
+    "token": "",
+    "allowed_groups": [],
+    "admin_users": []
+  },
+  "exploration": {
+    "enabled": false
+  }
+}

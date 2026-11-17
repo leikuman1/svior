@@ -94,16 +94,31 @@ async function refresh(): Promise<void> {
   if (pollBusy || document.hidden) return;
   pollBusy = true;
   try {
-    snap = await api("GET", "/api/snapshot") as Snapshot;
+    const next = await api("GET", "/api/snapshot") as Snapshot;
+    const changed = JSON.stringify(next) !== JSON.stringify(snap);
+    snap = next;
     $("global-status").textContent = snap.status?.running
       ? `运行中 · 活跃任务 ${snap.status.tasks_active ?? 0} · Token ${snap.status.token_total ?? 0}`
       : "启动中…";
-    renderAll();
+    if (changed) renderAll(true);
   } catch (e) {
     $("global-status").textContent = "后台不可达";
   } finally { pollBusy = false; }
 }
-function renderAll(): void { currentPage?.render(); }
+function renderAll(background = false): void {
+  // Configuration editors do not depend on snapshots. Keep their drafts and focus.
+  if (background && ["settings", "governance"].includes(currentPage?.id ?? "")) return;
+  const focused = document.activeElement as HTMLInputElement | HTMLTextAreaElement | null;
+  const restoreFocus = !!focused && !!currentPage && $(`page-${currentPage.id}`).contains(focused);
+  const selection = restoreFocus && (focused instanceof HTMLTextAreaElement ||
+    focused instanceof HTMLInputElement && ["text", "search", "password"].includes(focused.type))
+    ? [focused.selectionStart, focused.selectionEnd] : null;
+  currentPage?.render();
+  if (restoreFocus && focused?.isConnected) {
+    focused.focus({ preventScroll: true });
+    if (selection) focused.setSelectionRange(selection[0], selection[1]);
+  }
+}
 function wake(): void {
   window.clearTimeout(wsDebounce);
   wsDebounce = window.setTimeout(refresh, 300);
@@ -150,7 +165,21 @@ function card(title: string, ...nodes: (Node | null)[]): HTMLElement {
 }
 
 // ---------- 工作台 ----------
-const createForm: Dict = {};
+const createForm = {
+  goal: h("textarea", { placeholder: "要完成的目标…" }) as HTMLTextAreaElement,
+  title: textInput("任务标题（可选）"),
+  acceptance: h("textarea", { placeholder: "验收标准，用分号或换行分隔…" }) as HTMLTextAreaElement,
+};
+const taskSubmit = h("button", { class: "btn primary", text: "创建任务" }) as HTMLButtonElement;
+taskSubmit.addEventListener("click", () => action(taskSubmit, async () => {
+  const { goal, title, acceptance } = createForm;
+  const draft = [goal.value, title.value, acceptance.value];
+  const items = draft[2].split(/[;；\n]+/).map((t) => t.trim()).filter(Boolean);
+  await api("POST", "/api/tasks", { goal: draft[0], title: draft[1], acceptance: items });
+  notice("任务已创建。");
+  [goal, title, acceptance].forEach((input, i) => { if (input.value === draft[i]) input.value = ""; });
+  void refresh();
+}));
 
 pages.push({
   id: "workbench", title: "工作台",
@@ -175,19 +204,9 @@ pages.push({
             onclick: (ev: Event) => action(ev.target as HTMLButtonElement, async () => { await api("POST", `/api/approvals/${a.id}/resolve`, { allow: false }); notice("已拒绝该审批。"); refresh(); }) }))));
     }
     // create form
-    const goal = h("textarea", { placeholder: "要完成的目标…" }) as HTMLTextAreaElement;
-    const title = textInput("任务标题（可选）");
-    const acceptance = h("textarea", { placeholder: "验收标准，用分号或换行分隔…" }) as HTMLTextAreaElement;
-    const submit = h("button", { class: "btn primary", text: "创建任务" }) as HTMLButtonElement;
-    submit.addEventListener("click", () => action(submit, async () => {
-      const items = acceptance.value.split(/[;；\n]+/).map((t) => t.trim()).filter(Boolean);
-      await api("POST", "/api/tasks", { goal: goal.value, title: title.value, acceptance: items });
-      notice("任务已创建。");
-      goal.value = ""; title.value = ""; acceptance.value = "";
-      refresh();
-    }));
+    const { goal, title, acceptance } = createForm;
     nodes.push(card("创建后台任务", goal, field("任务标题（可选）", title), acceptance,
-      h("div", { class: "row" }, submit)));
+      h("div", { class: "row" }, taskSubmit)));
     // task list
     const taskRows: HTMLElement[] = [];
     for (const t of (s.tasks ?? []).slice(0, LIST_CAP)) {
@@ -242,6 +261,22 @@ async function loadDetails(target: HTMLElement): Promise<void> {
 // ---------- 对话 ----------
 const chatInput = h("textarea", { placeholder: "和 svior 聊天…" }) as HTMLTextAreaElement;
 let chatBusy = false;
+const chatSend = h("button", { class: "btn primary", text: "发送" }) as HTMLButtonElement;
+chatSend.addEventListener("click", () => action(chatSend, async () => {
+  if (chatBusy) return;
+  chatBusy = true;
+  const text = chatInput.value;
+  try {
+    await api("POST", "/api/chat", { text });
+    if (chatInput.value === text) chatInput.value = "";
+    void refresh();
+  } finally { chatBusy = false; }
+}));
+chatInput.addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && !chatBusy) {
+    ev.preventDefault(); chatSend.click();
+  }
+});
 
 pages.push({
   id: "chat", title: "对话",
@@ -251,20 +286,7 @@ pages.push({
       msgs.push(h("div", { class: `msg ${m.direction === "in" ? "in" : "out"}`, text: fmt(m.text, 4000) }));
     }
     const list = h("div", { class: "list", style: "max-height:60vh" }, ...msgs);
-    const send = h("button", { class: "btn primary", text: "发送" }) as HTMLButtonElement;
-    send.addEventListener("click", () => action(send, async () => {
-      if (chatBusy) return;
-      chatBusy = true;
-      try {
-        const text = chatInput.value;
-        await api("POST", "/api/chat", { text });
-        chatInput.value = ""; refresh();
-      } catch (e) { notice(String((e as Error).message), true); }
-      finally { chatBusy = false; send.disabled = false; }
-    }));
-    chatInput.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" && !ev.shiftKey && !chatBusy) { ev.preventDefault(); send.click(); }
-    });
+    const send = chatSend;
     showPage(this, card("对话", msgs.length ? list : h("span", { class: "muted", text: "还没有消息。" })),
       card("发送消息", chatInput, h("div", { class: "row" }, send)));
   },
@@ -272,16 +294,20 @@ pages.push({
 
 // ---------- 记忆 ----------
 const memorySearch = textInput("在当前列表中过滤…");
+const memoryContent = h("textarea", { placeholder: "例如：偏好中文回复" }) as HTMLTextAreaElement;
+const memoryAdd = h("button", { class: "btn primary", text: "添加记忆" }) as HTMLButtonElement;
+memoryAdd.addEventListener("click", () => action(memoryAdd, async () => {
+  const content = memoryContent.value;
+  await api("POST", "/api/memories", { content, layer: "preference" });
+  if (memoryContent.value === content) memoryContent.value = "";
+  notice("记忆已保存。"); void refresh();
+}));
 
 pages.push({
   id: "memory", title: "记忆",
   render() {
-    const content = h("textarea", { placeholder: "例如：偏好中文回复" }) as HTMLTextAreaElement;
-    const add = h("button", { class: "btn primary", text: "添加记忆" }) as HTMLButtonElement;
-    add.addEventListener("click", () => action(add, async () => {
-      await api("POST", "/api/memories", { content: content.value, layer: "preference" });
-      content.value = ""; notice("记忆已保存。"); refresh();
-    }));
+    const content = memoryContent;
+    const add = memoryAdd;
     const query = memorySearch.value.trim().toLowerCase();
     const items: HTMLElement[] = [];
     for (const m of (snap?.memories ?? []).slice(0, LIST_CAP)) {

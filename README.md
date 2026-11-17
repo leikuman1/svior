@@ -1,6 +1,6 @@
 # svior
 
-面向 Windows 的个人智能体中枢。Python 后端（Deep Agents / LangGraph 运行时）+ FastAPI Web 服务 + TypeScript 单页前端；SQLite 本地持久化；QQ（NapCat / OneBot 11）是可选的远程操作与信息入口，不是主要功能。
+个人智能体中枢，支持 Windows 本地运行，并提供 Debian 单机部署脚本（实机验收状态见部署文档）。Python 后端（Deep Agents / LangGraph 运行时）+ FastAPI Web 服务 + TypeScript 单页前端；SQLite 本地持久化；QQ（NapCat / OneBot 11）是可选的远程操作与信息入口，不是主要功能。
 
 ## 启动
 
@@ -29,6 +29,12 @@ uv run svior
 - 可靠投递：任务完成通知持久化对账，发送失败自动重试；事件先落库再分发，订阅者溢出不再影响持久化与关停。
 - Web 界面：工作台（任务与审批）/ 对话 / 记忆 / 设置 / 身份与上下文 / 自主探索 / 工具与权限；事件通过 WebSocket 推送，1 秒快照轮询兜底。
 - 观测：事件记录、Token 用量、审批列表、JSONL 导出。
+
+## Debian 部署
+
+参见 [Debian 安装与维护手册](docs/deployment/debian.md)：单实例 systemd 托管、回环监听与 SSH 隧道访问，包含 Linux 构建、双库/工作区停机备份恢复及更新回滚步骤。`GET /health/live` 检查存活，`GET /health/ready` 检查启动恢复完成及存储可查询；`--diagnose` 会初始化数据库，不作为运行中探针。
+
+当前提供部署代码与验证工具，Debian/systemd 实机验收未完成；真实模型与 QQ 接入需另行验证。
 
 ## 接入 NapCat
 
@@ -91,6 +97,10 @@ uv run svior --headless --config path/to/svior.json
 - [Phase 11 中枢集成验证](docs/phases/phase-11-hub-integration.md)
 - [Phase 12 Deep Agents / LangGraph 框架重构](docs/phases/phase-12-framework-refactor.md)
 - [Phase 13 Web 服务重构（去 PySide6）](docs/phases/phase-13-web-service.md)
+- [Phase 14 持久消息队列（方案）](docs/backend/phase-14-msgqueue.md)
+- [Phase 15 Agent Memory 重设计（方案）](docs/backend/phase-15-agent-memory.md)
+- [Phase 16 SQLite 持久任务调度](docs/backend/phase-16-durabletask.md)
+- [Phase 17 Debian 单机部署与运行维护（已实现，实机验收待完成）](docs/backend/phase-17-debian-deployment.md)
 
 ## 当前范围
 
