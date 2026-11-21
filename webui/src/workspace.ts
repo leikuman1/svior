@@ -19,6 +19,7 @@ function stamp(value: unknown): number { const n = Number(value); return Number.
 function time(value: unknown): string { return new Date(stamp(value)).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }); }
 const labels: Record<string, string> = { created: "已创建", queued: "排队中", running: "正在处理", waiting_approval: "等待审批", completed: "已完成", failed: "执行失败", interrupted: "已中断", planned: "已规划", leased: "准备执行", executing: "执行中", reviewing: "验收中", accepted: "已完成", cancelled: "已取消", takeover: "已人工接管", done: "已完成", planner: "规划", executor: "执行", reviewer: "验收", finish: "结束", pending: "等待中", terminal: "已结束" };
 const activeChat = new Set(["queued", "running", "waiting_approval"]);
+const failedChat = new Set(["failed", "interrupted"]);
 const terminal = new Set(["accepted", "completed", "done", "failed", "cancelled", "takeover", "interrupted"]);
 function human(state: unknown): string { return labels[String(state)] || String(state || "等待中"); }
 function badge(state: unknown): HTMLElement { return el("span", `badge ${["accepted", "completed", "done"].includes(String(state)) ? "ok" : ["failed", "interrupted", "cancelled"].includes(String(state)) ? "bad" : "active"}`, human(state)); }
@@ -392,10 +393,24 @@ export function startWorkspace(options: Options): { refresh: () => Promise<void>
     const anchor = visible && !bottom ? [...v.timeline.children].find(n => n.getBoundingClientRect().bottom > scroller.getBoundingClientRect().top) as HTMLElement | undefined : undefined;
     const anchorY = anchor?.getBoundingClientRect().top;
     const items: { key: string; signature: string; ts: number; make: () => HTMLElement }[] = [];
+    const requests = new Map(v.requests.map(r => [r.id ?? r.request_id, r]));
+    const hasReply = new Set([...v.messages.values()]
+      .filter(m => m.direction === "out" && m.request_id && !(m.task_id && v.tasks.has(String(m.task_id))))
+      .map(m => m.request_id));
     for (const m of v.messages.values()) {
       // A task completion notice is represented by its durable task card.
       if (m.task_id && v.tasks.has(String(m.task_id)) && m.direction !== "in") continue;
-      items.push({ key: "m:" + m.id, signature: JSON.stringify(m), ts: stamp(m.ts), make: () => messageNode(m) });
+      const request = m.request_id ? requests.get(m.request_id) : undefined;
+      const state = failedChat.has(request?.state) ? request?.state : m.state;
+      const failure = failedChat.has(state) ? state : undefined;
+      const key = "m:" + m.id, ts = stamp(m.ts);
+      items.push({ key, signature: JSON.stringify([m, failure]), ts,
+        make: () => m.direction === "out" && failure ? requestRow(failure, m.text) : messageNode(m) });
+      if (m.direction === "in" && failure && !hasReply.has(m.request_id)) {
+        const error = request?.error || request?.error_message;
+        items.push({ key: key + ":failure", signature: JSON.stringify([failure, error]), ts,
+          make: () => requestRow(failure, error) });
+      }
     }
     for (const p of v.pending.values()) items.push({ key: "p:" + p.id, signature: JSON.stringify(p), ts: p.ts, make: () => pendingNode(v, p) });
     for (const t of v.tasks.values()) items.push({ key: "t:" + t.id, signature: JSON.stringify([t, details.get(String(t.id))]), ts: stamp(t.created_at), make: () => taskCard(t, v) });
@@ -411,7 +426,7 @@ export function startWorkspace(options: Options): { refresh: () => Promise<void>
     (v.root.querySelector(".older") as HTMLElement).hidden = !v.cursor;
     const waiting = approvals.filter(a => belongs(a, v.id));
     renderApprovals(v.approvals, waiting);
-    const states = v.requests.filter(r => activeChat.has(r.state) || ["failed", "interrupted"].includes(r.state));
+    const states = v.requests.filter(r => activeChat.has(r.state));
     const statusSignature = JSON.stringify([states, v.error, v.loaded]);
     if (v.status.dataset.signature !== statusSignature) {
       v.status.dataset.signature = statusSignature;
@@ -422,11 +437,7 @@ export function startWorkspace(options: Options): { refresh: () => Promise<void>
         error.append(button("重新读取", "text-button", () => void loadView(v)), button("返回可用会话", "text-button", () => routeTo("#/")));
         v.status.append(error);
       }
-      for (const r of states) {
-        const row = el("div", `request-row ${activeChat.has(r.state) ? "" : "request-error"}`);
-        row.append(badge(r.state), el("span", "", r.error || r.error_message || (r.state === "interrupted" ? "服务已重启，此请求已中断。可重新发送一条消息。" : r.state === "failed" ? "本次请求未能完成，可编辑草稿后重新发送。" : r.state === "waiting_approval" ? "请处理下方审批，随后继续。" : "svior 正在处理，完成后将显示完整回复。")));
-        v.status.append(row);
-      }
+      for (const r of states) v.status.append(requestRow(r.state, r.error || r.error_message));
     }
     if (visible) {
       const running = v.requests.find(r => activeChat.has(r.state));
@@ -441,6 +452,16 @@ export function startWorkspace(options: Options): { refresh: () => Promise<void>
         }
       }
     }
+  }
+  function requestRow(state: string, error?: string): HTMLElement {
+    const row = el("div", `request-row${failedChat.has(state) ? " request-error" : ""}`);
+    const fallback: Record<string, string> = {
+      interrupted: "请求已中断。可重新发送一条消息。",
+      failed: "本次请求未能完成。可重新发送一条消息。",
+      waiting_approval: "请处理下方审批，随后继续。",
+    };
+    row.append(badge(state), el("span", "", error || fallback[state] || "svior 正在处理，完成后将显示完整回复。"));
+    return row;
   }
   function emptyView(): HTMLElement {
     const root = el("div", "empty-conversation");

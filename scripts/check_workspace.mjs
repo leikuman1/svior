@@ -114,6 +114,30 @@ try {
   await until(() => evaluate(`document.querySelector('#workspace-title').textContent==='浏览器验收 A'`), 'rename persisted');
   assert(await evaluate(`!!document.querySelector('.assistant-message h2') && !!document.querySelector('.code-block code')`), 'Markdown/code rendering');
   checks.push('rename and Markdown/code rendering');
+  await fill('#chat-input', '请模拟失败'); await click('发送 ↑');
+  const errorSelector = '.timeline .request-error';
+  await until(() => evaluate(`document.querySelector(${JSON.stringify(errorSelector)})?.innerText.includes('模拟请求失败')`), 'failure appears in transcript');
+  await fill('#chat-input', '恢复后再问'); await click('发送 ↑');
+  await until(async () => (await visibleText()).includes('收到：恢复后再问'), 'next request succeeds');
+  async function checkFailurePlacement() {
+    assert(await evaluate(`(() => {
+      const transcript = document.querySelector('#transcript-scroll');
+      const failure = transcript.querySelector(${JSON.stringify(errorSelector)});
+      const previous = failure?.previousElementSibling;
+      const next = failure?.nextElementSibling;
+      return previous?.querySelector('.user-content')?.textContent === '请模拟失败'
+        && next?.querySelector('.user-content')?.textContent === '恢复后再问'
+        && transcript.querySelectorAll('.request-error').length === 1
+        && !transcript.querySelector('.request-status .request-error')
+        && transcript.innerText.split('模拟请求失败').length === 2;
+    })()`), 'failure must only appear at the failed turn');
+  }
+  await checkFailurePlacement();
+  await cdp('Page.reload');
+  await until(async () => (await visibleText())?.includes('收到：恢复后再问'), 'failed and successful turns restored');
+  await checkFailurePlacement();
+  await screenshot('desktop-failed-turn');
+  checks.push('failed request stays at its own turn after a successful reply and reload');
   await fill('#chat-input', '请模拟审批'); await click('发送 ↑');
   await until(() => evaluate(`!!document.querySelector('.session-approvals .approval-card')`), 'inline approval');
   await click('查看完整请求');
