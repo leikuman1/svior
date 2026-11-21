@@ -8,14 +8,22 @@ import math
 import os
 import sys
 import time
+from copy import deepcopy
 from dataclasses import asdict, replace
 from pathlib import Path
 
 from .bus import EventBus
-from .config import SviorConfig, _merge
+from .config import PolicyRule, SviorConfig, _merge, dataclass_like
 from .storage import Storage
 from .sessions import session_route, web_session_id
 from .types import ChannelMessage, Event, EventKind, MemoryLayer, TaskState, new_id, sha256_text, to_json
+
+_SETTINGS_SECTIONS = {"llm", "napcat", "embedding", "context", "identity", "exploration",
+                      "planner", "executor", "reviewer", "governance"}
+_RESTART_FIELDS = {
+    "embedding": {"enabled", "base_url", "api_key", "model", "concurrency", "request_timeout"},
+    "napcat": {"enabled", "ws_url", "token", "reconnect_min", "reconnect_max", "heartbeat_tolerance"},
+}
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +40,11 @@ class SviorApp:
             self.config.data_dir = str(base)
         self.data_dir = self.config.resolve_data_dir()
         self.storage = Storage(self.data_dir / "svior.db")
+        self._config_revision = 0
+        self._saved_config = deepcopy(self.config)
+        self._restart_required: list[str] = []
+        self._embedding_start_base = (self.config.embedding.base_url or self.config.llm.base_url).rstrip("/")
+        self.settings_secrets: set[str] = set()
         self.bus = EventBus(journal=self._persist_event)
         self.running = False
         self.ready = False
@@ -155,7 +168,10 @@ class SviorApp:
             rule = replace(rule, allowed_tools=sorted(allowed), allow_task_spawn=False,
                            max_turns=min(rule.max_turns, self.config.exploration.max_turns))
         kwargs["rule"] = rule
+        kwargs["rules_revision"] = self.governance.rules_revision
         kwargs["context_scope"] = await self._origin_scope(origin, session)
+        if task and origin.get("channel") == "local" and not origin.get("exploration_id"):
+            kwargs["auto_local"] = True
         return await self.engine.run(**kwargs)
 
     async def _plan_exploration(self, **kwargs):
@@ -248,6 +264,7 @@ class SviorApp:
             await self._send(message.channel, message.chat_id, f"任务已排队：{task.id}",
                 association={"request_id": message.raw.get("request_id"), "task_id": task.id} if message.channel == "local" else None)
             return
+        rules_revision = self.governance.rules_revision
         workspace = self.data_dir / "workspaces" / sha256_text(session)[:16]
         await asyncio.to_thread(workspace.mkdir, parents=True, exist_ok=True)
         request_id = message.raw.get("request_id") if message.channel == "local" else None
@@ -258,7 +275,9 @@ class SviorApp:
         try:
             result = await self.engine.run(text=text, session_id=session, context_scope=scope or session,
                                            workspace=str(workspace), rule=rule, run_id=run_id,
-                                           include_history=True, record_context=True)
+                                           include_history=True, record_context=True,
+                                           auto_local=message.channel == "local" and request_id is not None,
+                                           rules_revision=rules_revision)
             reply = result.get("output") or result.get("error") or "未生成回复。"
             # Local durable history retains full replies. QQ keeps its established limit.
             body = str(reply) if message.channel == "local" else str(reply)[:rule.max_reply_chars]
@@ -452,7 +471,12 @@ class SviorApp:
     async def takeover_task(self, task_id: str):
         return await self.orchestrator.takeover(task_id)
 
-    async def resolve_approval(self, request_id: str, allow: bool):
+    async def resolve_approval(self, request_id: str, allow: bool, *, web_session: str | None = None):
+        if web_session is not None:
+            _, scope = session_route(web_session)
+            if not any(item.id == request_id and item.session_id == scope
+                       for item in self.engine.approvals.pending()):
+                return False
         result = self.engine.approvals.resolve(request_id, allow)
         return await result if asyncio.iscoroutine(result) else result
 
@@ -477,18 +501,109 @@ class SviorApp:
     async def revoke_memory(self, memory_id: str):
         return await self.memory.revoke(memory_id)
 
+    def settings_view(self):
+        return self._saved_config, self._config_revision, self._restart_required
+
     async def save_settings(self, patch: dict):
-        sections = {"llm", "napcat", "embedding", "context", "identity", "exploration",
-                    "planner", "executor", "reviewer", "governance"}
-        filtered = {k: v for k, v in patch.items() if k in sections and isinstance(v, dict)}
+        if not isinstance(patch, dict):
+            raise ValueError("设置载荷须为 JSON 对象")
+        operation = asyncio.create_task(self._commit_settings(patch))
+        try:
+            return await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            await operation
+            raise
+
+    async def _commit_settings(self, patch: dict):
         async with self._settings_lock:
-            candidate = await asyncio.to_thread(SviorConfig.load, self.config_path)
-            if not self.config_path.is_file():
-                _merge(candidate, self.config.to_dict())
-            _merge(candidate, filtered)
+            revision = patch.get("_revision", self._config_revision)
+            if type(revision) is not int or revision != self._config_revision:
+                raise ValueError("配置已更新，请重新载入后再保存")
+            patch = {key: value for key, value in patch.items() if key != "_revision"}
+            if patch.keys() - _SETTINGS_SECTIONS:
+                raise ValueError("包含未知设置或仅能在启动时修改的字段")
+            candidate = deepcopy(self._saved_config)
+            self._validate_patch(candidate, patch)
+            if "owner_id" in patch.get("identity", {}):
+                raise ValueError("所有者不能在运行时修改")
+            _merge(candidate, patch)
             self._validate_settings(candidate)
-            await asyncio.to_thread(candidate.save, self.config_path)
-        return {"ok": True, "message": "设置已保存，重启 svior 后生效。", "restart_required": True}
+            old, new = self._saved_config.to_dict(), candidate.to_dict()
+            changed = {section: {key: value for key, value in new[section].items()
+                                 if old[section][key] != value} for section in patch}
+            effective = {section: {key: value for key, value in values.items()
+                                   if key not in _RESTART_FIELDS.get(section, ())}
+                         for section, values in changed.items()}
+            effective = {section: values for section, values in effective.items() if values}
+            if any(changed.values()):
+                await asyncio.to_thread(candidate.save, self.config_path)
+                # Rotate the redaction set before publishing config or making it effective.
+                for config in (self._saved_config, candidate, self.config):
+                    self.settings_secrets.update(filter(None, [config.llm.resolve_key(),
+                        config.embedding.api_key, config.napcat.token, config.planner.api_key,
+                        config.executor.api_key, config.reviewer.api_key]))
+                _merge(self.config, effective)
+                self._saved_config = candidate
+                self._config_revision += 1
+                governance = getattr(self, "governance", None)
+                if governance:
+                    if "rules" in effective.get("governance", {}):
+                        governance.rules_revision += 1
+                        self.engine.approvals.reject_pending()
+                    if effective.get("governance"):
+                        governance.auto_revision += 1
+                if "exploration" in effective and hasattr(self, "exploration"):
+                    self.exploration.settings_changed()
+                if "napcat" in effective and "admin_users" in effective["napcat"] and hasattr(self, "engine"):
+                    self.engine.approvals.reject_pending()
+            current = self.config.to_dict()
+            pending = [f"{section}.{key}" for section, fields in _RESTART_FIELDS.items()
+                       for key in fields if current[section][key] != new[section][key]]
+            # The chat endpoint can change live, but inherited embeddings must
+            # not silently switch providers while using the same vector index.
+            embedding = current["embedding"]
+            inherited_endpoint_changed = (embedding["enabled"] and not embedding["base_url"]
+                and current["llm"]["base_url"].rstrip("/") != self._embedding_start_base)
+            if inherited_endpoint_changed:
+                pending.append("embedding.base_url (继承主模型)")
+            if hasattr(self, "embedding"):
+                self.embedding.waiting_for_restart = inherited_endpoint_changed
+            self._restart_required = sorted(pending)
+            result = {"ok": True, "revision": self._config_revision, "applied": sorted(effective),
+                      "reloaded": [], "restart_required": self._restart_required,
+                      "message": "设置已保存，标注的字段将在服务重启后生效。" if self._restart_required
+                                 else "设置已保存，后续操作立即使用新设置。"}
+            if any(changed.values()):
+                await self.bus.publish(Event(EventKind.config_updated,
+                    {key: result[key] for key in ("revision", "applied", "restart_required")}))
+            return result
+
+    @classmethod
+    def _validate_patch(cls, target, patch):
+        for key, value in patch.items():
+            if key not in target.__dataclass_fields__:
+                raise ValueError("未知设置字段")
+            sample = getattr(target, key)
+            if dataclass_like(sample) and isinstance(value, dict):
+                cls._validate_patch(sample, value)
+            elif isinstance(sample, list) and isinstance(value, list) and len(value) <= 100:
+                if key == "rules":
+                    for rule in value:
+                        if not isinstance(rule, dict):
+                            raise ValueError("权限规则须为对象")
+                        cls._validate_patch(PolicyRule(), rule)
+                elif any(type(item) is not str or len(item) > 4000 for item in value):
+                    raise ValueError("设置列表需要有界文本")
+            elif type(sample) is float and type(value) in (float, int) and abs(value) <= 10_000_000:
+                continue
+            elif type(sample) is int and type(value) is int and abs(value) <= 10_000_000:
+                continue
+            elif type(sample) is str and type(value) is str and len(value) <= 24000:
+                continue
+            elif type(sample) is bool and type(value) is bool:
+                continue
+            else:
+                raise ValueError("设置字段类型不正确或超出范围")
 
     @staticmethod
     def _validate_settings(cfg):
@@ -520,6 +635,9 @@ class SviorApp:
                 raise ValueError("权限规则包含未知工具")
             if rule.max_tokens <= 0 or rule.max_turns <= 0 or rule.max_reply_chars <= 0 or rule.rate_per_minute < 0:
                 raise ValueError("权限预算无效")
+        auto = cfg.governance.auto_policy
+        if auto.max_auto_per_run <= 0 or auto.max_auto_per_minute <= 0:
+            raise ValueError("自动权限次数上限必须大于零")
 
     async def snapshot(self):
         tasks = await self.storage.list_tasks(limit=100)

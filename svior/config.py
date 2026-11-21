@@ -124,8 +124,16 @@ class PolicyRule:
 
 
 @dataclass
+class AutoPolicyConfig:
+    max_auto_per_run: int = 5
+    max_auto_per_minute: int = 10
+
+
+@dataclass
 class GovernanceConfig:
     rules: list[PolicyRule] = field(default_factory=lambda: [PolicyRule()])
+    auto_mode: bool = False
+    auto_policy: AutoPolicyConfig = field(default_factory=AutoPolicyConfig)
 
     def rule_for(self, chat_id: str, sender_id: str, session_id: str = "") -> PolicyRule:
         """Most specific match wins: session > user > group > default."""
@@ -191,8 +199,6 @@ class SviorConfig:
                 break
         cfg = cls()
         _merge(cfg, raw)
-        if not cfg.llm.api_key:
-            cfg.llm.api_key = cfg.llm.resolve_key()
         return cfg
 
 

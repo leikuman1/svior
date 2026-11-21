@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from copy import copy
 from dataclasses import replace
 import json
 import re
@@ -89,7 +90,8 @@ class RuntimeEngine:
                   rule: PolicyRule | None = None, role: str = "executor",
                   record_context: bool = False, include_history: bool = False,
                   token_budget: int | None = None, run_id: str | None = None,
-                  context_scope: str | None = None) -> dict:
+                  context_scope: str | None = None, auto_local: bool = False,
+                  rules_revision: int | None = None) -> dict:
         usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
                  "calls": 0, "estimated": False, "budget_tokens": 0}
         run_id = run_id or new_id("run")
@@ -117,7 +119,13 @@ class RuntimeEngine:
             # Profiles inherit current primary settings; mocks installed on clients survive.
             role_config = self._role_config(role)
             if isinstance(client, LLMClient):
-                client.config = role_config
+                # Keep the transport, but never mutate a running invocation's settings.
+                if client.config != role_config:
+                    client.config = role_config
+                    client.breakers = {}
+                client = copy(client)
+            active_revision = rules_revision if rules_revision is not None else (
+                getattr(self.governance, "rules_revision", 0))
             if not role_config.resolve_key():
                 raise ProviderError("No LLM API key configured. Set SVIOR_API_KEY (or ZHIPU_API_KEY / OPENAI_API_KEY), or llm.api_key in svior.json.")
             active_rule = rule or Governance(self.config.governance).rule_for("", "", session_id)
@@ -171,7 +179,8 @@ class RuntimeEngine:
                 token_limit=token_limit, turns=turns, budget=budget, allowed=allowed,
                 rule=active_rule, runner=runner, approvals=self.approvals,
                 governance=self.governance, session_id=session_id, task_id=task_id,
-                run_id=run_id, emit=emit, redact=self._redact)
+                run_id=run_id, emit=emit, redact=self._redact,
+                auto_local=auto_local and role == "executor", rules_revision=active_revision)
             tools = []
             for spec in tool_specs(allowed):
                 function = spec["function"]

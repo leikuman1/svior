@@ -7,7 +7,7 @@ import pytest
 
 from svior.app import SviorApp
 from svior.config import SviorConfig, PolicyRule
-from svior.types import ChannelMessage, TaskState
+from svior.types import ChannelMessage, Event, EventKind, TaskState
 
 
 @pytest.fixture
@@ -60,10 +60,32 @@ async def test_local_memory_and_settings_restart(app):
     assert snapshot["memories"][0]["scope"] == "local"
     await app.revoke_memory(record["id"])
     assert not (await app.snapshot())["memories"]
-    result = await app.save_settings({"llm": {"model": "test-model"}, "data_dir": "bad"})
-    assert result["restart_required"]
-    assert app.config.llm.model != "test-model"
+    result = await app.save_settings({"llm": {"model": "test-model"}})
+    assert not result["restart_required"]
+    assert app.config.llm.model == "test-model"
     assert SviorConfig.load(app.config_path).llm.model == "test-model"
+
+
+async def test_settings_apply_immediately_and_validate(app):
+    result = await app.save_settings({"identity": {"name": "即时生效"},
+                                      "context": {"recent_turns": 9},
+                                      "governance": {"auto_mode": True}})
+    assert result["ok"] and result["revision"] > 0
+    assert result["restart_required"] == []
+    assert app.config.identity.name == "即时生效"
+    assert app.config.context.recent_turns == 9
+    assert app.config.governance.auto_mode is True
+    events = await app.storage.recent_events(limit=20)
+    assert any(e.kind.value == "config_updated" for e in events)
+    assert all("secret" not in str(e.payload).lower() for e in events)
+
+    before = app.config.identity.name
+    with pytest.raises(ValueError):
+        await app.save_settings({"identity": {"name": "bad"}, "context": {"recent_turns": -1}})
+    assert app.config.identity.name == before
+    with pytest.raises(ValueError):
+        await app.save_settings({"data_dir": "elsewhere"})
+    assert SviorConfig.load(app.config_path).identity.name == before
 
 
 async def test_mock_provider_chat_scoped_memory(app):
@@ -255,15 +277,62 @@ async def test_qq_approval_bypasses_busy_session_lock_and_slots(app):
 
 
 async def test_separate_settings_saves_preserve_previous_changes(app):
-    await app.save_settings({"embedding": {"model": "embed-custom"}, "planner": {"model": "plan-custom"}})
-    await app.save_settings({"exploration": {"goal": "bounded local analysis"}})
+    result = await app.save_settings({"embedding": {"model": "embed-custom"}, "planner": {"model": "plan-custom"}})
+    assert result["restart_required"] == ["embedding.model"]
+    assert result["applied"] == ["planner"]
+    result = await app.save_settings({"exploration": {"goal": "bounded local analysis"}})
+    assert result["restart_required"] == ["embedding.model"]
     saved = SviorConfig.load(app.config_path)
     assert saved.embedding.model == "embed-custom"
     assert saved.planner.model == "plan-custom"
     assert saved.exploration.goal == "bounded local analysis"
     assert app.config.embedding.model != "embed-custom"
+    assert app.settings_view()[0].embedding.model == "embed-custom"
     with pytest.raises(ValueError):
         await app.save_settings({"governance": {"rules": [{"match": "user:42", "max_tokens": 0}]}})
+
+
+async def test_settings_revision_and_secret_rotation(app, monkeypatch):
+    from httpx import ASGITransport, AsyncClient
+    from svior.web import create_server
+
+    fallback = 'phase19-environment-example'
+    first_key, second_key = 'phase19-key-before-rotation', 'phase19-key-after-rotation'
+    monkeypatch.setenv('SVIOR_API_KEY', fallback)
+    async with AsyncClient(transport=ASGITransport(app=create_server(app)), base_url='http://test') as http:
+        initial = (await http.get('/api/config')).json()
+        assert initial['llm']['api_key_configured'] is True
+        revision = initial['_revision']
+        replies = await asyncio.gather(*(
+            http.post('/api/settings', json={'_revision': revision, 'llm': {'model': model}})
+            for model in ('one-model', 'other-model')
+        ))
+        assert sorted(reply.status_code for reply in replies) == [200, 400]
+        assert SviorConfig.load(app.config_path).llm.api_key == ''
+        for key in (first_key, second_key):
+            response = await http.post('/api/settings', json={'llm': {'api_key': key}})
+            assert response.status_code == 200
+        await app.bus.publish(Event(EventKind.log, {"text": " ".join((fallback, first_key, second_key))}))
+        snapshot = await http.get('/api/snapshot')
+        assert all(key not in snapshot.text for key in (fallback, first_key, second_key))
+        assert '[已隐藏]' in snapshot.text
+        assert 'no-store' in (await http.get('/api/config')).headers['cache-control']
+
+
+async def test_inherited_embedding_endpoint_change_uses_lexical_fallback(app):
+    from svior.embedding import EmbeddingError
+
+    original = app.config.llm.base_url
+    result = await app.save_settings({'llm': {'base_url': 'https://phase19.example/v1'}})
+    assert result['applied'] == ['llm']
+    assert result['restart_required'] == ['embedding.base_url (继承主模型)']
+    assert app.config.llm.base_url != original
+    assert app.embedding.status['state'] == 'waiting_for_restart'
+    with pytest.raises(EmbeddingError, match='pending restart'):
+        await app.embedding('example')
+    result = await app.save_settings({'llm': {'base_url': original}})
+    assert not result['restart_required']
+    assert not app.embedding.waiting_for_restart
 
 
 async def test_exploration_real_runtime_roles_artifact_and_budget(app):

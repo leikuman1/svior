@@ -55,7 +55,7 @@ let cfg: Dict | null = null;
 let pollBusy = false;
 let wsDebounce: number | undefined;
 let noticeTimer: number | undefined;
-const rules: { rules: Dict[]; index: number } = { rules: [], index: -1 };
+const rules: { rules: Dict[]; index: number; version?: number } = { rules: [], index: -1 };
 let cfgLoaded = false;
 
 // ---------- api ----------
@@ -197,8 +197,27 @@ pages.push({
 // ---------- 设置 ----------
 const roleModels: Dict<HTMLInputElement> = {};
 
-function keepSecret(input: HTMLInputElement, patch: Dict, section: string, key: string): void {
-  if (input.value) patch[section] = { ...(patch[section] ?? {}), [key]: input.value };
+function secretField(label: string, configured: boolean) {
+  const input = passwordInput(configured ? "已配置，留空保留" : label);
+  const clear = document.createElement("input"); clear.type = "checkbox";
+  clear.onchange = () => { input.disabled = clear.checked; };
+  return {
+    node: h("div", {}, field(label, input), h("label", { class: "row" }, clear,
+      h("span", { text: "清除已保存的值（环境变量仍可生效）" }))),
+    apply(patch: Dict, section: string, key: string) {
+      if (clear.checked || input.value) patch[section][key] = clear.checked ? "" : input.value;
+    },
+  };
+}
+
+async function saveConfig(revision: number, patch: Dict): Promise<void> {
+  const result = await api("POST", "/api/settings", { ...patch, _revision: revision }) as Dict;
+  notice(String(result.message ?? "设置已保存。"));
+  cfgLoaded = false;
+  rules.version = undefined;
+  exploration.version = undefined;
+  await loadConfig();
+  void refresh();
 }
 
 pages.push({
@@ -208,13 +227,13 @@ pages.push({
     const c = cfg;
     if (!c) { showPage(this, card("设置", h("span", { class: "muted", text: "正在读取配置…" }))); return; }
     const llmBase = textInput(); llmBase.value = c.llm?.base_url ?? "";
-    const llmModel = textInput(); llmModel.value = c.llm?.model ?? "";
-    const llmKey = passwordInput(c.llm?.api_key_configured ? "已配置密钥；留空保留" : "API Key");
+    const llmModel = textInput(); llmModel.id = "settings-model"; llmModel.value = c.llm?.model ?? "";
+    const llmKey = secretField("API Key", c.llm?.api_key_configured);
     const embedEnabled = document.createElement("input") as HTMLInputElement;
     embedEnabled.type = "checkbox"; embedEnabled.checked = !!c.embedding?.enabled;
     const embedBase = textInput("留空继承主模型地址"); embedBase.value = c.embedding?.base_url ?? "";
     const embedModel = textInput(); embedModel.value = c.embedding?.model ?? "";
-    const embedKey = passwordInput(c.embedding?.api_key_configured ? "已配置密钥；留空保留" : "API Key");
+    const embedKey = secretField("向量检索 API Key", c.embedding?.api_key_configured);
     const name = textInput(); name.value = c.identity?.name ?? "";
     const persona = h("textarea") as HTMLTextAreaElement; persona.value = c.identity?.persona ?? "";
     const budgets: Dict<HTMLInputElement> = {};
@@ -229,7 +248,7 @@ pages.push({
     const napEnabled = document.createElement("input") as HTMLInputElement;
     napEnabled.type = "checkbox"; napEnabled.checked = !!c.napcat?.enabled;
     const napUrl = textInput("ws://127.0.0.1:3001"); napUrl.value = c.napcat?.ws_url ?? "";
-    const napToken = passwordInput(c.napcat?.token_configured ? "已配置 Token；留空保留" : "Token");
+    const napToken = secretField("Token", c.napcat?.token_configured);
     const napGroups = textInput("允许响应的群号，逗号分隔"); napGroups.value = (c.napcat?.allowed_groups ?? []).join(",");
     const save = h("button", { class: "btn primary", text: "保存设置" }) as HTMLButtonElement;
     save.addEventListener("click", () => action(save, async () => {
@@ -241,27 +260,25 @@ pages.push({
         napcat: { enabled: napEnabled.checked, ws_url: napUrl.value.trim(), allowed_groups: napGroups.value.split(/[,，\s]+/).filter(Boolean) },
       };
       for (const [role, input] of Object.entries(roleModels)) patch[role] = { model: (input as HTMLInputElement).value.trim() };
-      keepSecret(llmKey, patch, "llm", "api_key");
-      keepSecret(embedKey, patch, "embedding", "api_key");
-      keepSecret(napToken, patch, "napcat", "token");
-      const result = await api("POST", "/api/settings", patch) as Dict;
-      notice(String(result.message ?? "设置已保存。"));
-      for (const i of [llmKey, embedKey, napToken]) i.value = "";
-      cfgLoaded = false;
+      llmKey.apply(patch, "llm", "api_key");
+      embedKey.apply(patch, "embedding", "api_key");
+      napToken.apply(patch, "napcat", "token");
+      await saveConfig(c._revision, patch);
     }));
     showPage(this,
       card("主模型（OpenAI 兼容接口）", field("接口地址（不含 /chat/completions）", llmBase),
-        field("模型", llmModel), field("API Key", llmKey)),
+        field("模型", llmModel), llmKey.node),
       card("向量检索", h("label", { class: "row" }, embedEnabled, h("span", { text: "启用向量检索" })),
-        field("API 地址", embedBase), field("向量模型", embedModel), field("API Key", embedKey)),
+        field("API 地址", embedBase), field("向量模型", embedModel), embedKey.node),
       card("身份与上下文", field("智能体名称", name), field("角色设定", persona),
         budgetRow("recent_turns", "最近对话轮数"), budgetRow("history_chars", "历史字符预算"),
         budgetRow("resident_chars", "常驻偏好字符预算"), budgetRow("recall_chars", "召回字符预算")),
       card("协作智能体模型", field("规划者 planner", roleModels["planner"]),
         field("执行者 executor", roleModels["executor"]), field("验收者 reviewer", roleModels["reviewer"])),
       card("QQ（NapCat / OneBot 11）", h("label", { class: "row" }, napEnabled, h("span", { text: "启用 QQ 通道" })),
-        field("WebSocket 地址", napUrl), field("Token", napToken), field("允许的群号", napGroups)),
-      card("生效方式", h("span", { class: "muted", text: "设置保存后需要重启 svior 生效；密钥只在输入时提交，留空表示保留现有值。" }),
+        field("WebSocket 地址", napUrl), napToken.node, field("允许的群号", napGroups)),
+      card("生效方式", h("span", { class: "muted", text: "一般设置保存后立即用于后续操作。QQ 连接和向量空间等变更会标为待重启。" }),
+        c._effective?.restart_required?.length ? h("p", { role: "status", text: `待重启字段：${c._effective.restart_required.join("、")}` }) : null,
         h("div", { class: "row" }, save)));
   },
 });
@@ -324,7 +341,8 @@ pages.push({
     const c = cfg;
     if (!c) { showPage(this, card("自主探索", h("span", { class: "muted", text: "正在读取配置…" }))); return; }
     const ex = c.exploration ?? {};
-    if (exploration.enabledInput === undefined) {
+    if (exploration.enabledInput === undefined || exploration.version !== c._revision) {
+      exploration.version = c._revision;
       const enabled = document.createElement("input") as HTMLInputElement;
       enabled.type = "checkbox"; enabled.checked = !!ex.enabled;
       const goal = h("textarea", { placeholder: "探索目标、问题边界和预期证据…" }) as HTMLTextAreaElement;
@@ -341,12 +359,11 @@ pages.push({
     save.addEventListener("click", () => action(save, async () => {
       const goalText = goal.value.trim();
       if (enabled.checked && !goalText) { notice("启用自主探索前请填写探索目标。", true); return; }
-      await api("POST", "/api/settings", { exploration: {
+      await saveConfig(c._revision, { exploration: {
         enabled: enabled.checked, goal: goalText,
         max_tasks_per_day: Number((exploration.tasks as HTMLInputElement).value),
         max_tokens_per_day: Number((exploration.tokens as HTMLInputElement).value),
         max_task_seconds: Number((exploration.seconds as HTMLInputElement).value) } });
-      notice("探索章程已保存，重启后生效。"); cfgLoaded = false; refresh();
     }));
     const propose = h("button", { class: "btn primary", text: "现在提出探索提案" }) as HTMLButtonElement;
     propose.addEventListener("click", () => action(propose, async () => {
@@ -399,17 +416,31 @@ const TOOL_NAMES = ["read", "glob", "grep", "write", "edit", "bash"];
 
 pages.push({
   id: "governance", title: "工具与权限",
-  show() {
-    void loadConfig().then(() => {
-      if (cfg && !rules.rules.length) {
-        rules.rules = JSON.parse(JSON.stringify(cfg.governance?.rules ?? [])) as Dict[];
-        renderAll();
-      }
-    });
-  },
+  show() { void loadConfig(); },
   render() {
     if (!cfg) { showPage(this, card("工具与权限规则", h("span", { class: "muted", text: "正在读取配置…" }))); return; }
-    const nodes: Node[] = [card("工具与权限规则", h("span", { class: "muted", text: "本地设置属于管理员操作。规则保存后重启生效；shell 命令始终要求审批。" }))];
+    const c = cfg;
+    if (rules.version !== c._revision) {
+      rules.rules = structuredClone(c.governance?.rules ?? []);
+      rules.index = -1;
+      rules.version = c._revision;
+    }
+    const auto = c.governance?.auto_mode === true;
+    const policy = c.governance?.auto_policy ?? {};
+    const run = numberInput(policy.max_auto_per_run ?? 5, 1000);
+    const minute = numberInput(policy.max_auto_per_minute ?? 10, 1000);
+    const autoSave = h("button", { class: "btn", text: "保存自动模式额度" }) as HTMLButtonElement;
+    autoSave.addEventListener("click", () => action(autoSave, () => saveConfig(c._revision, { governance: {
+      auto_policy: { max_auto_per_run: Number(run.value), max_auto_per_minute: Number(minute.value) },
+    } })));
+    const toggle = h("button", { class: "btn", text: auto ? "关闭 Auto" : "开启 Auto" }) as HTMLButtonElement;
+    toggle.addEventListener("click", () => action(toggle, () => saveConfig(c._revision, { governance: { auto_mode: !auto } })));
+    const autoCard = card("Auto 自动权限",
+      h("p", { text: `当前${auto ? "已开启" : "已关闭"}。开启后，本地工作区目录查询由内置只读工具完成。` }),
+      field("每次运行最多自动放行", run), field("全服务每分钟最多自动放行", minute),
+      h("p", { class: "muted", text: "其他 shell 命令仍需人工审批。自动决策会记入会话记录。" }),
+      h("div", { class: "row" }, toggle, autoSave));
+    const nodes: Node[] = [card("工具与权限规则", h("span", { class: "muted", text: "本地设置属于管理员操作。规则保存后立即应用于后续操作；shell 命令默认要求审批。" })), autoCard];
     const items: HTMLElement[] = [];
     rules.rules.forEach((rule: Dict, i: number) => {
       const row = h("div", { class: `list-item${rules.index === i ? " selected" : ""}`, text: String(rule.match ?? "default") });
@@ -447,7 +478,7 @@ pages.push({
       spawn.type = "checkbox"; spawn.checked = rule.allow_task_spawn !== false;
       const knowledge = textInput("管理员显式授权的知识域，逗号分隔；留空不额外授权");
       knowledge.value = (rule.knowledge_scopes ?? []).join(",");
-      const save = h("button", { class: "btn primary", text: "保存规则并重启生效" }) as HTMLButtonElement;
+      const save = h("button", { class: "btn primary", text: "保存规则" }) as HTMLButtonElement;
       save.addEventListener("click", () => action(save, async () => {
         rule.match = (scopeSelect.value === "default" || scopeSelect.value === "session:local")
           ? scopeSelect.value : `${scopeSelect.value}:${identifier.value.trim()}`;
@@ -462,8 +493,7 @@ pages.push({
         if (new Set(matches).size !== matches.length || matches.some((m) => m.endsWith(":"))) {
           notice("规则匹配标识不能为空或重复。", true); renderAll(); return;
         }
-        await api("POST", "/api/settings", { governance: { rules: JSON.parse(JSON.stringify(rules.rules)) } });
-        notice("权限规则已保存，重启后生效。"); cfgLoaded = false; refresh();
+        await saveConfig(c._revision, { governance: { rules: rules.rules } });
       }));
       editor.append(field("匹配范围", scopeSelect), field("匹配标识", identifier),
         toolRow, field("最大轮数", turns), field("最大 token", tokens),

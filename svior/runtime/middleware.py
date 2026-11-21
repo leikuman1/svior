@@ -10,7 +10,9 @@ from langchain_core.messages import AIMessage, ToolMessage, convert_to_openai_me
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from openai import APIError
 
-from ..types import ApprovalRequest, Decision
+from ..autoperm import safe_query
+from ..sessions import web_session_id
+from ..types import ApprovalRequest, Decision, sha256_text
 from .llm import ProviderError, completion_usage, estimate_tokens, provider_error, CircuitBreaker
 from .tools import bounded
 
@@ -20,7 +22,7 @@ class RuntimeMiddleware(AgentMiddleware):
 
     def __init__(self, *, client, model, usage, token_limit, turns, budget,
                  allowed, rule, runner, approvals, governance, session_id,
-                 task_id, run_id, emit, redact):
+                 task_id, run_id, emit, redact, auto_local=False, rules_revision=0):
         self.client = client
         self.model_name = model
         self.usage = usage
@@ -41,6 +43,9 @@ class RuntimeMiddleware(AgentMiddleware):
         # previous ordered workspace effects and one pending approval at a time.
         self.tool_lock = asyncio.Lock()
         self.last_model = model
+        self.auto_used = 0
+        self.auto_local = auto_local and web_session_id(session_id) is not None
+        self.rules_revision = rules_revision
 
     def _check_context(self, messages, tools):
         size = len(json.dumps({"messages": messages, "tools": tools}, ensure_ascii=False))
@@ -161,21 +166,51 @@ class RuntimeMiddleware(AgentMiddleware):
                     raise PermissionError("Tool is denied by governance.")
                 if not isinstance(args, dict) or args.get("_invalid"):
                     raise ValueError("Tool arguments must be a valid JSON object.")
-                if name == "bash" or name in self.rule.approval_tools or decision == Decision.approval:
-                    approval = ApprovalRequest(session_id=self.session_id, task_id=self.task_id,
-                        run_id=self.run_id, summary=f"Allow {name} in workspace {self.runner.root}?",
-                        detail=self.redact(json.dumps(args, ensure_ascii=False)))
-                    try:
-                        approved = await self.approvals.request(approval,
-                            lambda: self.emit("approval_requested", asdict(approval)))
-                    finally:
-                        await self.emit("approval_resolved", {"id": approval.id, "decision": approval.decision or "deny"})
-                    if not approved:
-                        raise PermissionError("Human approval denied or expired.")
-                result = await handler(request)
-                # Structured tool adapters produce the same bounded JSON contract.
-                payload = json.loads(result.content)
-                output, ok = payload["output"], payload["ok"]
+                if self.governance and self.rules_revision != self.governance.rules_revision:
+                    raise PermissionError("Permissions changed. Start a new request to use tools.")
+                query = safe_query(name, args) if self.auto_local and self.governance else None
+                if query == "workspace_entries" and ("glob" not in self.allowed
+                        or self.governance.decide("glob", self.rule) != Decision.allow):
+                    query = None
+                automatic = False
+                if query and self.governance and self.governance.reserve_auto(self.auto_used):
+                    self.auto_used += 1
+                    revision = self.governance.auto_revision
+                    output = ("." if query == "workspace_path" else
+                              await self.runner.execute("workspace_entries", {}))
+                    if (self.governance.config.auto_mode and revision == self.governance.auto_revision
+                            and self.rules_revision == self.governance.rules_revision):
+                        # The read-only decision is final before journaling it.
+                        # Later policy changes apply to subsequent decisions.
+                        await self.emit("tool_decision", {
+                            "decision": "allow", "decision_source": "auto_rule", "tool_name": name,
+                            "reason": query, "risk_tier": "L0", "rule_match": self.rule.match,
+                            "rule_version": self.rules_revision, "call_id": call_id,
+                            "args_hash": sha256_text(json.dumps(args, sort_keys=True)),
+                        })
+                        automatic = True
+                if automatic:
+                    output, ok = f"exit_code=0\n{output}", True
+                else:
+                    if name == "bash" or decision == Decision.approval or name in self.rule.approval_tools:
+                        approval = ApprovalRequest(session_id=self.session_id, task_id=self.task_id,
+                            run_id=self.run_id, summary=f"Allow {name} in workspace {self.runner.root}?",
+                            detail=self.redact(json.dumps(args, ensure_ascii=False)))
+                        try:
+                            approved = await self.approvals.request(approval,
+                                lambda: self.emit("approval_requested", asdict(approval)))
+                        finally:
+                            await self.emit("approval_resolved", {
+                                "id": approval.id, "decision": approval.decision or "deny",
+                                "tool_name": name, "rule_version": self.rules_revision,
+                            })
+                        if not approved:
+                            raise PermissionError("Human approval denied or expired.")
+                    if self.governance and self.rules_revision != self.governance.rules_revision:
+                        raise PermissionError("Permissions changed. Start a new request to use tools.")
+                    result = await handler(request)
+                    payload = json.loads(result.content)
+                    output, ok = payload["output"], payload["ok"]
             except (OSError, ValueError, TypeError, PermissionError, TimeoutError, OverflowError) as exc:
                 output = str(exc) if isinstance(exc, (ValueError, PermissionError)) else f"Tool failed ({type(exc).__name__})."
                 ok = False

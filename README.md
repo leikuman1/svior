@@ -13,7 +13,7 @@ uv run svior
 
 第一次启动无需 API Key，可以在“设置”页管理连接、记忆和权限。实际对话与规划执行需要配置可用的模型接口。
 
-在“设置”页填写 OpenAI 兼容接口地址（不含 `/chat/completions`）、模型和 API Key，保存后重启生效。当前默认接口为智谱 GLM，可自行修改。也可使用 `SVIOR_API_KEY`、`ZHIPU_API_KEY` 或 `OPENAI_API_KEY` 环境变量。
+在“设置”页填写 OpenAI 兼容接口地址（不含 `/chat/completions`）、模型和 API Key。保存后，新对话使用新配置，刷新页面也能看到已保存的值。QQ 连接和部分向量检索设置需要重启，设置页会列出待重启字段。当前默认接口为智谱 GLM，也可使用 `SVIOR_API_KEY`、`ZHIPU_API_KEY` 或 `OPENAI_API_KEY` 环境变量。
 
 源码运行的数据默认写入当前目录 `data/`；exe 默认使用 `%LOCALAPPDATA%\svior`。其中 `svior.json` 保存本地设置，`svior.db` 保存任务、执行轨迹、聊天、记忆、投递回执。API Key / NapCat Token 如在设置输入，将保存在该本地 JSON 文件，请妥善管理。日志避免输出凭据。
 
@@ -64,7 +64,7 @@ uv run svior
 
 `group:群号` 或 `session:qq:g:群号` 可配置群规则；优先级为会话 > 用户 > 群。授予群权限会让该群成员共同使用相应工作区，请按实际用途配置。记忆按群或私聊身份隔离，不自动继承本地私人记忆。
 
-shell 操作总是需要人工批准。建议在本地审批；QQ 的 `/approve 审批ID`、`/deny 审批ID` 只允许配置中的管理员私聊处理属于该会话的请求。shell 不是操作系统级沙箱，审批前需要阅读命令内容。
+启动 shell 子进程始终需要人工批准。可在「工具与权限」开启 Auto，由内置只读工具处理本地工作区的 `pwd`、`ls` 和 `dir` 查询。QQ 的 `/approve 审批ID` 和 `/deny 审批ID` 仅供配置中的管理员在私聊处理本会话请求。shell 以服务进程权限运行，审批前请阅读命令内容。
 
 ## 验证与构建
 
@@ -102,6 +102,7 @@ uv run svior --headless --config path/to/svior.json
 - [Phase 16 SQLite 持久任务调度](docs/backend/phase-16-durabletask.md)
 - [Phase 17 Debian 单机部署与运行维护（已实现，实机验收待完成）](docs/backend/phase-17-debian-deployment.md)
 - [Phase 18 会话式工作区：合并对话与工作台（已实现，验收范围见文档）](docs/front/phase-18-conversation-workspace.md)
+- [Phase 19 设置即时生效与 Auto 自动权限模式](docs/front/phase-19-settings-auto-mode.md)
 
 ## 当前范围
 

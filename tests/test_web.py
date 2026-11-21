@@ -153,6 +153,8 @@ async def test_snapshot_and_config_redact_all_credentials(client):
         assert body.count("[已隐藏]") >= 1
         r = await http.get("/api/config")
         config = r.json()
+        assert config["_revision"] == 0
+        assert config["_effective"]["restart_required"] == []
         assert "api_key" not in config["llm"] and "token" not in config["napcat"]
         assert config["llm"]["api_key_configured"] and config["napcat"]["token_configured"]
         assert config["embedding"]["api_key_configured"] and config["planner"]["api_key_configured"]
@@ -184,6 +186,10 @@ async def test_memory_add_revoke_and_settings_restart(client):
     async with http:
         r = await http.post("/api/memories", json={"content": "偏好中文回复"})
         assert r.json()["id"] == "mem-test"
+        r = await http.post("/api/settings", content="not-json")
+        assert r.status_code == 400
+        r = await http.post("/api/settings", json=[])
+        assert r.status_code == 400
         r = await http.post("/api/settings", json={"llm": {"api_key": "new-typed-secret"}})
         assert r.json()["restart_required"] is True
         assert fake.calls[-1][1]["llm"]["api_key"] == "new-typed-secret"
@@ -228,6 +234,9 @@ async def test_proposal_failure_maps_to_redacted_400(client):
 async def test_approval_resolution(client):
     fake, web, http = client
     async with http:
+        invalid = await http.post("/api/approvals/approval-test/resolve", json={"allow": "false"})
+        assert invalid.status_code == 400
+        assert not fake.calls
         r = await http.post("/api/approvals/approval-test/resolve", json={"allow": True})
         assert r.json() == {"ok": True}
         assert fake.calls[-1] == ("resolve_approval", "approval-test", True)

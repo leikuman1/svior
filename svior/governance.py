@@ -20,6 +20,9 @@ class Governance:
         self.config = config
         self.bus = bus
         self._arrivals: dict[str, deque[float]] = {}
+        self._auto_arrivals: deque[float] = deque()
+        self.rules_revision = 0
+        self.auto_revision = 0
 
     @staticmethod
     def session_id_for(message: ChannelMessage) -> str:
@@ -87,6 +90,18 @@ class Governance:
         if tool_name in rule.approval_tools:
             return Decision.approval
         return Decision.allow
+
+    def reserve_auto(self, used: int) -> bool:
+        policy = self.config.auto_policy
+        if self.config.auto_mode is not True or used >= policy.max_auto_per_run:
+            return False
+        current = time.monotonic()
+        while self._auto_arrivals and self._auto_arrivals[0] <= current - 60:
+            self._auto_arrivals.popleft()
+        if len(self._auto_arrivals) >= policy.max_auto_per_minute:
+            return False
+        self._auto_arrivals.append(current)
+        return True
 
     def inbound_allowed(self, message: ChannelMessage) -> bool:
         """Sliding 60-second rate limit, isolated by channel and chat identity.

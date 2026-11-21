@@ -89,6 +89,16 @@ class ToolRunner:
     def _file(self, name: str, args: dict) -> str:
         if self._stop.is_set():
             raise RuntimeError("File operation cancelled.")
+        if name == "workspace_entries":
+            entries = []
+            with os.scandir(self.root) as children:
+                for entry in children:
+                    if self._stop.is_set():
+                        break
+                    entries.append(entry.name)
+                    if len(entries) >= 200:
+                        break
+            return bounded("\n".join(sorted(entries)))
         if name == "glob":
             pattern = args.get("pattern", "**/*")
             if not isinstance(pattern, str) or Path(pattern).is_absolute() or ".." in Path(pattern).parts:

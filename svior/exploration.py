@@ -92,6 +92,7 @@ class ExplorationManager:
         self.planner = planner
         self._lock = asyncio.Lock()
         self._scheduler: asyncio.Task | None = None
+        self._settings_changed = asyncio.Event()
         self._watchers: dict[str, asyncio.Task] = {}
         self._calls: set[asyncio.Task] = set()
         self._operations: set[asyncio.Task] = set()
@@ -187,9 +188,12 @@ class ExplorationManager:
     async def start(self) -> None:
         self._stopping = False
         await self._reconcile()
-        if not self._enabled() or self._scheduler and not self._scheduler.done():
-            return
-        self._scheduler = asyncio.create_task(self._schedule(), name="exploration-scheduler")
+        self.settings_changed()
+
+    def settings_changed(self) -> None:
+        self._settings_changed.set()
+        if self._enabled() and not self._stopping and (not self._scheduler or self._scheduler.done()):
+            self._scheduler = asyncio.create_task(self._schedule(), name="exploration-scheduler")
 
     async def stop(self) -> None:
         self._stopping = True
@@ -216,12 +220,20 @@ class ExplorationManager:
     async def _schedule(self):
         try:
             while self._enabled() and not self._stopping:
+                self._settings_changed.clear()
                 state = await self._load()
+                if not self._enabled():
+                    return
                 if state["paused_reason"]:
-                    return  # credentials/config changes require explicit retry/restart
-                delay = max(0, state["next_due"] - time.time())
+                    # Wait for a settings change or the operator's manual retry.
+                    delay = 60.0
+                else:
+                    delay = max(0, state["next_due"] - time.time())
                 if delay:
-                    await asyncio.sleep(min(delay, 60))
+                    try:
+                        await asyncio.wait_for(self._settings_changed.wait(), min(delay, 60))
+                    except TimeoutError:
+                        pass
                     continue
                 await self._reconcile()
                 await self.propose_now(_scheduled=True)

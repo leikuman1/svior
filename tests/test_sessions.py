@@ -254,12 +254,52 @@ async def test_actual_tool_approval_tracks_request_run_and_resolves(app):
     assert pending[0].session_id == "local:web:" + sid
     session = next(s for s in (await app.list_sessions())["items"] if s["id"] == sid)
     assert session["pending_approvals"] == 1 and session["active_requests"] == 1
-    assert await app.resolve_approval(pending[0].id, False)
+    other = (await app.create_session())["id"]
+    assert not await app.resolve_approval(pending[0].id, True, web_session=other)
+    assert await app.resolve_approval(pending[0].id, False, web_session=sid)
     await wait_until(lambda: request_done(app, sid))
     assert (await app.session_requests(sid))["items"][0]["state"] == "completed"
     events = [e for e in app.bus.history() if e.kind.value.startswith("approval_")]
     assert events and all(e.payload["request_id"] == accepted["request_id"] for e in events)
     assert not await app.resolve_approval(pending[0].id, True)
+
+
+async def test_web_auto_audits_builtin_listing_without_shell(app, monkeypatch):
+    from svior.runtime.tools import ToolRunner
+
+    async def shell(*args, **kwargs):
+        pytest.fail("Auto must not start a shell")
+
+    seen_models = []
+
+    async def provider(request):
+        payload = json.loads(request.content)
+        seen_models.append(payload["model"])
+        tool_results = [m for m in payload["messages"] if m["role"] == "tool"]
+        if tool_results:
+            assert json.loads(tool_results[0]["content"])["output"].startswith("exit_code=0\n")
+            return completion("workspace listed")
+        return httpx.Response(200, json={"id": "auto", "object": "chat.completion", "created": 1,
+            "model": "mock", "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": None, "tool_calls": [{"id": "auto-list", "type": "function",
+                "function": {"name": "bash", "arguments": '{"command":"ls"}'}}]}}],
+            "usage": {"total_tokens": 10}})
+
+    monkeypatch.setattr(ToolRunner, "shell", shell)
+    await install_provider(app, provider)
+    await app.save_settings({"llm": {"model": "live-test-model", "api_key": "test-only-key"},
+                             "governance": {"auto_mode": True}})
+    sid = (await app.create_session())["id"]
+    accepted = await app.chat("List workspace entries", sid, "auto")
+    await wait_until(lambda: request_done(app, sid))
+    assert (await app.session_requests(sid))["items"][0]["state"] == "completed"
+    assert seen_models == ["live-test-model", "live-test-model"]
+    events = [e for e in await app.storage.recent_events(limit=100)
+              if e.payload.get("request_id") == accepted["request_id"]]
+    assert not any(e.kind.value.startswith("approval_") for e in events)
+    decision, = [e for e in events if e.kind.value == "tool_decision"]
+    assert decision.payload["decision_source"] == "auto_rule"
+    assert decision.payload["web_session_id"] == sid
 
 
 async def test_stopping_active_chat_interrupts_and_does_not_replay(app):

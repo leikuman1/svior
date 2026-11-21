@@ -46,7 +46,10 @@ class ApprovalManager:
                 future.cancel()
             self._pending.pop(request.id, None)
 
-    def close(self) -> None:
-        self._closed = True
+    def reject_pending(self) -> None:
         for id in list(self._pending):
             self.resolve(id, False)
+
+    def close(self) -> None:
+        self._closed = True
+        self.reject_pending()

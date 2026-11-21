@@ -27,6 +27,7 @@ class EmbeddingClient:
         self._semaphore = asyncio.Semaphore(max(1, min(16, config.embedding.concurrency)))
         self._client: httpx.AsyncClient | None = None
         self._closed = False
+        self.waiting_for_restart = False
         self._state = "idle"
         self._calls = 0
         self._failures = 0
@@ -35,10 +36,13 @@ class EmbeddingClient:
     @property
     def status(self) -> dict:
         cfg = self.config.embedding
-        available = bool(self._key()) and cfg.enabled and not self._closed
-        return {"enabled": cfg.enabled, "available": available,
-                "state": "closed" if self._closed else (self._state if available else
-                          ("disabled" if not cfg.enabled else "missing_key")),
+        available = bool(self._key()) and cfg.enabled and not (self._closed or self.waiting_for_restart)
+        state = self._state if available else ("missing_key" if cfg.enabled else "disabled")
+        if self._closed:
+            state = "closed"
+        elif self.waiting_for_restart:
+            state = "waiting_for_restart"
+        return {"enabled": cfg.enabled, "available": available, "state": state,
                 "model": cfg.model, "calls": self._calls, "failures": self._failures,
                 "dimensions": self._dimensions}
 
@@ -50,6 +54,8 @@ class EmbeddingClient:
         cfg = self.config.embedding
         if self._closed:
             raise EmbeddingError("embedding client is closed")
+        if self.waiting_for_restart:
+            raise EmbeddingError("embedding endpoint change is pending restart; lexical fallback is available")
         if not cfg.enabled:
             raise EmbeddingError("embeddings are disabled; lexical fallback is available")
         key = self._key()

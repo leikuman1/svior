@@ -38,6 +38,7 @@ export function startWorkspace(options: Options): { refresh: () => Promise<void>
   const approvalOpen = new Set<string>();
   const approvalNodes = new Map<string, { signature: string; node: HTMLElement }>();
   let approvals: Data[] = [];
+  let autoDecisions: Data[] = [];
   let sessionCursor: string | number | null = null;
   let sessionBusy = false;
   let sessionsLoaded = false;
@@ -398,6 +399,11 @@ export function startWorkspace(options: Options): { refresh: () => Promise<void>
     }
     for (const p of v.pending.values()) items.push({ key: "p:" + p.id, signature: JSON.stringify(p), ts: p.ts, make: () => pendingNode(v, p) });
     for (const t of v.tasks.values()) items.push({ key: "t:" + t.id, signature: JSON.stringify([t, details.get(String(t.id))]), ts: stamp(t.created_at), make: () => taskCard(t, v) });
+    for (const event of autoDecisions) {
+      if (!belongs(event, v.id)) continue;
+      items.push({ key: `auto:${event.id}`, signature: JSON.stringify(event), ts: stamp(event.ts),
+        make: () => disclosure("Auto 已允许 · 工作区只读查询", el("pre", "detail", full(event.payload))) });
+    }
     items.sort((a, b) => a.ts - b.ts || a.key.localeCompare(b.key, undefined, { numeric: true }));
     if (v.taskCursor) items.push({ key: "more-tasks", signature: String(v.taskCursor), ts: Infinity, make: () => button("加载更多会话任务", "btn small", () => void loadMoreTasks(v)) });
     if (!items.length && !v.error && v.loaded) items.push({ key: "empty", signature: "empty", ts: 0, make: emptyView });
@@ -569,7 +575,7 @@ export function startWorkspace(options: Options): { refresh: () => Promise<void>
       const b = button(allow ? "允许执行" : "拒绝", allow ? "btn primary small" : "btn small", () => void (async () => {
         controls.querySelectorAll("button").forEach(n => { n.disabled = true; });
         try {
-          const result = await api("POST", `/api/approvals/${encodeURIComponent(a.id)}/resolve`, { allow }) as Data;
+          const result = await api("POST", `/api/approvals/${encodeURIComponent(a.id)}/resolve`, { allow, ...(route === "session" && selected ? { session_id: selected } : {}) }) as Data;
           const applied = result.ok === true;
           notice(applied ? humanApproval(result.decision, allow) : "审批已过期、已被处理或不存在；本次决定未生效。", !applied);
           if (applied) { approvals = approvals.filter(item => item.id !== a.id); for (const v of views.values()) renderView(v); renderGlobal(); }
@@ -593,8 +599,9 @@ export function startWorkspace(options: Options): { refresh: () => Promise<void>
     syncNodes(root, cache, list.map(a => ({ key: String(a.id), signature: JSON.stringify(a), make: () => approvalNode(a) })));
   }
   function updateSnapshot(s: Data): void {
-    const signature = JSON.stringify(s.approvals ?? []);
-    if (signature !== lastSnapshot) { lastSnapshot = signature; approvals = s.approvals ?? []; for (const v of views.values()) renderView(v); renderGlobal(); renderSessions(); }
+    const decisions = (s.events ?? []).filter((event: Data) => event.kind === "tool_decision" && event.payload?.decision_source === "auto_rule").slice(0, 30);
+    const signature = JSON.stringify([s.approvals ?? [], decisions]);
+    if (signature !== lastSnapshot) { lastSnapshot = signature; approvals = s.approvals ?? []; autoDecisions = decisions; for (const v of views.values()) renderView(v); renderGlobal(); renderSessions(); }
     $("approval-count").textContent = approvals.length ? String(approvals.length) : ""; $("approval-count").hidden = !approvals.length;
   }
   async function loadGlobal(more = false): Promise<void> {

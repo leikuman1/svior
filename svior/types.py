@@ -104,6 +104,8 @@ class EventKind(str, enum.Enum):
     tool_result = "tool_result"
     approval_requested = "approval_requested"
     approval_resolved = "approval_resolved"
+    tool_decision = "tool_decision"
+    config_updated = "config_updated"  # payload: revision/applied/restart_required only
     breaker = "breaker"              # circuit breaker transitions
     quota = "quota"                  # quota snapshot / degradation
     # channels
