@@ -93,6 +93,7 @@ export function TopBar({
           type="button"
           className="btn btn-sm palette-trigger"
           aria-label="打开命令面板"
+          aria-keyshortcuts="Control+K Meta+K"
           title="打开命令面板 (Ctrl+K)"
           onClick={onOpenPalette}
         >

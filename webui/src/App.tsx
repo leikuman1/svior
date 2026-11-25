@@ -25,6 +25,7 @@ import {
 } from "./api/endpoints";
 import { connectEventStream } from "./api/events";
 import { useRouter, sessionRouteHash } from "./state/useRouter";
+import { useMediaQuery } from "./state/useMediaQuery";
 import { useSessionWorkspace } from "./state/useSessionWorkspace";
 import { useTheme } from "./state/useTheme";
 import {
@@ -76,7 +77,9 @@ export function App() {
     );
   }, []);
 
-  // Desktop chrome layout preferences
+  // Desktop chrome layout preferences & responsive breakpoints
+  const isCompactViewport = useMediaQuery("(max-width: 1024px)");
+  const isMobileViewport = useMediaQuery("(max-width: 767px)");
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
     readStorage("svior.desktop.sidebar-open", true),
   );
@@ -84,6 +87,25 @@ export function App() {
   const [splitEnabled, setSplitEnabled] = useState<boolean>(() =>
     readStorage("svior.desktop.split-enabled", true),
   );
+
+  useEffect(() => {
+    if (!isMobileViewport) {
+      setMobileDrawerOpen(false);
+    }
+  }, [isMobileViewport]);
+
+  useEffect(() => {
+    if (!mobileDrawerOpen) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setMobileDrawerOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mobileDrawerOpen]);
 
   // Global snapshot & config
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
@@ -722,10 +744,15 @@ export function App() {
         : "后台不可达";
 
   const showSessionColumn = route.kind === "session" && sidebarOpen;
+  const effectiveSplit = splitEnabled && !isCompactViewport;
   const inspectorCount = activeSessionApprovals.length + activeSessionTasks.length;
 
   return (
     <div className="desktop-shell">
+      <a className="skip-link" href="#main-content">
+        跳到主工作区
+      </a>
+
       <IconRail
         route={route}
         approvalCount={allApprovals.length}
@@ -771,15 +798,15 @@ export function App() {
         />
       ) : null}
 
-      <main className="main-area">
+      <main id="main-content" className="main-area">
         <TopBar
           title={topbarTitle}
           subtitle={topbarSubtitle}
           canRename={route.kind === "session" && Boolean(activeSessionId)}
           showSidebarToggle={route.kind === "session"}
-          sidebarOpen={sidebarOpen}
-          showSplitToggle={route.kind === "session"}
-          splitEnabled={splitEnabled}
+          sidebarOpen={isMobileViewport ? mobileDrawerOpen : sidebarOpen}
+          showSplitToggle={route.kind === "session" && !isCompactViewport}
+          splitEnabled={effectiveSplit}
           inspectorCount={inspectorCount}
           modelName={config?.llm?.model ?? ""}
           autoMode={config?.governance?.auto_mode}
@@ -813,7 +840,7 @@ export function App() {
             hasMoreTasks={Boolean(activeView.taskCursor)}
             draft={activeView.draft}
             sendingTask={activeView.sendingTask}
-            splitEnabled={splitEnabled}
+            splitEnabled={effectiveSplit}
             taskDetails={taskDetails}
             loadingTaskIds={loadingTaskIds}
             onChangeDraft={(next) => workspace.setDraft(activeSessionId, next)}

@@ -80,6 +80,25 @@ a:hover {
   border: 0;
 }
 
+.skip-link {
+  position: fixed;
+  top: -64px;
+  left: 12px;
+  z-index: 100;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--action-bg);
+  color: var(--action-ink);
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: none;
+  transition: transform 120ms ease;
+}
+
+.skip-link:focus {
+  top: 10px;
+}
+
 /* Monochrome Buttons */
 .btn {
   display: inline-flex;
