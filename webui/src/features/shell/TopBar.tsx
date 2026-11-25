@@ -2,6 +2,7 @@ import type { ResolvedTheme, ThemePreference } from "../../state/useTheme";
 import {
   MoonIcon,
   PencilIcon,
+  SearchIcon,
   SidebarIcon,
   SplitPaneIcon,
   SunIcon,
@@ -23,6 +24,7 @@ interface TopBarProps {
   onToggleSidebar: () => void;
   onRename: () => void;
   onToggleSplit: () => void;
+  onOpenPalette: () => void;
   onCycleTheme: () => void;
 }
 
@@ -42,6 +44,7 @@ export function TopBar({
   onToggleSidebar,
   onRename,
   onToggleSplit,
+  onOpenPalette,
   onCycleTheme,
 }: TopBarProps) {
   const themeLabel =
@@ -86,6 +89,18 @@ export function TopBar({
       </div>
 
       <div className="topbar-right">
+        <button
+          type="button"
+          className="btn btn-sm palette-trigger"
+          aria-label="打开命令面板"
+          title="打开命令面板 (Ctrl+K)"
+          onClick={onOpenPalette}
+        >
+          <SearchIcon size={13} />
+          <span>命令</span>
+          <kbd className="kbd-chip">⌘K</kbd>
+        </button>
+
         {modelName ? (
           <span className="topbar-meta-chip" title="当前主模型">
             {modelName}

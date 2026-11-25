@@ -1,7 +1,8 @@
+import { useMemo, useState } from "react";
 import type { ApprovalRecord, SessionRecord } from "../../types/api";
 import { toEpochMs } from "../../utils/format";
 import { resolveWebSessionId } from "../../utils/sessionMatching";
-import { PencilIcon, PlusIcon } from "../../components/Icons";
+import { PencilIcon, PlusIcon, SearchIcon } from "../../components/Icons";
 
 interface SessionListPanelProps {
   sessions: SessionRecord[];
@@ -40,14 +41,29 @@ export function SessionListPanel({
   onLoadMore,
   onCloseMobile,
 }: SessionListPanelProps) {
-  const knownIds = new Set(sessions.map((item) => item.id));
-  const approvalSessionIds = new Set<string>();
-  for (const approval of approvals) {
-    const sid = resolveWebSessionId(approval, knownIds);
-    if (sid) {
-      approvalSessionIds.add(sid);
+  const [filterQuery, setFilterQuery] = useState("");
+
+  const knownIds = useMemo(() => new Set(sessions.map((item) => item.id)), [sessions]);
+  const approvalSessionIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const approval of approvals) {
+      const sid = resolveWebSessionId(approval, knownIds);
+      if (sid) {
+        set.add(sid);
+      }
     }
-  }
+    return set;
+  }, [approvals, knownIds]);
+
+  const visibleSessions = useMemo(() => {
+    const keyword = filterQuery.trim().toLowerCase();
+    if (!keyword) {
+      return sessions;
+    }
+    return sessions.filter((session) =>
+      `${session.title || "新对话"} ${session.id}`.toLowerCase().includes(keyword),
+    );
+  }, [sessions, filterQuery]);
 
   return (
     <>
@@ -76,16 +92,37 @@ export function SessionListPanel({
           </button>
         </div>
 
+        <div className="session-search-wrap">
+          <SearchIcon size={13} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+          <input
+            className="session-search-input"
+            placeholder="过滤会话…"
+            aria-label="过滤会话"
+            value={filterQuery}
+            onChange={(event) => setFilterQuery(event.target.value)}
+          />
+          {filterQuery ? (
+            <button
+              type="button"
+              className="text-link-btn"
+              aria-label="清空过滤"
+              onClick={() => setFilterQuery("")}
+            >
+              ×
+            </button>
+          ) : null}
+        </div>
+
         <div className="session-list-scroll">
           {error ? <div className="inline-error">{error}</div> : null}
 
-          {sessions.length === 0 && !error ? (
+          {visibleSessions.length === 0 && !error ? (
             <p className="muted-text" style={{ padding: "8px 6px", margin: 0 }}>
-              还没有会话。
+              {sessions.length === 0 ? "还没有会话。" : "没有匹配的会话。"}
             </p>
           ) : null}
 
-          {sessions.map((session) => {
+          {visibleSessions.map((session) => {
             const isSelected = isSessionRoute && selectedSessionId === session.id;
             const lastRead = readTimes[session.id];
             const isUnread =
@@ -143,7 +180,7 @@ export function SessionListPanel({
             );
           })}
 
-          {hasMore ? (
+          {hasMore && !filterQuery ? (
             <button
               type="button"
               className="text-link-btn"

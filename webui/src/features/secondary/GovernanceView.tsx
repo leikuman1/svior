@@ -29,7 +29,7 @@ export function GovernanceView({ config, onSaveConfig, onNotice }: GovernanceVie
   const [maxAutoPerRun, setMaxAutoPerRun] = useState(5);
   const [maxAutoPerMinute, setMaxAutoPerMinute] = useState(10);
   const [rules, setRules] = useState<PolicyRuleConfig[]>([]);
-  const [selectedIndex, setSelectedIndex] = useState(-1);
+  const [selectedIndex, setSelectedIndex] = useState(0);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -38,8 +38,9 @@ export function GovernanceView({ config, onSaveConfig, onNotice }: GovernanceVie
     }
     setMaxAutoPerRun(config.governance?.auto_policy?.max_auto_per_run ?? 5);
     setMaxAutoPerMinute(config.governance?.auto_policy?.max_auto_per_minute ?? 10);
-    setRules(structuredClone(config.governance?.rules ?? []));
-    setSelectedIndex(-1);
+    const loadedRules = structuredClone(config.governance?.rules ?? []);
+    setRules(loadedRules);
+    setSelectedIndex(loadedRules.length > 0 ? 0 : -1);
   }, [config]);
 
   if (!config) {
@@ -145,17 +146,30 @@ export function GovernanceView({ config, onSaveConfig, onNotice }: GovernanceVie
       <div className="secondary-container">
         <div className="page-intro">
           <h2>工具与权限</h2>
-          <p>规则保存后立即生效；启动 shell 子进程默认始终需要人工审批。</p>
+          <p>以权限矩阵统一管理会话、用户与群聊的工具范围；启动 shell 默认始终要求人工审批。</p>
         </div>
 
         <section className="pref-group">
           <div className="pref-group-header">
-            <h3>Auto 自动权限</h3>
-            <span className="muted-text">{autoEnabled ? "已开启" : "已关闭"}</span>
+            <div>
+              <h3>Auto 自动权限</h3>
+              <p className="muted-text" style={{ margin: "2px 0 0", fontSize: 12 }}>
+                开启后，本地工作区的精确 <code>pwd</code>、<code>ls</code>、<code>dir</code> 查询由内置只读工具完成。
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autoEnabled}
+              aria-label={autoEnabled ? "关闭 Auto" : "开启 Auto"}
+              className={`toggle-switch${autoEnabled ? " is-on" : ""}`}
+              disabled={busy}
+              onClick={() => void handleToggleAuto()}
+            >
+              <span className="toggle-knob" />
+            </button>
           </div>
-          <p className="muted-text" style={{ margin: 0 }}>
-            开启后，本地工作区的精确 <code>pwd</code>、<code>ls</code>、<code>dir</code> 查询由内置只读工具自动完成，其余 shell 命令仍需人工审批。
-          </p>
+
           <div className="pref-grid">
             <label className="field">
               <span className="field-label">每次运行最多自动放行</span>
@@ -181,26 +195,21 @@ export function GovernanceView({ config, onSaveConfig, onNotice }: GovernanceVie
           <div className="action-row">
             <button
               type="button"
-              className={autoEnabled ? "btn" : "btn btn-primary"}
-              disabled={busy}
-              onClick={() => void handleToggleAuto()}
-            >
-              {autoEnabled ? "关闭 Auto" : "开启 Auto"}
-            </button>
-            <button
-              type="button"
-              className="btn"
+              className="btn btn-sm"
               disabled={busy}
               onClick={() => void handleSaveAutoPolicy()}
             >
               保存自动模式额度
             </button>
+            <span className="muted-text" style={{ fontSize: 12 }}>
+              当前状态：{autoEnabled ? "已开启" : "已关闭"}
+            </span>
           </div>
         </section>
 
         <section className="pref-group">
           <div className="pref-group-header">
-            <h3>规则编辑</h3>
+            <h3>权限规则矩阵（{rules.length}）</h3>
             <div className="action-row">
               <button type="button" className="btn btn-sm" onClick={handleAddRule}>
                 新增规则
@@ -221,36 +230,59 @@ export function GovernanceView({ config, onSaveConfig, onNotice }: GovernanceVie
               还没有规则。
             </p>
           ) : (
-            <div className="row-list">
-              {rules.map((rule, index) => (
-                <div
-                  key={`${rule.match}-${index}`}
-                  role="button"
-                  tabIndex={0}
-                  className={`row-item is-selectable${selectedIndex === index ? " is-selected" : ""}`}
-                  onClick={() => setSelectedIndex(index)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" || event.key === " ") {
-                      event.preventDefault();
-                      setSelectedIndex(index);
-                    }
-                  }}
-                >
-                  <span style={{ fontFamily: "var(--font-mono)", fontSize: 12.5 }}>
-                    {rule.match || "default"}
-                  </span>
-                  <span className="muted-text" style={{ fontSize: 12 }}>
-                    {(rule.allowed_tools ?? []).join(", ") || "无工具"}
-                  </span>
-                </div>
-              ))}
+            <div className="matrix-scroll">
+              <table className="matrix-table">
+                <thead>
+                  <tr>
+                    <th>规则匹配</th>
+                    {TOOL_NAMES.map((tool) => (
+                      <th key={tool} style={{ textAlign: "center" }}>
+                        {tool}
+                      </th>
+                    ))}
+                    <th>任务</th>
+                    <th>限额</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rules.map((rule, index) => {
+                    const allowed = new Set(rule.allowed_tools ?? []);
+                    const isSelected = selectedIndex === index;
+                    return (
+                      <tr
+                        key={`${rule.match}-${index}`}
+                        className={isSelected ? "is-selected" : ""}
+                        tabIndex={0}
+                        onClick={() => setSelectedIndex(index)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault();
+                            setSelectedIndex(index);
+                          }
+                        }}
+                      >
+                        <td className="matrix-mono">{rule.match || "default"}</td>
+                        {TOOL_NAMES.map((tool) => (
+                          <td key={tool} style={{ textAlign: "center" }}>
+                            {allowed.has(tool) ? (tool === "bash" ? "审" : "✓") : "—"}
+                          </td>
+                        ))}
+                        <td>{rule.allow_task_spawn !== false ? "允许" : "禁止"}</td>
+                        <td className="matrix-mono">
+                          {rule.max_turns ?? 24}轮 / {rule.rate_per_minute ?? 12}分
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
           )}
 
           {selectedRule ? (() => {
             const { scope, identifier } = splitRuleMatch(selectedRule.match || "default");
             return (
-              <div style={{ display: "flex", flexDirection: "column", gap: 12, paddingTop: 6 }}>
+              <div className="rule-editor-box">
                 <div className="pref-grid">
                   <label className="field">
                     <span className="field-label">匹配范围</span>

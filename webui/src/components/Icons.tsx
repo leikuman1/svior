@@ -152,3 +152,12 @@ export function CopyIcon(props: IconProps) {
     </SvgIcon>
   );
 }
+
+export function SearchIcon(props: IconProps) {
+  return (
+    <SvgIcon {...props}>
+      <circle cx="7.2" cy="7.2" r="4.5" />
+      <path d="m10.8 10.8 2.9 2.9" />
+    </SvgIcon>
+  );
+}

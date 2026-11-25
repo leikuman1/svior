@@ -36,6 +36,7 @@ import {
 } from "./utils/format";
 import { itemBelongsToSession, resolveWebSessionId } from "./utils/sessionMatching";
 import { readStorage, writeStorage } from "./utils/storage";
+import { CommandPalette, type CommandItem } from "./components/CommandPalette";
 import { RenameDialog } from "./components/RenameDialog";
 import { Toast, type ToastMessage } from "./components/Toast";
 import { IconRail } from "./features/shell/IconRail";
@@ -102,9 +103,10 @@ export function App() {
     readStorage<Record<string, number>>("svior.read-times", {}),
   );
 
-  // Rename dialog
+  // Rename dialog & command palette
   const [renameTargetId, setRenameTargetId] = useState<string | null>(null);
   const [renameBusy, setRenameBusy] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
 
   // Task details & global tasks
   const [taskDetails, setTaskDetails] = useState<Record<string, TaskDetailsRecord>>({});
@@ -572,6 +574,97 @@ export function App() {
     });
   }, []);
 
+  // Global Cmd+K / Ctrl+K shortcut for Command Palette.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const commandItems = useMemo<CommandItem[]>(() => {
+    const actions: CommandItem[] = [
+      {
+        id: "action:new-session",
+        group: "快捷操作",
+        label: "新建对话",
+        hint: "创建新持久会话",
+        keywords: "new chat session 新对话",
+        onSelect: () => void handleCreateSession(),
+      },
+      {
+        id: "action:toggle-theme",
+        group: "快捷操作",
+        label: "切换浅色 / 深色外观",
+        hint: `当前：${resolvedTheme === "dark" ? "深色" : "浅色"}`,
+        keywords: "theme dark light 主题 浅色 深色",
+        onSelect: cycleTheme,
+      },
+      {
+        id: "action:toggle-split",
+        group: "快捷操作",
+        label: splitEnabled ? "切换为专注单栏模式" : "切换为分屏检视模式",
+        hint: "会话工作区布局",
+        keywords: "split focus 分屏 专注 检视栏",
+        onSelect: handleToggleSplit,
+      },
+      {
+        id: "action:toggle-sidebar",
+        group: "快捷操作",
+        label: sidebarOpen ? "收起会话列表" : "展开会话列表",
+        hint: "侧边会话栏",
+        keywords: "sidebar drawer 侧栏 会话列表",
+        onSelect: handleToggleSidebar,
+      },
+    ];
+
+    const navItems: CommandItem[] = [
+      {
+        id: "nav:tasks",
+        group: "页面导航",
+        label: "全部任务与审批",
+        hint: "#/tasks",
+        keywords: "tasks approvals 任务 审批",
+        onSelect: () => navigateTo("#/tasks"),
+      },
+      ...(Object.entries(SECONDARY_TITLES) as [SecondaryPageId, { title: string; subtitle: string }][]).map(
+        ([pageId, meta]) => ({
+          id: `nav:${pageId}`,
+          group: "页面导航" as const,
+          label: meta.title,
+          hint: meta.subtitle,
+          keywords: `${pageId} ${meta.title} ${meta.subtitle}`,
+          onSelect: () => navigateTo(`#/page/${encodeURIComponent(pageId)}`),
+        }),
+      ),
+    ];
+
+    const sessionItems: CommandItem[] = orderedSessions.slice(0, 30).map((session) => ({
+      id: `session:${session.id}`,
+      group: "最近会话",
+      label: session.title || "新对话",
+      hint: session.id,
+      keywords: `${session.title} ${session.id}`,
+      onSelect: () => navigateTo(sessionRouteHash(session.id)),
+    }));
+
+    return [...actions, ...navItems, ...sessionItems];
+  }, [
+    cycleTheme,
+    handleCreateSession,
+    handleToggleSidebar,
+    handleToggleSplit,
+    navigateTo,
+    orderedSessions,
+    resolvedTheme,
+    sidebarOpen,
+    splitEnabled,
+  ]);
+
   // Derived session-scoped lists
   const allApprovals = snapshot?.approvals ?? [];
   const activeView = workspace.activeView;
@@ -699,6 +792,7 @@ export function App() {
             }
           }}
           onToggleSplit={handleToggleSplit}
+          onOpenPalette={() => setPaletteOpen(true)}
           onCycleTheme={cycleTheme}
         />
 
@@ -795,6 +889,12 @@ export function App() {
           />
         ) : null}
       </main>
+
+      <CommandPalette
+        open={paletteOpen}
+        items={commandItems}
+        onClose={() => setPaletteOpen(false)}
+      />
 
       <RenameDialog
         open={renameTargetId !== null}
