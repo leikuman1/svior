@@ -494,6 +494,7 @@ export function ConversationWorkspace({
         <SplitInspector
           approvals={approvals}
           tasks={sortedTasksForInspector}
+          autoDecisions={autoDecisions}
           taskDetails={taskDetails}
           loadingTaskIds={loadingTaskIds}
           hasMoreTasks={hasMoreTasks}

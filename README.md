@@ -104,6 +104,7 @@ uv run svior --headless --config path/to/svior.json
 - [Phase 18 会话式工作区：合并对话与工作台（已实现，验收范围见文档）](docs/front/phase-18-conversation-workspace.md)
 - [Phase 19 设置即时生效与 Auto 自动权限模式](docs/front/phase-19-settings-auto-mode.md)
 - [Phase 20 纯黑白无彩色原生桌面重构与实时流式输出](docs/front/phase-20-monochrome-shell-streaming.md)
+- [Phase 21 任务编排流水线与审批检视深化](docs/front/phase-21-task-pipeline-inspector.md)
 
 ## 当前范围
 

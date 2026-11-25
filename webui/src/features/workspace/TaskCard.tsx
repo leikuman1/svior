@@ -8,6 +8,7 @@ import {
 } from "../../utils/format";
 import { Badge } from "../../components/Badge";
 import { MarkdownView } from "../../components/MarkdownView";
+import { TaskPipelineStepper } from "./TaskPipelineStepper";
 
 interface TaskCardProps {
   task: TaskRecord;
@@ -19,6 +20,40 @@ interface TaskCardProps {
   onCancel: (taskId: string) => Promise<void>;
   onTakeover: (taskId: string) => Promise<void>;
   onOpenSession?: (sessionId: string) => void;
+}
+
+function extractResultSummary(result: unknown): {
+  outputText: string;
+  artifacts: string[];
+  hasContent: boolean;
+} {
+  if (!result) {
+    return { outputText: "", artifacts: [], hasContent: false };
+  }
+  if (typeof result === "string") {
+    return { outputText: result, artifacts: [], hasContent: Boolean(result.trim()) };
+  }
+  if (typeof result === "object") {
+    const record = result as Record<string, unknown>;
+    const rawOutput = record.output ?? record.summary ?? record.message;
+    const outputText = typeof rawOutput === "string" ? rawOutput : "";
+    const artifacts = Array.isArray(record.artifacts)
+      ? record.artifacts.map((item) => {
+          if (typeof item === "string") {
+            return item;
+          }
+          if (item && typeof item === "object" && "path" in item) {
+            const art = item as { path?: string; size?: number };
+            const sizeSuffix = typeof art.size === "number" ? ` (${art.size} B)` : "";
+            return `${String(art.path ?? "")}${sizeSuffix}`;
+          }
+          return formatPrettyValue(item);
+        })
+      : [];
+    const hasContent = Boolean(outputText.trim()) || artifacts.length > 0 || Object.keys(record).length > 0;
+    return { outputText, artifacts, hasContent };
+  }
+  return { outputText: formatPrettyValue(result), artifacts: [], hasContent: true };
 }
 
 export function TaskCard({
@@ -35,6 +70,8 @@ export function TaskCard({
   const [actionBusy, setActionBusy] = useState(false);
   const isTerminal = TERMINAL_TASK_STATES.has(String(task.state));
   const errorText = task.error || task.last_error;
+  const acceptanceItems = task.acceptance ?? [];
+  const summary = extractResultSummary(task.result);
 
   async function runControl(action: () => Promise<void>) {
     setActionBusy(true);
@@ -59,11 +96,42 @@ export function TaskCard({
       <h3 className="work-card-title">{task.title || "后台任务"}</h3>
       {task.goal ? <p className="work-card-goal">{task.goal}</p> : null}
 
-      {task.result ? (
+      <TaskPipelineStepper task={task} details={details} />
+
+      {acceptanceItems.length > 0 ? (
         <details className="disclosure">
+          <summary>验收标准（{acceptanceItems.length} 项）</summary>
+          <div className="disclosure-body">
+            <ul className="acceptance-list">
+              {acceptanceItems.map((criterion, index) => (
+                <li key={`${task.id}-acc-${index}`}>{criterion}</li>
+              ))}
+            </ul>
+          </div>
+        </details>
+      ) : null}
+
+      {summary.hasContent ? (
+        <details className="disclosure" open={task.state === "accepted"}>
           <summary>最终结果</summary>
           <div className="disclosure-body" style={{ paddingTop: 8 }}>
-            <MarkdownView text={formatPrettyValue(task.result)} />
+            {summary.outputText ? (
+              <MarkdownView text={summary.outputText} />
+            ) : (
+              <pre className="raw-pre">{formatPrettyValue(task.result)}</pre>
+            )}
+            {summary.artifacts.length > 0 ? (
+              <div className="artifact-list">
+                <span className="field-label">产出物</span>
+                <ul>
+                  {summary.artifacts.map((artifact, idx) => (
+                    <li key={`${task.id}-art-${idx}`}>
+                      <code>{artifact}</code>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
           </div>
         </details>
       ) : null}
@@ -93,9 +161,10 @@ export function TaskCard({
               ) : (
                 (details.stages ?? []).map((stage, index) => (
                   <section key={`${task.id}-stage-${index}`} className="task-stage-block">
-                    <h4>
-                      {humanStateLabel(stage.role)} · {humanStateLabel(stage.status)}
-                    </h4>
+                    <div className="work-card-head">
+                      <h4>{humanStateLabel(stage.role)}</h4>
+                      <Badge state={stage.status} />
+                    </div>
                     {stage.plan ? (
                       <details className="disclosure">
                         <summary>执行计划</summary>
@@ -129,7 +198,7 @@ export function TaskCard({
               )}
 
               <details className="disclosure" style={{ marginTop: 8 }}>
-                <summary>完整任务详情</summary>
+                <summary>完整任务详情（JSON）</summary>
                 <div className="disclosure-body">
                   <pre className="raw-pre">{formatPrettyValue(details)}</pre>
                 </div>
