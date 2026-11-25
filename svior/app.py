@@ -273,11 +273,14 @@ class SviorApp:
             await self.storage.update_chat_request(request_id, "running", run_id)
             self._chat_runs[run_id] = (request_id, web_session_id(session))
         try:
+            is_local_web_chat = message.channel == "local" and request_id is not None
             result = await self.engine.run(text=text, session_id=session, context_scope=scope or session,
                                            workspace=str(workspace), rule=rule, run_id=run_id,
                                            include_history=True, record_context=True,
-                                           auto_local=message.channel == "local" and request_id is not None,
-                                           rules_revision=rules_revision)
+                                           auto_local=is_local_web_chat,
+                                           rules_revision=rules_revision,
+                                           stream_output=is_local_web_chat,
+                                           request_id=request_id)
             reply = result.get("output") or result.get("error") or "未生成回复。"
             # Local durable history retains full replies. QQ keeps its established limit.
             body = str(reply) if message.channel == "local" else str(reply)[:rule.max_reply_chars]

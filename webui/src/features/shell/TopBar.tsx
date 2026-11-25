@@ -1,0 +1,127 @@
+import type { ResolvedTheme, ThemePreference } from "../../state/useTheme";
+import {
+  MoonIcon,
+  PencilIcon,
+  SidebarIcon,
+  SplitPaneIcon,
+  SunIcon,
+} from "../../components/Icons";
+
+interface TopBarProps {
+  title: string;
+  subtitle: string;
+  canRename: boolean;
+  showSidebarToggle: boolean;
+  sidebarOpen: boolean;
+  showSplitToggle: boolean;
+  splitEnabled: boolean;
+  inspectorCount: number;
+  modelName: string;
+  autoMode: boolean | undefined;
+  themePreference: ThemePreference;
+  resolvedTheme: ResolvedTheme;
+  onToggleSidebar: () => void;
+  onRename: () => void;
+  onToggleSplit: () => void;
+  onCycleTheme: () => void;
+}
+
+export function TopBar({
+  title,
+  subtitle,
+  canRename,
+  showSidebarToggle,
+  sidebarOpen,
+  showSplitToggle,
+  splitEnabled,
+  inspectorCount,
+  modelName,
+  autoMode,
+  themePreference,
+  resolvedTheme,
+  onToggleSidebar,
+  onRename,
+  onToggleSplit,
+  onCycleTheme,
+}: TopBarProps) {
+  const themeLabel =
+    themePreference === "system"
+      ? `外观：跟随系统（当前${resolvedTheme === "dark" ? "深色" : "浅色"}）`
+      : themePreference === "dark"
+        ? "外观：深色"
+        : "外观：浅色";
+
+  return (
+    <header className="topbar">
+      <div className="topbar-left">
+        {showSidebarToggle ? (
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={sidebarOpen ? "收起会话列表" : "展开会话列表"}
+            aria-pressed={sidebarOpen}
+            title={sidebarOpen ? "收起会话列表" : "展开会话列表"}
+            onClick={onToggleSidebar}
+          >
+            <SidebarIcon />
+          </button>
+        ) : null}
+
+        <div className="topbar-title-group">
+          <h1 className="topbar-title">{title}</h1>
+          {subtitle ? <span className="topbar-subtitle">{subtitle}</span> : null}
+        </div>
+
+        {canRename ? (
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="重命名当前会话"
+            title="重命名当前会话"
+            onClick={onRename}
+          >
+            <PencilIcon size={14} />
+          </button>
+        ) : null}
+      </div>
+
+      <div className="topbar-right">
+        {modelName ? (
+          <span className="topbar-meta-chip" title="当前主模型">
+            {modelName}
+          </span>
+        ) : null}
+
+        {typeof autoMode === "boolean" ? (
+          <span className="topbar-meta-chip" title="Auto 只读自动权限状态">
+            Auto {autoMode ? "开" : "关"}
+          </span>
+        ) : null}
+
+        {showSplitToggle ? (
+          <button
+            type="button"
+            className={`btn btn-sm${splitEnabled ? " btn-primary" : ""}`}
+            aria-pressed={splitEnabled}
+            title={splitEnabled ? "切换为单栏专注模式" : "切换为分屏检视模式"}
+            onClick={onToggleSplit}
+          >
+            <SplitPaneIcon size={14} />
+            <span>{splitEnabled ? "分屏" : "专注"}</span>
+            {!splitEnabled && inspectorCount > 0 ? <span>({inspectorCount})</span> : null}
+          </button>
+        ) : null}
+
+        <button
+          type="button"
+          className="icon-btn"
+          aria-label={themeLabel}
+          title={themeLabel}
+          onClick={onCycleTheme}
+        >
+          {resolvedTheme === "dark" ? <MoonIcon /> : <SunIcon />}
+        </button>
+      </div>
+    </header>
+  );
+}

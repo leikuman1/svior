@@ -11,6 +11,7 @@ from deepagents import create_deep_agent
 from deepagents.backends import StateBackend
 from deepagents.middleware.filesystem import FilesystemMiddleware
 from deepagents.middleware.summarization import SummarizationMiddleware
+from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableLambda
 from langchain_core.tools import StructuredTool
@@ -18,6 +19,7 @@ from langsmith import tracing_context
 
 from ..bus import EventBus
 from ..config import PolicyRule, SviorConfig
+from ..sessions import web_session_id
 from ..storage import Storage
 from ..governance import Governance
 from ..types import Event, EventKind, new_id
@@ -28,6 +30,43 @@ from .tools import ToolRunner, tool_specs
 
 ALL_TOOLS = {"read", "glob", "grep", "write", "edit", "bash"}
 READ_TOOLS = {"read", "glob", "grep"}
+
+
+class StreamDeltaCallback(AsyncCallbackHandler):
+    """Forwards live model text tokens onto the ephemeral bus with redaction."""
+
+    def __init__(self, *, publish_delta, redact):
+        self._publish_delta = publish_delta
+        self._redact = redact
+        self._turn_raw = ""
+        self._turn_emitted = ""
+        self._has_emitted_any_turn = False
+        self._needs_reset = False
+
+    async def on_chat_model_start(self, serialized, messages, **kwargs):
+        if self._has_emitted_any_turn:
+            self._needs_reset = True
+        self._turn_raw = ""
+        self._turn_emitted = ""
+
+    async def on_llm_new_token(self, token: str, **kwargs):
+        if not isinstance(token, str) or not token:
+            return
+        self._turn_raw += token
+        safe_total = self._redact(self._turn_raw)
+        if not self._needs_reset and safe_total.startswith(self._turn_emitted):
+            delta = safe_total[len(self._turn_emitted):]
+            if not delta:
+                return
+            self._turn_emitted = safe_total
+            self._has_emitted_any_turn = True
+            self._publish_delta(delta, reset=False)
+            return
+        # Either a new assistant turn started or redaction altered earlier text.
+        self._needs_reset = False
+        self._turn_emitted = safe_total
+        self._has_emitted_any_turn = True
+        self._publish_delta(safe_total, reset=True)
 
 
 class RuntimeEngine:
@@ -91,7 +130,8 @@ class RuntimeEngine:
                   record_context: bool = False, include_history: bool = False,
                   token_budget: int | None = None, run_id: str | None = None,
                   context_scope: str | None = None, auto_local: bool = False,
-                  rules_revision: int | None = None) -> dict:
+                  rules_revision: int | None = None, stream_output: bool = False,
+                  request_id: str | None = None) -> dict:
         usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
                  "calls": 0, "estimated": False, "budget_tokens": 0}
         run_id = run_id or new_id("run")
@@ -180,7 +220,8 @@ class RuntimeEngine:
                 rule=active_rule, runner=runner, approvals=self.approvals,
                 governance=self.governance, session_id=session_id, task_id=task_id,
                 run_id=run_id, emit=emit, redact=self._redact,
-                auto_local=auto_local and role == "executor", rules_revision=active_revision)
+                auto_local=auto_local and role == "executor", rules_revision=active_revision,
+                streaming=stream_output)
             tools = []
             for spec in tool_specs(allowed):
                 function = spec["function"]
@@ -194,7 +235,7 @@ class RuntimeEngine:
                 tools.append(StructuredTool.from_function(coroutine=adapter(name),
                     name=name, description=function["description"],
                     args_schema=function["parameters"], infer_schema=False))
-            model = client.model(configured_model)
+            model = client.model(configured_model, streaming=True) if stream_output else client.model(configured_model)
             backend = StateBackend()
             # Deep Agents owns compaction and offloads evicted history to this
             # invocation's private state, never to a shared workspace or store.
@@ -208,11 +249,25 @@ class RuntimeEngine:
                     summarization, guard])
             await emit("run_state", {"state": "running", "model": configured_model,
                                      "token_budget": token_limit})
+            invoke_config: dict = {"recursion_limit": turns * 8 + 16}
+            if stream_output:
+                sid = web_session_id(session_id)
+                def publish_delta(delta: str, *, reset: bool) -> None:
+                    payload = {"delta": delta, "reset": reset, "role": role,
+                               "configured_model": configured_model}
+                    if request_id:
+                        payload["request_id"] = request_id
+                    if sid:
+                        payload["web_session_id"] = sid
+                    self.bus.publish_ephemeral(Event(EventKind.llm_delta, payload,
+                        task_id=task_id, run_id=run_id, session_id=session_id))
+                invoke_config["callbacks"] = [StreamDeltaCallback(
+                    publish_delta=publish_delta, redact=self._redact)]
             # Traces contain prompts and private recall; explicit opt-in telemetry
             # is outside this runtime's event contract and is disabled here.
             with tracing_context(enabled=False):
                 state = await graph.ainvoke({"messages": [*history, HumanMessage(content=text)]},
-                    config={"recursion_limit": turns * 8 + 16})
+                    config=invoke_config)
             final = state["messages"][-1]
             if final.type != "ai" or final.tool_calls:
                 raise ProviderError("Agent graph did not produce a final answer.")

@@ -1,0 +1,107 @@
+/* Pure Monochrome Native Desktop Design Tokens (Things / Finder Craft).
+ * No decorative brand colors or gradients: hierarchy comes from crisp contrast,
+ * neutral surface layering, hairline borders, and disciplined typography.
+ */
+
+:root {
+  color-scheme: light dark;
+
+  /* Neutral surface ladder (Light) */
+  --surface-canvas: #ffffff;
+  --surface-rail: #f4f4f5;
+  --surface-sidebar: #fafafa;
+  --surface-panel: #f7f7f8;
+  --surface-elevated: #ffffff;
+  --surface-hover: #efefef;
+  --surface-active: #e7e7ea;
+  --surface-code: #f5f5f7;
+  --surface-user-msg: #f3f3f5;
+
+  /* Hairline borders */
+  --border-subtle: #ebebee;
+  --border-default: #e2e2e6;
+  --border-strong: #c9c9cf;
+
+  /* Monochrome ink */
+  --ink-primary: #141414;
+  --ink-secondary: #525258;
+  --ink-muted: #71717a;
+
+  /* High-contrast inverted primary actions (Black on White) */
+  --action-bg: #141414;
+  --action-bg-hover: #2c2c30;
+  --action-ink: #ffffff;
+
+  /* Restrained semantic status colors (status indicators only) */
+  --status-ok: #1b6b44;
+  --status-ok-bg: #eef7f2;
+  --status-warn: #946200;
+  --status-warn-bg: #fbf5e6;
+  --status-error: #b42318;
+  --status-error-bg: #fdf1f0;
+
+  /* Typography & metrics */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+
+  --rail-width: 48px;
+  --sidebar-width: 248px;
+  --inspector-width: 340px;
+  --topbar-height: 48px;
+
+  --shadow-popover: 0 10px 30px rgba(0, 0, 0, 0.08), 0 1px 3px rgba(0, 0, 0, 0.06);
+  --focus-ring: #141414;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --surface-canvas: #111112;
+  --surface-rail: #161618;
+  --surface-sidebar: #19191b;
+  --surface-panel: #1c1c1f;
+  --surface-elevated: #222226;
+  --surface-hover: #242428;
+  --surface-active: #2c2c31;
+  --surface-code: #161618;
+  --surface-user-msg: #202024;
+
+  --border-subtle: #232327;
+  --border-default: #2d2d32;
+  --border-strong: #42424a;
+
+  --ink-primary: #f5f5f7;
+  --ink-secondary: #b4b4bc;
+  --ink-muted: #84848e;
+
+  /* High-contrast inverted primary actions (White on Black) */
+  --action-bg: #f5f5f7;
+  --action-bg-hover: #dcdce2;
+  --action-ink: #111112;
+
+  --status-ok: #58b985;
+  --status-ok-bg: #15281e;
+  --status-warn: #e0a83e;
+  --status-warn-bg: #2a2112;
+  --status-error: #f0746b;
+  --status-error-bg: #2c1716;
+
+  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.48), 0 1px 3px rgba(0, 0, 0, 0.35);
+  --focus-ring: #f5f5f7;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -11,7 +11,15 @@ import time
 from dataclasses import dataclass
 
 import httpx
+import openai
+from langchain_core.messages import AIMessageChunk, BaseMessageChunk
+from langchain_core.outputs import ChatGenerationChunk
 from langchain_openai import ChatOpenAI
+from langchain_openai.chat_models.base import (
+    _astream_with_chunk_timeout,
+    _handle_openai_api_error,
+    _handle_openai_bad_request,
+)
 from deepagents.profiles import (GeneralPurposeSubagentProfile, HarnessProfile,
                                  register_harness_profile)
 
@@ -24,9 +32,103 @@ register_harness_profile("svior", HarnessProfile(
     general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False)))
 
 
+def _build_chunk_from_json_completion(model: ChatOpenAI, raw_json: dict) -> ChatGenerationChunk:
+    """Convert a non-streaming OpenAI JSON payload into a single ChatGenerationChunk."""
+    chat_result = model._create_chat_result(raw_json)
+    generation = chat_result.generations[0]
+    message = generation.message
+    raw_choices = raw_json.get("choices") or []
+    raw_message = raw_choices[0].get("message", {}) if raw_choices else {}
+    raw_tool_calls = raw_message.get("tool_calls") or []
+    tool_call_chunks = [
+        {
+            "name": (tc.get("function") or {}).get("name"),
+            "args": (tc.get("function") or {}).get("arguments", ""),
+            "id": tc.get("id"),
+            "index": idx,
+            "type": "tool_call_chunk",
+        }
+        for idx, tc in enumerate(raw_tool_calls)
+    ]
+    additional_kwargs = dict(message.additional_kwargs)
+    additional_kwargs.pop("tool_calls", None)
+    chunk_message = AIMessageChunk(
+        content=message.content,
+        additional_kwargs=additional_kwargs,
+        response_metadata=dict(message.response_metadata),
+        usage_metadata=getattr(message, "usage_metadata", None),
+        tool_call_chunks=tool_call_chunks,
+    )
+    return ChatGenerationChunk(
+        message=chunk_message,
+        generation_info=dict(generation.generation_info or {}),
+    )
+
+
 class SviorChatOpenAI(ChatOpenAI):
     def _get_ls_params(self, stop=None, **kwargs):
         return {**super()._get_ls_params(stop=stop, **kwargs), "ls_provider": "svior"}
+
+    async def _astream(self, messages, stop=None, run_manager=None, *, stream_usage=None, **kwargs):
+        """Stream SSE chunks from OpenAI-compatible endpoints, with JSON fallback."""
+        kwargs["stream"] = True
+        use_stream_usage = self._should_stream_usage(stream_usage, **kwargs)
+        if use_stream_usage:
+            kwargs["stream_options"] = {"include_usage": use_stream_usage}
+        payload = self._get_request_payload(messages, stop=stop, **kwargs)
+        default_chunk_class: type[BaseMessageChunk] = AIMessageChunk
+
+        try:
+            raw_response = await self.async_client.with_raw_response.create(**payload)
+        except openai.BadRequestError as exc:
+            _handle_openai_bad_request(exc)
+            raise
+        except openai.APIError as exc:
+            _handle_openai_api_error(exc)
+            raise
+
+        content_type = raw_response.headers.get("content-type", "").lower()
+        if "text/event-stream" not in content_type:
+            await raw_response.http_response.aread()
+            raw_json = raw_response.http_response.json()
+            generation_chunk = _build_chunk_from_json_completion(self, raw_json)
+            if run_manager and generation_chunk.text:
+                await run_manager.on_llm_new_token(generation_chunk.text, chunk=generation_chunk)
+            yield generation_chunk
+            return
+
+        try:
+            stream_response = raw_response.parse()
+            async with stream_response as response:
+                is_first_chunk = True
+                async for chunk in _astream_with_chunk_timeout(
+                    response,
+                    self.stream_chunk_timeout,
+                    model_name=self.model_name,
+                ):
+                    if not isinstance(chunk, dict):
+                        chunk = chunk.model_dump()
+                    generation_chunk = self._convert_chunk_to_generation_chunk(
+                        chunk,
+                        default_chunk_class,
+                        {},
+                    )
+                    if generation_chunk is None:
+                        continue
+                    default_chunk_class = generation_chunk.message.__class__
+                    logprobs = (generation_chunk.generation_info or {}).get("logprobs")
+                    if run_manager:
+                        await run_manager.on_llm_new_token(
+                            generation_chunk.text,
+                            chunk=generation_chunk,
+                            logprobs=logprobs,
+                        )
+                    is_first_chunk = False
+                    yield generation_chunk
+        except openai.BadRequestError as exc:
+            _handle_openai_bad_request(exc)
+        except openai.APIError as exc:
+            _handle_openai_api_error(exc)
 
 
 class ProviderError(RuntimeError):
@@ -114,12 +216,12 @@ class LLMClient:
         self._owned_client = self.client
         self.breakers: dict[str, CircuitBreaker] = {}
 
-    def model(self, name: str):
+    def model(self, name: str, *, streaming: bool = False):
         return SviorChatOpenAI(model=name, base_url=self.config.base_url,
             api_key=self.config.resolve_key(), temperature=self.config.temperature,
             timeout=max(1.0, min(float(self.config.request_timeout), 300.0)),
             max_retries=0, http_async_client=self.client, use_responses_api=False,
-            stream_usage=False,
+            stream_usage=False, streaming=streaming,
             # The async transport is svior's own (trust_env=False); opting out
             # of keepalive injection keeps the default sync client proxy-neutral
             # instead of warning about shadowed system proxies.

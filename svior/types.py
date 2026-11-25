@@ -99,6 +99,7 @@ class EventKind(str, enum.Enum):
     takeover = "takeover"
     # agent loop
     llm_call = "llm_call"
+    llm_delta = "llm_delta"          # ephemeral streamed token chunk (not persisted)
     llm_result = "llm_result"        # payload: usage, degraded...
     tool_call = "tool_call"
     tool_result = "tool_result"

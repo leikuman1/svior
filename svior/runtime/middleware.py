@@ -22,7 +22,8 @@ class RuntimeMiddleware(AgentMiddleware):
 
     def __init__(self, *, client, model, usage, token_limit, turns, budget,
                  allowed, rule, runner, approvals, governance, session_id,
-                 task_id, run_id, emit, redact, auto_local=False, rules_revision=0):
+                 task_id, run_id, emit, redact, auto_local=False, rules_revision=0,
+                 streaming=False):
         self.client = client
         self.model_name = model
         self.usage = usage
@@ -46,13 +47,14 @@ class RuntimeMiddleware(AgentMiddleware):
         self.auto_used = 0
         self.auto_local = auto_local and web_session_id(session_id) is not None
         self.rules_revision = rules_revision
+        self.streaming = streaming
 
     def _check_context(self, messages, tools):
         size = len(json.dumps({"messages": messages, "tools": tools}, ensure_ascii=False))
         if size > self.budget:
             raise RuntimeError("Context budget exceeded. Shorten the request or increase llm.max_context_chars.")
 
-    async def model_call(self, messages, tools, invoke):
+    async def model_call(self, messages, tools, invoke, *, stream=False):
         """Meter both ordinary graph calls and Deep Agents summary calls."""
         if self.usage["calls"] >= self.turns:
             raise RuntimeError(f"Agent graph reached the maximum of {self.turns} turns without a final answer.")
@@ -76,7 +78,12 @@ class RuntimeMiddleware(AgentMiddleware):
                 await self.emit("breaker", {"model": name, "state": "half_open"})
             await self.emit("llm_call", {"model": name, "degraded": index > 0})
             try:
-                response, message = await invoke(self.client.model(name), remaining)
+                model_instance = (
+                    self.client.model(name, streaming=True)
+                    if stream
+                    else self.client.model(name)
+                )
+                response, message = await invoke(model_instance, remaining)
                 breaker.success()
             except asyncio.CancelledError:
                 breaker.release()
@@ -140,7 +147,7 @@ class RuntimeMiddleware(AgentMiddleware):
             if message is None:
                 raise ProviderError("LLM returned an invalid or empty completion.")
             return response, message
-        return await self.model_call(messages, offered, invoke)
+        return await self.model_call(messages, offered, invoke, stream=self.streaming)
 
     async def summarize(self, messages):
         # Serialize the history as reference data. Summarization has no tools;

@@ -37,12 +37,8 @@ class EventBus:
         self._journal = journal
 
     # -- publish ---------------------------------------------------------
-    async def publish(self, event: Event) -> None:
-        if self._closed:
-            return
-        if self._journal is not None:
-            await self._journal(event)
-        self._history.append(event)
+    def _fanout(self, event: Event) -> None:
+        """Enqueue an event to all matching subscribers without blocking."""
         for sub in self._subs:
             if not self._match(sub, event):
                 continue
@@ -60,6 +56,20 @@ class EventBus:
                     sub.queue.put_nowait(event)
                 except asyncio.QueueFull:
                     pass
+
+    async def publish(self, event: Event) -> None:
+        if self._closed:
+            return
+        if self._journal is not None:
+            await self._journal(event)
+        self._history.append(event)
+        self._fanout(event)
+
+    def publish_ephemeral(self, event: Event) -> None:
+        """Deliver live events (e.g. streamed tokens) without journaling or history bloat."""
+        if self._closed:
+            return
+        self._fanout(event)
 
     def publish_nowait(self, event: Event) -> None:
         """Fire-and-forget publish from sync code running inside the loop."""
