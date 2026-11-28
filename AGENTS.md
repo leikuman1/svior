@@ -1,57 +1,67 @@
+# Repository Map & Verification
+
+- **Backend (`svior/`)**: Python + FastAPI + Deep Agents / LangGraph + SQLite.
+  - Regression suite: `uv run pytest -q`
+- **Frontend (`webui/`)**: React 19 + TypeScript + Vite; production output builds directly into `svior/web/static/`.
+  - Typecheck & build: `cd webui && npm run check && npm run build`
+  - Dev server (proxies `/api` & `/health` to `127.0.0.1:8000`): `cd webui && npm run dev`
+- **Local State Isolation**: Never commit `data/`, `.env`, or `svior.json`. When running live servers or browser verification, always use an isolated temporary config and `data_dir` so the user's `data/svior.db` and settings remain untouched.
+
+# Visual & Design System
+
+**Pure Monochrome Native Desktop Craft (Things / Finder aesthetic).**
+
+- Always reuse semantic tokens from `webui/src/styles/tokens.css`. Never hardcode decorative brand colors, gradients, neon accents, or glowing shadows.
+- Reserve semantic status colors (`--status-ok`, `--status-warn`, `--status-error`) strictly for connection status, approvals, task outcomes, and error feedback — never for primary buttons or decoration.
+- Maintain symmetric high-contrast light and dark modes (inverted black-on-white / white-on-black primary actions and active selections).
+- Establish hierarchy with hairline dividers, spacing, and typography rather than nested decorative cards.
+
 # Frontend Development — Performance First
 
 ## Core Principle
-
-**Smoothness and responsiveness are non-negotiable.**
-
-The interface must feel immediate, fluid, and predictable. Visual beauty must never come at the cost of interaction performance.
+**Smoothness and responsiveness are non-negotiable.** Visual polish must never come at the cost of interaction speed.
 
 Priority order:
-
 1. Correctness and accessibility
 2. Interaction responsiveness
 3. Smooth scrolling and animations
-4. Visual polish and decorative effects
+4. Visual polish
 
 ## Rules
 
 **1. Interaction First**
-- Every user action should receive immediate visual feedback.
-- Never delay interactions just to finish an animation.
-- Animations must be interruptible and reversible.
-- Prefer optimistic UI where appropriate.
+- Every user action should receive immediate visual feedback; prefer optimistic UI where safe (e.g., clearing the composer on submit while keeping failed sends retryable).
+- Never delay interactions to finish an animation; animations must be interruptible and reversible.
 
-**2. Animation Performance**
-- Target 60 FPS or the display's native refresh rate where practical.
-- Prefer `transform` and `opacity` for animations.
-- Avoid animating layout properties such as `width`, `height`, `top`, `left`, and `margin` when cheaper alternatives exist.
-- Avoid expensive animated shadows, large blur effects, and unnecessary filters.
-- Never use `transition: all`.
-- Use `will-change` sparingly and only when justified by profiling.
+**2. Animation & Motion Discipline**
+- Target 60 FPS using `transform` and `opacity`. Avoid animating layout properties (`width`, `height`, `top`, `left`, `margin`) or expensive blurs/shadows.
+- Never use `transition: all`. Use `will-change` only when justified by profiling.
+- Keep transitions short and purposeful; respect `prefers-reduced-motion`.
 
-**3. Motion Discipline**
-- Every animation must serve a purpose: feedback, spatial continuity, or communicating state changes.
-- Avoid decorative animations on frequently used controls.
-- Prefer short, subtle transitions.
-- Do not animate keyboard navigation or focus changes in ways that delay usability.
-- Respect `prefers-reduced-motion`.
+**3. Rendering & Effect Stability**
+- Avoid unnecessary React re-renders (`memo` / `useMemo` for heavy lists and Markdown blocks).
+- Keep `useEffect` dependencies stable; never place inline callbacks or rapidly changing state inside polling or WebSocket setup effects. Guard async polling loops against overlapping in-flight requests.
+- Clean up all event listeners, timers, `matchMedia` listeners, observers, WebSockets, and animation frames on unmount.
 
-**4. Rendering Performance**
-- Avoid unnecessary React re-renders.
-- Keep frequently changing animation values outside React state when appropriate.
-- Avoid blocking the main thread with heavy computations.
-- Pause expensive offscreen animations and rendering loops.
-- Clean up event listeners, timers, observers, and animation frames.
+**4. Browser Verification**
+- Never claim an interface is smooth or working solely because the build passed — verify it in a real browser.
+- Inspect **both** JS console/page errors **and** network traffic (confirm zero fetch storms, zero failed requests), and verify desktop and mobile viewports have zero horizontal overflow.
 
-**5. Performance Verification**
-- Test scrolling, navigation, typing, dragging, and opening/closing interactive components.
-- Use browser performance profiling when available.
-- Investigate dropped frames, long tasks, and forced synchronous layouts.
-- Aim for good Core Web Vitals, including INP ≤ 200ms at the 75th percentile.
-- Test on mobile and less powerful devices when possible.
+# Security & Architecture Invariants
 
-## Final Rule
+- Never render Markdown, model output, or user text with `dangerouslySetInnerHTML` or `innerHTML`; render tokenized React nodes and sanitize link protocols (`http:`, `https:`, `mailto:`).
+- Never log, return, or persist raw API keys or tokens in responses or events; preserve credential redaction across REST, WebSocket, and streamed deltas (including secrets split across chunks).
+- Route high-frequency ephemeral events (such as `EventKind.llm_delta`) through `EventBus.publish_ephemeral` so they never bloat SQLite event journaling or bus history.
 
-**If an animation looks beautiful but makes the interface feel slower, simplify it or remove it.**
+# Code Quality & Delivery
 
-Never claim an interface is smooth solely because the code looks optimized. Verify its behavior in the browser.
+## Readability First
+- Prioritize readability and maintainability over brevity.
+- Use descriptive names, single-responsibility functions/components, and explicit control flow.
+- Avoid dense one-liners, nested ternaries, and premature abstractions.
+- Separate high-level workflows from low-level implementation and follow existing project conventions.
+
+## Refactoring Safety & Phase Docs
+- Preserve existing behavior, public API contracts, and test assertions unless explicitly changing them.
+- Run relevant tests and builds after structural changes, and review the diff for readability before finishing.
+- For multi-phase work, record each completed phase in `docs/front/phase-xx-*.md` or `docs/backend/phase-xx-*.md` and update the phase index in `README.md`.
