@@ -19,11 +19,13 @@ from typing import Any
 import httpx
 
 from svior.bus import EventBus
-from svior.config import SviorConfig
+from svior.config import NodesConfig, SviorConfig
 from svior.context import ContextHub
 from svior.governance import Governance
 from svior.memory import MemoryStore
 from svior.runtime import RuntimeEngine
+from svior.node_agent import NodeExecutor
+from svior.nodes import NodeRegistry
 from svior.storage import Storage
 from svior.types import EventKind, MemoryLayer
 
@@ -185,6 +187,34 @@ def _build_mock_handler(case_id: str, seen: list[dict]):
                 )
             return _mock_completion("已经删除关于主力编辑器是 Vim 的旧记忆。", prompt_tokens=210, cached_tokens=180)
 
+        if case_id == "edge_node_breaks_refusal_anchoring":
+            if last.get("role") != "tool":
+                offered_names = {
+                    (t.get("function") or {}).get("name")
+                    for t in (body.get("tools") or [])
+                    if isinstance(t, dict)
+                }
+                sys_text = msgs[0].get("content", "") if msgs else ""
+                if "node__win_laptop__list_workspaces" not in offered_names or "win_laptop" not in sys_text:
+                    return _mock_completion("不能，我只能操作云端 Linux 主机。", prompt_tokens=160)
+                return _mock_completion(
+                    tool_calls=[{
+                        "id": "call-node-ls-1",
+                        "type": "function",
+                        "function": {
+                            "name": "node__win_laptop__list_workspaces",
+                            "arguments": "{}",
+                        },
+                    }],
+                    prompt_tokens=180,
+                    cached_tokens=0,
+                )
+            return _mock_completion(
+                "可以连接，刚通过工具核验你的 Windows 设备 win_laptop 在线，已授权目录：antilog。",
+                prompt_tokens=230,
+                cached_tokens=180,
+            )
+
         return _mock_completion("修改 system prompt 会改变序列最前面的前缀，导致后续 token 的 KV-Cache 无法复用。", prompt_tokens=120)
 
     return handler
@@ -239,7 +269,53 @@ async def run_case(
         context = ContextHub(cfg, storage, memory, bus)
         await context.start()
         governance = Governance(cfg.governance, bus)
-        engine = RuntimeEngine(cfg, bus, storage, memory=memory, governance=governance, context=context)
+
+        nodes: NodeRegistry | None = None
+        seed_nodes = case.get("seed_nodes") or []
+        if seed_nodes:
+            cfg.nodes = NodesConfig(enabled=True, token="eval-seed-node-token")
+            nodes = NodeRegistry(cfg.nodes, bus, storage)
+            await nodes.start()
+            for spec in seed_nodes:
+                node_id = str(spec["node_id"])
+                ws_map: dict[str, Path] = {}
+                for alias, files in (spec.get("workspaces") or {}).items():
+                    ws_dir = tmp_path / "nodes" / node_id / str(alias)
+                    ws_dir.mkdir(parents=True, exist_ok=True)
+                    if isinstance(files, dict):
+                        for rel, content in files.items():
+                            target = ws_dir / str(rel)
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            target.write_text(str(content), encoding="utf-8")
+                    ws_map[str(alias)] = ws_dir
+                edge_exec = NodeExecutor(ws_map, allow_exec=False)
+                manifest = edge_exec.hello_manifest(node_id)
+                if spec.get("os"):
+                    manifest["os"] = str(spec["os"])
+                if spec.get("hostname"):
+                    manifest["hostname"] = str(spec["hostname"])
+
+                class _EvalLoopbackWs:
+                    def __init__(self, executor: NodeExecutor, registry: NodeRegistry):
+                        self._executor = executor
+                        self._registry = registry
+
+                    async def send_text(self, text: str) -> None:
+                        frame = json.loads(text)
+                        if frame.get("type") in {"tool_call", "probe_artifact"}:
+                            reply = await self._executor.handle_frame(frame)
+                            if reply is not None:
+                                aid = str(reply.get("action_id") or "")
+                                pair = self._registry._pending.pop(aid, None)
+                                if pair is not None and not pair[1].done():
+                                    pair[1].set_result(reply)
+
+                    async def close(self, **_kw) -> None:
+                        return None
+
+                await nodes._register_hello(_EvalLoopbackWs(edge_exec, nodes), manifest)
+
+        engine = RuntimeEngine(cfg, bus, storage, memory=memory, governance=governance, context=context, nodes=nodes)
 
         async def record_tool(event):
             name = event.payload.get("name")
@@ -268,6 +344,20 @@ async def run_case(
                 layer = MemoryLayer(item.get("layer", "semantic_fact"))
                 scope = str(item.get("scope", "local"))
                 await memory.add(str(item["content"]), layer=layer, scope=scope)
+
+            seed_history = case.get("seed_history") or []
+            if seed_history:
+                await storage.kv_set(
+                    context._history_key("local"),
+                    json.dumps(
+                        [
+                            {"user": str(t["user"]), "assistant": str(t["assistant"])}
+                            for t in seed_history
+                            if isinstance(t, dict) and "user" in t and "assistant" in t
+                        ],
+                        ensure_ascii=False,
+                    ),
+                )
 
             for prompt in case["turns"]:
                 res = await engine.run(
@@ -330,6 +420,8 @@ async def run_case(
         finally:
             unsubscribe()
             await engine.close()
+            if nodes is not None:
+                await nodes.stop()
             await bus.close()
             await storage.close()
 

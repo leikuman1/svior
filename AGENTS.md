@@ -53,6 +53,12 @@ Priority order:
 - Never log, return, or persist raw API keys or tokens in responses or events; preserve credential redaction across REST, WebSocket, and streamed deltas (including secrets split across chunks).
 - Route high-frequency ephemeral events (such as `EventKind.llm_delta`) through `EventBus.publish_ephemeral` so they never bloat SQLite event journaling or bus history.
 
+## Prompt, Tool Affordance & Eval Discipline
+
+- **Static tool-namespace affordance (KV-Cache safe)**: Whenever adding or updating a `ToolProvider` namespace (e.g. `mcp:*`, `node:*`, or future device/service providers), ensure (1) the static `system` prefix explains the namespace's real execution boundary and instructs the model to verify live capability via its current tools rather than relying on earlier conversation turns, (2) tool descriptors include minimal static origin context (e.g. device/OS/workspaces), and (3) volatile runtime state (`online`/`offline`, `last_seen`, timestamps) NEVER enters `system` so KV-Cache prefixes remain byte-identical across reconnects.
+- **Debugging "tool registered but model refuses"**: Before altering network or auth layers, verify three things together: (1) `prompt_tokens` delta confirming the new tool schemas actually entered the LLM request, (2) the exact outgoing `system + tools` payload, and (3) `context:history:<scope>` for prior refusal turns causing in-context anchoring.
+- **Real-model behavioral check**: Mock tests validate protocol and orchestration, not model affordance. Any change to `system` prompt boundaries, tool descriptions, or a new `ToolProvider` must be verified against a live LLM — including contradictory/refusal prior history — and covered by a regression case in `evals/cases.jsonl`.
+
 # Code Quality & Delivery
 
 ## Readability First
