@@ -19,6 +19,7 @@ from langsmith import tracing_context
 
 from ..bus import EventBus
 from ..config import PolicyRule, SviorConfig
+from ..nodes import NodeOfflineError
 from ..sessions import web_session_id
 from ..storage import Storage
 from ..governance import Governance
@@ -77,7 +78,7 @@ class StreamDeltaCallback(AsyncCallbackHandler):
 class RuntimeEngine:
     def __init__(self, config: SviorConfig, bus: EventBus, storage: Storage,
                  memory=None, governance=None, context=None, orchestrator=None,
-                 mcp=None, extra_providers=None):
+                 mcp=None, nodes=None, extra_providers=None):
         self.config = config
         self.bus = bus
         self.storage = storage
@@ -86,6 +87,7 @@ class RuntimeEngine:
         self.context = context
         self.orchestrator = orchestrator
         self.mcp = mcp
+        self.nodes = nodes
         self.extra_providers = list(extra_providers or [])
         self.approvals = ApprovalManager()
         self.clients = {role: LLMClient(self._role_config(role))
@@ -115,7 +117,11 @@ class RuntimeEngine:
                        fallback_models=list(fallbacks))
 
     def _redact(self, text: str) -> str:
-        keys = {self.config.llm.resolve_key(), self.config.feishu.resolve_secret()}
+        keys = {
+            self.config.llm.resolve_key(),
+            self.config.feishu.resolve_secret(),
+            self.config.nodes.resolve_token(),
+        }
         keys.update(getattr(self.config, role).api_key for role in self.clients)
         for srv in getattr(self.config.mcp, "servers", []) or []:
             if srv.auth_token:
@@ -229,6 +235,8 @@ class RuntimeEngine:
                 registry.register(TaskToolProvider(task_runner))
             if self.mcp is not None and getattr(self.config.mcp, "enabled", True):
                 registry.register(self.mcp)
+            if self.nodes is not None and getattr(self.config.nodes, "enabled", True):
+                registry.register(self.nodes)
             for provider in self.extra_providers:
                 registry.register(provider)
 
@@ -356,6 +364,17 @@ class RuntimeEngine:
             if result["artifacts"]:
                 await emit("artifacts", {"artifacts": result["artifacts"]})
             return result
+        except NodeOfflineError as exc:
+            await emit("run_state", {"state": "waiting_node", "node_id": exc.node_id, "action_id": exc.action_id})
+            return {
+                "ok": False,
+                "waiting_node": exc.node_id,
+                "action_id": exc.action_id,
+                "output": str(exc),
+                "usage": usage,
+                "artifacts": runner.artifacts.copy() if runner else [],
+                "run_id": run_id,
+            }
         except asyncio.CancelledError:
             operation.cancel()
             await asyncio.gather(operation, return_exceptions=True)

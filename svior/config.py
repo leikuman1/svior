@@ -25,6 +25,13 @@ _LEGACY_DEFAULT_TOOL_SETS: tuple[frozenset[str], ...] = (
         "memory_search", "memory_save", "memory_revoke",
         "spawn_task", "check_task", "cancel_task",
     }),
+    # Phase 27 stock default
+    frozenset({
+        "read", "glob", "grep", "write", "edit", "bash",
+        "memory_search", "memory_save", "memory_revoke",
+        "spawn_task", "check_task", "cancel_task",
+        "mcp:*",
+    }),
 )
 
 
@@ -140,6 +147,17 @@ class McpConfig:
 
 
 @dataclass
+class NodesConfig:
+    enabled: bool = True
+    token: str = ""                 # Bearer token for /api/nodes/ws (env SVIOR_NODE_TOKEN overrides)
+    rpc_timeout: float = 60.0
+    heartbeat_timeout: float = 90.0
+
+    def resolve_token(self) -> str:
+        return self.token or os.environ.get("SVIOR_NODE_TOKEN", "").strip()
+
+
+@dataclass
 class PolicyRule:
     """Governance rule. ``match`` is one of: "default", "group:<id>",
     "user:<id>", "session:<id>". Most specific rule wins."""
@@ -149,7 +167,7 @@ class PolicyRule:
         "read", "glob", "grep", "write", "edit", "bash",
         "memory_search", "memory_save", "memory_revoke",
         "spawn_task", "check_task", "cancel_task",
-        "mcp:*",
+        "mcp:*", "node:*",
     ])
     denied_tools: list[str] = field(default_factory=list)
     approval_tools: list[str] = field(default_factory=lambda: ["bash"])
@@ -207,6 +225,7 @@ class SviorConfig:
     feishu: FeishuConfig = field(default_factory=FeishuConfig)
     napcat: NapcatConfig = field(default_factory=NapcatConfig)
     mcp: McpConfig = field(default_factory=McpConfig)
+    nodes: NodesConfig = field(default_factory=NodesConfig)
     governance: GovernanceConfig = field(default_factory=GovernanceConfig)
     data_dir: str = "data"               # db, workspaces, logs
     local_channel_enabled: bool = True   # desktop chat channel

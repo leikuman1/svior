@@ -14,6 +14,7 @@ const STATE_LABELS: Record<string, string> = {
   reviewing: "验收中",
   delivered: "已交付",
   accepted: "已完成",
+  waiting_node: "等待本机上线",
   rework: "返工中",
   cancelled: "已取消",
   takeover: "已人工接管",
@@ -52,7 +53,7 @@ export function stateBadgeVariant(state: unknown): "ok" | "warn" | "error" | "ac
   if (key === "accepted" || key === "completed" || key === "done" || key === "delivered") {
     return "ok";
   }
-  if (key === "waiting_approval" || key === "pending_review" || key === "proposed") {
+  if (key === "waiting_approval" || key === "waiting_node" || key === "pending_review" || key === "proposed") {
     return "warn";
   }
   if (key === "failed" || key === "interrupted" || key === "cancelled" || key === "rejected") {

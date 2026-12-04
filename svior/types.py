@@ -69,6 +69,7 @@ class TaskState(str, enum.Enum):
     reviewing = "reviewing"
     delivered = "delivered"
     accepted = "accepted"
+    waiting_node = "waiting_node"  # suspended awaiting an offline edge node
     rework = "rework"
     failed = "failed"
     cancelled = "cancelled"
@@ -115,6 +116,8 @@ class EventKind(str, enum.Enum):
     delivery = "delivery"            # payload: receipt, content_hash
     # memory
     memory_op = "memory_op"          # payload: {op, layer, id...}
+    # edge nodes
+    node_state = "node_state"        # payload: {node_id, state, tools_count...}
 
 
 @dataclass

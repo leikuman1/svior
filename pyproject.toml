@@ -25,6 +25,7 @@ dev = [
 
 [project.scripts]
 svior = "svior.__main__:main"
+svior-node = "svior.node_agent:main"
 
 [build-system]
 requires = ["hatchling"]

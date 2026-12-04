@@ -32,6 +32,10 @@ export function reloadMcp(): Promise<McpStatusSummary> {
   return apiRequest<McpStatusSummary>("POST", "/api/mcp/reload");
 }
 
+export function forgetNode(nodeId: string): Promise<{ ok: boolean }> {
+  return apiRequest<{ ok: boolean }>("DELETE", `/api/nodes/${encodeURIComponent(nodeId)}`);
+}
+
 export function listSessions(cursor = "", limit = 40): Promise<PageResponse<SessionRecord>> {
   const params = new URLSearchParams({ limit: String(limit) });
   if (cursor) {

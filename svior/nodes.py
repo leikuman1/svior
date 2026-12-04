@@ -1,0 +1,449 @@
+"""Cloud-side edge node gateway and NodeRegistry (ToolProvider).
+
+Edge nodes (e.g. Windows ``svior-node``) initiate an authenticated reverse
+WebSocket connection to ``/api/nodes/ws`` and publish a manifest of
+``device_bound`` tools under ``node:<node_id>.<tool>``.
+
+Design invariants:
+- Fail-closed authentication: empty token or disabled config rejects all nodes.
+- Single source of truth: cloud owns memory & task state; edge node owns local
+  files and executes bounded tools + SHA-256 artifact probing without uploading
+  private file contents.
+- Offline resilience: known manifests persist in SQLite KV so background tasks
+  calling an offline node's tool suspend cleanly into ``waiting_node`` instead
+  of failing, and resume automatically when the node reconnects.
+"""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+import hmac
+import json
+import logging
+import re
+from typing import Any, Awaitable, Callable
+
+from fastapi import WebSocket, WebSocketDisconnect
+
+from .bus import EventBus
+from .config import NodesConfig
+from .runtime.registry import ToolDescriptor, normalize_parameters_schema, sanitize_wire_name
+from .runtime.tools import bounded
+from .storage import Storage
+from .types import Artifact, Event, EventKind, new_id, now
+
+logger = logging.getLogger(__name__)
+
+_NODE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
+_MANIFESTS_KV_KEY = "nodes:known_manifests"
+_OUTBOX_PREFIX = "nodes:outbox:"
+
+NodeOnlineHook = Callable[[str], Awaitable[None]]
+
+
+def is_valid_node_id(node_id: str) -> bool:
+    return isinstance(node_id, str) and bool(_NODE_ID_RE.fullmatch(node_id))
+
+
+class NodeOfflineError(RuntimeError):
+    """Raised when a device_bound tool targets an edge node that is offline."""
+
+    def __init__(self, node_id: str, canonical_name: str, action_id: str = "", arguments: dict | None = None):
+        self.node_id = node_id
+        self.canonical_name = canonical_name
+        self.action_id = action_id
+        self.arguments = dict(arguments or {})
+        super().__init__(
+            f"Edge node '{node_id}' is currently offline (tool {canonical_name})."
+        )
+
+
+@dataclass
+class _NodeConnection:
+    node_id: str
+    ws: Any
+    connected_at: float = field(default_factory=now)
+    last_seen: float = field(default_factory=now)
+    send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    async def send_json(self, payload: dict[str, Any]) -> None:
+        async with self.send_lock:
+            await self.ws.send_text(json.dumps(payload, ensure_ascii=False))
+
+
+class NodeRegistry:
+    """Tracks connected edge nodes, persists known manifests, dispatches
+    idempotent tool/artifact RPCs, and implements ToolProvider."""
+
+    def __init__(
+        self,
+        config: NodesConfig,
+        bus: EventBus | None = None,
+        storage: Storage | None = None,
+    ):
+        self.config = config
+        self.bus = bus
+        self.storage = storage
+        self._online: dict[str, _NodeConnection] = {}
+        self._manifests: dict[str, dict[str, Any]] = {}
+        self._descriptors: dict[str, ToolDescriptor] = {}
+        self._pending: dict[str, tuple[str, asyncio.Future]] = {}
+        self._on_online: list[NodeOnlineHook] = []
+
+    def add_online_hook(self, hook: NodeOnlineHook) -> None:
+        self._on_online.append(hook)
+
+    def is_online(self, node_id: str) -> bool:
+        return node_id in self._online
+
+    def verify_token(self, authorization_header: str | None) -> bool:
+        if not self.config.enabled:
+            return False
+        expected = self.config.resolve_token()
+        if not expected:
+            return False
+        raw = (authorization_header or "").strip()
+        if not raw.lower().startswith("bearer "):
+            return False
+        supplied = raw[7:].strip()
+        if not supplied:
+            return False
+        return hmac.compare_digest(supplied, expected)
+
+    async def start(self) -> None:
+        if self.storage is None:
+            return
+        raw = await self.storage.kv_get(_MANIFESTS_KV_KEY)
+        if not raw:
+            return
+        try:
+            saved = json.loads(raw)
+        except ValueError:
+            return
+        if isinstance(saved, dict):
+            for node_id, manifest in saved.items():
+                if is_valid_node_id(node_id) and isinstance(manifest, dict):
+                    self._manifests[node_id] = manifest
+            self._rebuild_descriptors()
+
+    async def stop(self) -> None:
+        for action_id in list(self._pending):
+            node_id, fut = self._pending.pop(action_id)
+            if not fut.done():
+                fut.set_exception(NodeOfflineError(node_id, "rpc", action_id))
+        connections = list(self._online.values())
+        self._online.clear()
+        for conn in connections:
+            try:
+                await conn.ws.close(code=1001, reason="Server shutting down")
+            except Exception:
+                pass
+
+    async def _persist_manifests(self) -> None:
+        if self.storage is None:
+            return
+        try:
+            await self.storage.kv_set(
+                _MANIFESTS_KV_KEY,
+                json.dumps(self._manifests, ensure_ascii=False),
+            )
+        except Exception:
+            pass
+
+    def _rebuild_descriptors(self) -> None:
+        rebuilt: dict[str, ToolDescriptor] = {}
+        for node_id, manifest in sorted(self._manifests.items()):
+            for raw in manifest.get("tools") or []:
+                if not isinstance(raw, dict):
+                    continue
+                remote_name = str(raw.get("name") or "").strip()
+                if not remote_name:
+                    continue
+                canonical = f"node:{node_id}.{remote_name}"
+                wire = sanitize_wire_name("node", node_id, remote_name)
+                desc = ToolDescriptor(
+                    wire_name=wire,
+                    canonical_name=canonical,
+                    namespace="node",
+                    description=str(raw.get("description") or f"Edge node {node_id} tool {remote_name}"),
+                    parameters=normalize_parameters_schema(raw.get("parameters")),
+                    availability="device_bound",
+                    node_id=node_id,
+                    read_only=bool(raw.get("read_only", False)),
+                    high_risk=bool(raw.get("high_risk", False)),
+                    server_name=node_id,
+                    remote_name=remote_name,
+                )
+                rebuilt[wire] = desc
+        self._descriptors = rebuilt
+
+    async def _register_hello(self, ws: Any, frame: dict[str, Any]) -> _NodeConnection:
+        node_id = str(frame.get("node_id") or "").strip()
+        if not is_valid_node_id(node_id):
+            raise ValueError("Invalid node_id (requires 1-32 chars of [a-zA-Z0-9_-]).")
+        raw_tools = frame.get("tools") or []
+        if not isinstance(raw_tools, list) or len(raw_tools) > 100:
+            raise ValueError("Invalid tools manifest.")
+        raw_workspaces = frame.get("workspaces") or []
+        if isinstance(raw_workspaces, dict):
+            workspaces = sorted(str(k)[:64] for k in raw_workspaces.keys())
+        elif isinstance(raw_workspaces, list):
+            workspaces = sorted(str(w)[:64] for w in raw_workspaces if isinstance(w, str))
+        else:
+            workspaces = []
+
+        manifest = {
+            "node_id": node_id,
+            "os": str(frame.get("os") or "unknown")[:80],
+            "hostname": str(frame.get("hostname") or "")[:80],
+            "workspaces": workspaces[:50],
+            "tools": [
+                {
+                    "name": str(t.get("name") or "")[:64],
+                    "description": str(t.get("description") or "")[:500],
+                    "parameters": normalize_parameters_schema(t.get("parameters")),
+                    "read_only": bool(t.get("read_only", False)),
+                    "high_risk": bool(t.get("high_risk", False)),
+                }
+                for t in raw_tools
+                if isinstance(t, dict) and str(t.get("name") or "").strip()
+            ],
+            "last_seen": now(),
+        }
+
+        previous = self._online.get(node_id)
+        if previous is not None and previous.ws is not ws:
+            try:
+                await previous.ws.close(code=1000, reason="Replaced by newer node session")
+            except Exception:
+                pass
+
+        conn = _NodeConnection(node_id=node_id, ws=ws)
+        self._online[node_id] = conn
+        self._manifests[node_id] = manifest
+        self._rebuild_descriptors()
+        await self._persist_manifests()
+        await conn.send_json({"type": "welcome", "node_id": node_id, "server_time": now()})
+        if self.bus is not None:
+            await self.bus.publish(
+                Event(
+                    EventKind.node_state,
+                    {
+                        "node_id": node_id,
+                        "state": "online",
+                        "os": manifest["os"],
+                        "workspaces": manifest["workspaces"],
+                        "tool_count": len(manifest["tools"]),
+                    },
+                )
+            )
+        for hook in list(self._on_online):
+            try:
+                await hook(node_id)
+            except Exception as exc:
+                logger.warning("Node online hook failed for %s: %s", node_id, type(exc).__name__)
+        return conn
+
+    async def handle_websocket(self, ws: WebSocket) -> None:
+        if not self.verify_token(ws.headers.get("authorization")):
+            await ws.close(code=1008, reason="Unauthorized")
+            return
+        await ws.accept()
+        conn: _NodeConnection | None = None
+        try:
+            first_raw = await asyncio.wait_for(ws.receive_text(), timeout=10.0)
+            first = json.loads(first_raw)
+            if not isinstance(first, dict) or first.get("type") != "hello":
+                await ws.close(code=1008, reason="Expected hello manifest")
+                return
+            conn = await self._register_hello(ws, first)
+            while True:
+                raw = await ws.receive_text()
+                frame = json.loads(raw)
+                if not isinstance(frame, dict):
+                    continue
+                conn.last_seen = now()
+                if conn.node_id in self._manifests:
+                    self._manifests[conn.node_id]["last_seen"] = conn.last_seen
+                msg_type = frame.get("type")
+                if msg_type == "ping":
+                    await conn.send_json({"type": "pong", "ts": now()})
+                elif msg_type == "hello":
+                    conn = await self._register_hello(ws, frame)
+                elif msg_type == "rpc_result":
+                    action_id = str(frame.get("action_id") or "")
+                    pair = self._pending.pop(action_id, None)
+                    if pair is not None and not pair[1].done():
+                        pair[1].set_result(frame)
+        except (WebSocketDisconnect, asyncio.CancelledError):
+            pass
+        except Exception as exc:
+            logger.warning("Edge node WS closed with error: %s", type(exc).__name__)
+            try:
+                await ws.close(code=1011, reason=type(exc).__name__)
+            except Exception:
+                pass
+        finally:
+            if conn is not None and self._online.get(conn.node_id) is conn:
+                del self._online[conn.node_id]
+                for action_id, (target_node, fut) in list(self._pending.items()):
+                    if target_node == conn.node_id:
+                        self._pending.pop(action_id, None)
+                        if not fut.done():
+                            fut.set_exception(NodeOfflineError(conn.node_id, "rpc", action_id))
+                if self.bus is not None:
+                    await self.bus.publish(
+                        Event(
+                            EventKind.node_state,
+                            {"node_id": conn.node_id, "state": "offline"},
+                        )
+                    )
+
+    async def forget_node(self, node_id: str) -> bool:
+        """Remove an offline node from persisted known manifests."""
+        if node_id in self._online:
+            conn = self._online.pop(node_id)
+            try:
+                await conn.ws.close(code=1000, reason="Node removed")
+            except Exception:
+                pass
+        existed = self._manifests.pop(node_id, None) is not None
+        if existed:
+            self._rebuild_descriptors()
+            await self._persist_manifests()
+        return existed
+
+    async def _rpc(self, node_id: str, payload: dict[str, Any], *, canonical_name: str = "rpc") -> dict[str, Any]:
+        action_id = str(payload.get("action_id") or new_id("act"))
+        payload = {**payload, "action_id": action_id}
+        conn = self._online.get(node_id)
+        if conn is None:
+            raise NodeOfflineError(node_id, canonical_name, action_id, payload.get("arguments"))
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        self._pending[action_id] = (node_id, fut)
+        timeout = max(2.0, min(float(self.config.rpc_timeout or 60.0), 300.0))
+        try:
+            await conn.send_json(payload)
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except TimeoutError:
+            self._pending.pop(action_id, None)
+            raise TimeoutError(f"Edge node '{node_id}' RPC timed out after {timeout:g}s.") from None
+        except Exception:
+            self._pending.pop(action_id, None)
+            raise
+
+    # ------------------------------------------------------------------
+    # ToolProvider protocol + cross-machine artifact probe
+    # ------------------------------------------------------------------
+
+    def descriptors(self) -> list[ToolDescriptor]:
+        items = list(self._descriptors.values())
+        items.sort(key=lambda d: d.canonical_name)
+        return items
+
+    async def execute(self, wire_name: str, args: dict[str, Any]) -> tuple[bool, str]:
+        desc = self._descriptors.get(wire_name)
+        if desc is None:
+            raise ValueError(f"Unknown edge node tool: {wire_name}")
+        action_id = new_id("act")
+        if not self.is_online(desc.node_id):
+            if self.storage is not None:
+                try:
+                    await self.storage.kv_set(
+                        _OUTBOX_PREFIX + action_id,
+                        json.dumps(
+                            {
+                                "action_id": action_id,
+                                "node_id": desc.node_id,
+                                "canonical_name": desc.canonical_name,
+                                "tool": desc.remote_name,
+                                "created_at": now(),
+                            },
+                            ensure_ascii=False,
+                        ),
+                    )
+                except Exception:
+                    pass
+            raise NodeOfflineError(desc.node_id, desc.canonical_name, action_id, args)
+        result = await self._rpc(
+            desc.node_id,
+            {
+                "type": "tool_call",
+                "action_id": action_id,
+                "tool": desc.remote_name,
+                "arguments": args,
+            },
+            canonical_name=desc.canonical_name,
+        )
+        ok = bool(result.get("ok", False))
+        output = bounded(str(result.get("output") or result.get("error") or ""))
+        return ok, output
+
+    async def probe_artifact(
+        self,
+        node_id: str,
+        workspace_alias: str,
+        rel_path: str,
+        started_at: float,
+        *,
+        raise_if_offline: bool = False,
+    ) -> Artifact:
+        """Hash an artifact on the remote node without transferring file bytes."""
+        try:
+            resp = await self._rpc(
+                node_id,
+                {
+                    "type": "probe_artifact",
+                    "action_id": new_id("probe"),
+                    "workspace": workspace_alias,
+                    "rel_path": rel_path,
+                    "started_at": started_at,
+                },
+                canonical_name=f"node:{node_id}.probe_artifact",
+            )
+        except NodeOfflineError:
+            if raise_if_offline:
+                raise
+            return Artifact(path=rel_path, exists=False)
+        except Exception:
+            return Artifact(path=rel_path, exists=False)
+        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+        if not resp.get("ok") or not data.get("exists"):
+            return Artifact(path=rel_path, exists=False)
+        return Artifact(
+            path=rel_path,
+            exists=True,
+            size=int(data.get("size", 0) or 0),
+            sha256=str(data.get("sha256", "") or ""),
+        )
+
+    def status_summary(self) -> dict[str, Any]:
+        nodes: list[dict[str, Any]] = []
+        for node_id, manifest in sorted(self._manifests.items()):
+            conn = self._online.get(node_id)
+            tool_names = sorted(
+                f"node:{node_id}.{t['name']}"
+                for t in (manifest.get("tools") or [])
+                if isinstance(t, dict) and t.get("name")
+            )
+            nodes.append(
+                {
+                    "node_id": node_id,
+                    "online": conn is not None,
+                    "os": manifest.get("os", "unknown"),
+                    "hostname": manifest.get("hostname", ""),
+                    "workspaces": list(manifest.get("workspaces") or []),
+                    "tool_count": len(tool_names),
+                    "tools": tool_names,
+                    "last_seen": conn.last_seen if conn is not None else manifest.get("last_seen", 0),
+                }
+            )
+        return {
+            "enabled": bool(self.config.enabled),
+            "token_configured": bool(self.config.resolve_token()),
+            "online_nodes": sum(1 for n in nodes if n["online"]),
+            "total_nodes": len(nodes),
+            "total_tools": len(self._descriptors),
+            "nodes": nodes,
+        }

@@ -14,13 +14,50 @@ Anything else is marked ``exists=False`` and blocks acceptance.
 """
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+from typing import Protocol
 
 from ..types import Artifact, sha256_file
 
 # Filesystem mtime granularity guard: a file written a hair *before*
 # started_at by clock skew still counts as fresh.
 FRESHNESS_SLACK = 1.0
+
+
+class FileProbe(Protocol):
+    """Abstract artifact probe: hashes files locally on cloud disk or via
+    lightweight edge-node RPC without uploading private file contents."""
+
+    async def stat_and_hash(self, rel_path: str, started_at: float) -> Artifact: ...
+
+
+class LocalFileProbe:
+    def __init__(self, workspace: Path):
+        self.workspace = Path(workspace)
+
+    async def stat_and_hash(self, rel_path: str, started_at: float) -> Artifact:
+        return await asyncio.to_thread(validate_artifact, self.workspace, rel_path, started_at)
+
+
+class NodeFileProbe:
+    """Cross-machine artifact probe backed by a connected svior-node RPC."""
+
+    def __init__(self, node_registry, node_id: str, workspace_alias: str):
+        self.node_registry = node_registry
+        self.node_id = node_id
+        self.workspace_alias = workspace_alias
+
+    async def stat_and_hash(self, rel_path: str, started_at: float) -> Artifact:
+        return await self.node_registry.probe_artifact(
+            self.node_id, self.workspace_alias, rel_path, started_at
+        )
+
+
+async def validate_all_with_probe(
+    probe: FileProbe, rel_paths: list[str], started_at: float
+) -> list[Artifact]:
+    return [await probe.stat_and_hash(rel, started_at) for rel in rel_paths]
 
 
 def validate_artifact(workspace: Path, rel_path: str, started_at: float) -> Artifact:

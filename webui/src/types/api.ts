@@ -175,7 +175,28 @@ export interface AppSnapshot {
     last_error?: string;
   };
   mcp_status?: McpStatusSummary;
+  nodes_status?: NodesStatusSummary;
   napcat_status?: string;
+}
+
+export interface NodeStatusItem {
+  node_id: string;
+  online: boolean;
+  os: string;
+  hostname?: string;
+  workspaces: string[];
+  tool_count: number;
+  tools: string[];
+  last_seen?: number;
+}
+
+export interface NodesStatusSummary {
+  enabled: boolean;
+  token_configured: boolean;
+  online_nodes: number;
+  total_nodes: number;
+  total_tools: number;
+  nodes: NodeStatusItem[];
 }
 
 export interface McpServerStatus {
@@ -274,6 +295,12 @@ export interface PublicConfig {
     enabled?: boolean;
     lazy_schema_threshold?: number;
     servers?: McpServerPublicConfig[];
+  };
+  nodes?: {
+    enabled?: boolean;
+    token_configured?: boolean;
+    rpc_timeout?: number;
+    heartbeat_timeout?: number;
   };
   governance?: {
     mode?: PermissionMode;

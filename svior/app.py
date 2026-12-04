@@ -18,7 +18,7 @@ from .storage import Storage
 from .sessions import session_route, web_session_id
 from .types import ChannelMessage, Event, EventKind, MemoryLayer, TaskState, new_id, sha256_text, to_json
 
-_SETTINGS_SECTIONS = {"llm", "feishu", "napcat", "mcp", "embedding", "context", "identity",
+_SETTINGS_SECTIONS = {"llm", "feishu", "napcat", "mcp", "nodes", "embedding", "context", "identity",
                       "planner", "executor", "reviewer", "governance"}
 _RESTART_FIELDS = {
     "embedding": {"enabled", "base_url", "api_key", "model", "concurrency", "request_timeout"},
@@ -87,6 +87,7 @@ class SviorApp:
     async def _start_services(self):
         from .memory import MemoryStore
         from .governance import Governance
+        from .nodes import NodeRegistry
         from .runtime import McpManager, RuntimeEngine
         from .orchestration import Orchestrator
         from .channels import FeishuChannel, LocalChannel, NapcatChannel
@@ -103,12 +104,15 @@ class SviorApp:
         self.governance = Governance(self.config.governance, self.bus,
                                      feishu_admins=self.config.feishu.admin_users)
         self.mcp = McpManager(self.config.mcp, self.bus)
+        self.nodes = NodeRegistry(self.config.nodes, self.bus, self.storage)
         self.orchestrator = Orchestrator(self.storage, self.bus, self._execute,
-                                         workspace_root=self.data_dir / "workspaces")
+                                         workspace_root=self.data_dir / "workspaces",
+                                         node_registry=self.nodes)
+        self.nodes.add_online_hook(self.orchestrator.wake_waiting_node)
         self.engine = RuntimeEngine(self.config, self.bus, self.storage,
                                     memory=self.memory, governance=self.governance,
                                     context=self.context, orchestrator=self.orchestrator,
-                                    mcp=self.mcp)
+                                    mcp=self.mcp, nodes=self.nodes)
         self.local = LocalChannel(self.bus, self.storage, self._on_message)
         self.feishu = FeishuChannel(self.config.feishu, self.bus, self.storage,
                                     self._on_message, on_approval=self.resolve_approval)
@@ -118,6 +122,7 @@ class SviorApp:
         self.running = True
         await self.local.start()
         await self.mcp.start()
+        await self.nodes.start()
         await self.feishu.start()
         await self.napcat.start()
         await self.orchestrator.start()
@@ -575,6 +580,11 @@ class SviorApp:
             return {"enabled": False, "servers": [], "connected_servers": 0, "total_servers": 0, "total_tools": 0}
         return await self.mcp.reload(self.config.mcp)
 
+    async def forget_node(self, node_id: str):
+        if not hasattr(self, "nodes"):
+            return False
+        return await self.nodes.forget_node(node_id)
+
     def settings_view(self):
         return self._saved_config, self._config_revision, self._restart_required
 
@@ -638,6 +648,7 @@ class SviorApp:
                 for config in (self._saved_config, candidate, self.config):
                     self.settings_secrets.update(filter(None, [config.llm.resolve_key(),
                         config.embedding.api_key, config.feishu.resolve_secret(), config.napcat.token,
+                        config.nodes.resolve_token(),
                         config.planner.api_key, config.executor.api_key, config.reviewer.api_key]))
                     for srv in getattr(config.mcp, "servers", []) or []:
                         if srv.auth_token:
@@ -667,6 +678,9 @@ class SviorApp:
                 if "mcp" in effective and hasattr(self, "mcp"):
                     await self.mcp.reload(self.config.mcp)
                     reloaded.append("mcp")
+                if "nodes" in effective and hasattr(self, "nodes"):
+                    self.nodes.config = self.config.nodes
+                    reloaded.append("nodes")
             current = self.config.to_dict()
             pending = [f"{section}.{key}" for section, fields in _RESTART_FIELDS.items()
                        for key in fields if current[section][key] != new[section][key]]
@@ -781,6 +795,10 @@ class SviorApp:
                     raise ValueError("启用的 MCP HTTP 服务必须填写接口地址")
             elif srv.enabled and not srv.command.strip():
                 raise ValueError("启用的 MCP Stdio 服务必须填写启动命令")
+        if not math.isfinite(cfg.nodes.rpc_timeout) or not (2 <= cfg.nodes.rpc_timeout <= 300):
+            raise ValueError("边缘节点 RPC 超时须在 2 到 300 秒之间")
+        if not math.isfinite(cfg.nodes.heartbeat_timeout) or not (10 <= cfg.nodes.heartbeat_timeout <= 600):
+            raise ValueError("边缘节点心跳超时须在 10 到 600 秒之间")
         auto = cfg.governance.auto_policy
         if auto.max_auto_per_run <= 0 or auto.max_auto_per_minute <= 0:
             raise ValueError("自动权限次数上限必须大于零")
@@ -795,10 +813,15 @@ class SviorApp:
             "enabled": False, "lazy_schema_threshold": self.config.mcp.lazy_schema_threshold,
             "connected_servers": 0, "total_servers": 0, "total_tools": 0, "servers": [],
         }
+        nodes_summary = self.nodes.status_summary() if hasattr(self, "nodes") else {
+            "enabled": False, "token_configured": False, "online_nodes": 0,
+            "total_nodes": 0, "total_tools": 0, "nodes": [],
+        }
         return json.loads(to_json({
             "status": {"running": self.running, "components": {"runtime": "ready" if self.config.llm.resolve_key() else "needs_api_key",
                        "feishu": self.feishu.status, "qq": self.napcat.status,
-                       "mcp": f"{mcp_summary['connected_servers']}/{mcp_summary['total_servers']}" if mcp_summary["total_servers"] else "idle"},
+                       "mcp": f"{mcp_summary['connected_servers']}/{mcp_summary['total_servers']}" if mcp_summary["total_servers"] else "idle",
+                       "nodes": f"{nodes_summary['online_nodes']}/{nodes_summary['total_nodes']}" if nodes_summary["total_nodes"] else "idle"},
                        "tasks_active": sum(t.state not in terminal for t in tasks), "token_total": self._tokens,
                        "prompt_tokens_total": self._prompt_tokens, "cached_tokens_total": self._cached_tokens,
                        "cache_hit_ratio": round(min(1.0, self._cached_tokens / self._prompt_tokens), 4) if self._prompt_tokens > 0 else 0.0},
@@ -811,6 +834,7 @@ class SviorApp:
             "messages": await self.storage.recent_messages("local", "desktop", limit=100),
             "feishu_status": self.feishu.status_detail(),
             "mcp_status": mcp_summary,
+            "nodes_status": nodes_summary,
             "napcat_status": self.napcat.status,
         }))
 
@@ -843,6 +867,7 @@ class SviorApp:
             self._debounce_buffers.clear()
             await close_component("feishu", "stop")
             await close_component("napcat", "stop")
+            await close_component("nodes", "stop")
             await close_component("mcp", "stop")
             if self._delivery_job:
                 self._delivery_job.cancel()

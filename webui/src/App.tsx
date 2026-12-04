@@ -15,6 +15,7 @@ import {
   fetchConfig,
   fetchSnapshot,
   fetchTaskDetails,
+  forgetNode,
   getSession,
   listAllTasks,
   listSessions,
@@ -891,6 +892,7 @@ export function App() {
             config={config}
             feishuStatus={snapshot?.feishu_status}
             mcpStatus={snapshot?.mcp_status}
+            nodesStatus={snapshot?.nodes_status}
             onSaveConfig={handleSaveConfig}
             onReloadMcp={async () => {
               try {
@@ -899,6 +901,15 @@ export function App() {
                 showNotice(
                   `MCP 已重新连接：${summary.connected_servers}/${summary.total_servers} 个服务，共 ${summary.total_tools} 个工具。`,
                 );
+              } catch (error) {
+                showNotice((error as Error).message, true);
+              }
+            }}
+            onForgetNode={async (nodeId: string) => {
+              try {
+                await forgetNode(nodeId);
+                await loadSnapshot();
+                showNotice(`已移除边缘节点 ${nodeId}。`);
               } catch (error) {
                 showNotice((error as Error).message, true);
               }

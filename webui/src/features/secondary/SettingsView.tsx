@@ -1,13 +1,20 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { AppSnapshot, McpStatusSummary, PublicConfig } from "../../types/api";
+import type {
+  AppSnapshot,
+  McpStatusSummary,
+  NodesStatusSummary,
+  PublicConfig,
+} from "../../types/api";
 import { Badge } from "../../components/Badge";
 
 interface SettingsViewProps {
   config: PublicConfig | null;
   feishuStatus?: AppSnapshot["feishu_status"];
   mcpStatus?: McpStatusSummary;
+  nodesStatus?: NodesStatusSummary;
   onSaveConfig: (revision: number, patch: Record<string, unknown>) => Promise<void>;
   onReloadMcp?: () => Promise<void>;
+  onForgetNode?: (nodeId: string) => Promise<void>;
 }
 
 interface McpServerDraft {
@@ -88,8 +95,10 @@ export function SettingsView({
   config,
   feishuStatus,
   mcpStatus,
+  nodesStatus,
   onSaveConfig,
   onReloadMcp,
+  onForgetNode,
 }: SettingsViewProps) {
   const [llmBaseUrl, setLlmBaseUrl] = useState("");
   const [llmModel, setLlmModel] = useState("");
@@ -106,6 +115,9 @@ export function SettingsView({
   const [mcpLazyThreshold, setMcpLazyThreshold] = useState(12);
   const [mcpServers, setMcpServers] = useState<McpServerDraft[]>([]);
   const [reloadingMcp, setReloadingMcp] = useState(false);
+
+  const [nodesEnabled, setNodesEnabled] = useState(true);
+  const [nodesToken, setNodesToken] = useState<SecretFieldState>(EMPTY_SECRET);
 
   const [agentName, setAgentName] = useState("");
   const [persona, setPersona] = useState("");
@@ -153,6 +165,9 @@ export function SettingsView({
     setMcpLazyThreshold(source.mcp?.lazy_schema_threshold ?? 12);
     setMcpServers(toMcpDrafts(source));
 
+    setNodesEnabled(source.nodes?.enabled ?? true);
+    setNodesToken(EMPTY_SECRET);
+
     setAgentName(source.identity?.name ?? "");
     setPersona(source.identity?.persona ?? "");
     setRecentTurns(source.context?.recent_turns ?? 12);
@@ -196,6 +211,9 @@ export function SettingsView({
       feishuGroups !== savedGroups ||
       feishuDebounce !== (config.feishu?.debounce_seconds ?? 1.8) ||
       mcpChanged ||
+      nodesEnabled !== (config.nodes?.enabled ?? true) ||
+      Boolean(nodesToken.value) ||
+      nodesToken.clear ||
       agentName !== (config.identity?.name ?? "") ||
       persona !== (config.identity?.persona ?? "") ||
       recentTurns !== (config.context?.recent_turns ?? 12) ||
@@ -222,6 +240,8 @@ export function SettingsView({
     mcpEnabled,
     mcpLazyThreshold,
     mcpServers,
+    nodesEnabled,
+    nodesToken,
     toMcpDrafts,
     agentName,
     persona,
@@ -298,6 +318,13 @@ export function SettingsView({
           return item;
         });
 
+      const nodesPatch: Record<string, unknown> = {
+        enabled: nodesEnabled,
+      };
+      if (nodesToken.clear || nodesToken.value) {
+        nodesPatch.token = nodesToken.clear ? "" : nodesToken.value;
+      }
+
       await onSaveConfig(config._revision, {
         llm: llmPatch,
         feishu: feishuPatch,
@@ -307,6 +334,7 @@ export function SettingsView({
           lazy_schema_threshold: Number(mcpLazyThreshold),
           servers: mcpServersPatch,
         },
+        nodes: nodesPatch,
         identity: { name: agentName.trim(), persona: persona.trim() },
         context: {
           recent_turns: Number(recentTurns),
@@ -724,6 +752,104 @@ export function SettingsView({
                 );
               })}
             </div>
+          )}
+        </section>
+
+        <section className="pref-group">
+          <div className="pref-group-header">
+            <h3>本机边缘节点（svior-node · 反向挂载）</h3>
+            <Badge
+              label={
+                nodesStatus && nodesStatus.total_nodes > 0
+                  ? `${nodesStatus.online_nodes}/${nodesStatus.total_nodes} 在线 · ${nodesStatus.total_tools} 工具`
+                  : config.nodes?.token_configured
+                    ? "等待节点连入"
+                    : "待配对 Token"
+              }
+              variant={
+                nodesStatus && nodesStatus.online_nodes > 0
+                  ? "ok"
+                  : config.nodes?.token_configured
+                    ? "default"
+                    : "warn"
+              }
+            />
+          </div>
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={nodesEnabled}
+              onChange={(event) => setNodesEnabled(event.target.checked)}
+            />
+            <span>启用边缘节点 WebSocket 网关（/api/nodes/ws，即时生效；未设 Token 时默认拒绝所有连入）</span>
+          </label>
+          <SecretField
+            label="节点配对 Token（也可用环境变量 SVIOR_NODE_TOKEN）"
+            configured={Boolean(config.nodes?.token_configured)}
+            state={nodesToken}
+            onChange={setNodesToken}
+          />
+          <div
+            style={{
+              border: "1px solid var(--border-subtle)",
+              borderRadius: "var(--radius-md)",
+              padding: "10px 12px",
+              fontSize: 12,
+              fontFamily: "var(--font-mono)",
+              overflowX: "auto",
+            }}
+          >
+            <div className="muted-text" style={{ marginBottom: 4, fontFamily: "var(--font-sans)" }}>
+              Windows 本机启动示例（配合 SSH 隧道或 HTTPS 反代）：
+            </div>
+            <code>
+              uv run svior-node --url ws://127.0.0.1:8000/api/nodes/ws --token &lt;配对Token&gt; --node-id win_pc --workspace antilog=D:\antilog
+            </code>
+          </div>
+          {nodesStatus && nodesStatus.nodes.length > 0 ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {nodesStatus.nodes.map((node) => (
+                <div
+                  key={node.node_id}
+                  style={{
+                    border: "1px solid var(--border-subtle)",
+                    borderRadius: "var(--radius-md)",
+                    padding: "10px 12px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                  }}
+                >
+                  <div className="action-row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+                    <div className="action-row">
+                      <Badge label={node.online ? "在线" : "离线（任务自动挂起）"} variant={node.online ? "ok" : "warn"} />
+                      <strong style={{ fontSize: 13 }}>{node.node_id}</strong>
+                      <span className="muted-text" style={{ fontSize: 12 }}>
+                        {node.os} · 工作区：{node.workspaces.join("、") || "无"}
+                      </span>
+                    </div>
+                    {onForgetNode ? (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => void onForgetNode(node.node_id)}
+                      >
+                        移除
+                      </button>
+                    ) : null}
+                  </div>
+                  {node.tools.length > 0 ? (
+                    <p className="muted-text" style={{ margin: 0, fontSize: 12, fontFamily: "var(--font-mono)" }}>
+                      挂载工具：{node.tools.join("、")}
+                    </p>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="muted-text" style={{ margin: 0, fontSize: 12.5 }}>
+              尚无边缘节点连接记录。笔记本合盖离线时，需访问本机工具的后台任务会自动进入「等待本机上线」挂起，开盖重连后自动续跑。
+            </p>
           )}
         </section>
 

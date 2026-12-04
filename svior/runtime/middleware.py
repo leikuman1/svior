@@ -12,6 +12,7 @@ from openai import APIError
 
 from ..autoperm import safe_query
 from ..governance import decide_tool
+from ..nodes import NodeOfflineError
 from ..sessions import web_session_id
 from ..types import ApprovalRequest, Decision, sha256_text
 from .llm import ProviderError, completion_usage, estimate_tokens, extract_cache_tokens, provider_error, CircuitBreaker
@@ -288,6 +289,16 @@ class RuntimeMiddleware(AgentMiddleware):
                     result = await handler(request)
                     payload = json.loads(result.content)
                     output, ok = payload["output"], payload["ok"]
+            except NodeOfflineError as exc:
+                if self.task_id is not None:
+                    # Background task: propagate so RuntimeEngine + Orchestrator
+                    # cleanly suspend the task into TaskState.waiting_node.
+                    raise
+                output = (
+                    f"Edge node '{exc.node_id}' is currently offline. "
+                    "Inform the user or spawn a background task so it waits in waiting_node until the device reconnects."
+                )
+                ok = False
             except (OSError, ValueError, TypeError, PermissionError, TimeoutError, OverflowError) as exc:
                 output = str(exc) if isinstance(exc, (ValueError, PermissionError)) else f"Tool failed ({type(exc).__name__})."
                 ok = False

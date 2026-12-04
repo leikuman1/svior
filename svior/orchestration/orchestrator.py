@@ -38,7 +38,7 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from ..bus import EventBus
 from ..storage import ClaimLost as StorageClaimLost, Storage
 from ..types import Artifact, Event, EventKind, Run, RunState, Task, TaskState, now
-from .artifacts import all_present, validate_all
+from .artifacts import LocalFileProbe, NodeFileProbe, all_present, validate_all, validate_all_with_probe
 from .graph import GraphState, build_graph
 from .reviewer import first_json_dict, parse_verdict
 from .worktree import create_worktree, find_repo_root, is_git_repo, worktree_dest
@@ -77,6 +77,10 @@ class TaskAborted(RuntimeError):
     """
 
 
+class TaskSuspended(RuntimeError):
+    """The task cleanly suspended into ``waiting_node`` until a device reconnects."""
+
+
 class UncertainInterrupt(RuntimeError):
     """A stage record was found mid-run: external effects are uncertain."""
 
@@ -91,12 +95,13 @@ class Orchestrator:
                  max_rework: int = 1, role_timeout: float = 900.0,
                  lease_ttl: float = 60.0, heartbeat: float = 20.0,
                  use_worktree: bool = False, keep_worktrees: bool = False,
-                 poll_interval: float = POLL_INTERVAL):
+                 poll_interval: float = POLL_INTERVAL, node_registry=None):
         # lease_ttl/heartbeat are accepted for API compatibility; a short
         # poll (optionally woken by submit) replaces the in-memory queue.
         if workers < 1 or queue_size < 1 or not math.isfinite(poll_interval) or poll_interval <= 0:
             raise ValueError("workers and queue_size must be >= 1; poll_interval must be > 0")
         self.storage, self.bus, self._executor = storage, bus, executor
+        self.node_registry = node_registry
         try:
             params = inspect.signature(executor).parameters
             self._accepts_run_id = "run_id" in params or any(
@@ -319,6 +324,8 @@ class Orchestrator:
         running = [s for s in stages if s.get("status") == "running"]
         if running:
             phase, status = running[0]["role"], "running"
+        elif task.state == TaskState.waiting_node:
+            phase, status = "waiting_node", "waiting_node"
         elif task.state in TERMINAL_STATES:
             phase, status = "finish", "terminal"
         else:
@@ -422,8 +429,8 @@ class Orchestrator:
                     if node == "finish" and isinstance(update, dict) \
                             and update.get("outcome"):
                         await self._project_terminal_outcome(task_id, update["outcome"])
-        except (TaskAborted, ClaimLost, StorageClaimLost):
-            pass  # terminal state already projected by cancel/takeover
+        except (TaskAborted, TaskSuspended, ClaimLost, StorageClaimLost):
+            pass  # terminal or cleanly suspended waiting_node state already projected
 
     async def _project_terminal_outcome(self, task_id: str, outcome: dict) -> None:
         # A transient storage failure here must not convert a durably
@@ -448,6 +455,23 @@ class Orchestrator:
 
     def _workspace(self, task: Task) -> Path:
         return Path(task.workspace) if task.workspace else self.workspace_root / task.id
+
+    def _file_probe(self, task: Task):
+        origin = task.origin if isinstance(task.origin, dict) else {}
+        node_id = str(origin.get("node_id") or "").strip()
+        if node_id and self.node_registry is not None:
+            return NodeFileProbe(
+                self.node_registry,
+                node_id,
+                str(origin.get("node_workspace") or ""),
+            )
+        return LocalFileProbe(self._workspace(task))
+
+    async def _validate_artifacts(self, task: Task, rel_paths: list[str], started_at: float) -> list[Artifact]:
+        probe = self._file_probe(task)
+        if isinstance(probe, NodeFileProbe):
+            return await validate_all_with_probe(probe, rel_paths, started_at)
+        return await asyncio.to_thread(validate_all, self._workspace(task), rel_paths, started_at)
 
     async def _live_task(self, task_id: str) -> Task:
         task = await self._refresh(task_id)
@@ -513,6 +537,32 @@ class Orchestrator:
             # A concurrent cancel/takeover must not be overwritten by a
             # late role result: re-check terminal state before committing.
             task = await self._live_task(task_id)
+            waiting_node = str(result.get("waiting_node") or "").strip()
+            if waiting_node:
+                previous = task.state
+                records["stages"].pop(key, None)
+                records["phase"], records["status"] = "waiting_node", "waiting_node"
+                records["waiting_node"] = waiting_node
+                task.result = {
+                    "accepted": False,
+                    "waiting_node": waiting_node,
+                    "action_id": str(result.get("action_id") or ""),
+                    "output": str(result.get("output") or ""),
+                }
+                task.transition(TaskState.waiting_node)
+                await self._save_task(task, release=True, records=records)
+                await self._safe_emit(
+                    EventKind.task_state,
+                    {
+                        "from": previous.value,
+                        "to": TaskState.waiting_node.value,
+                        "reason": f"waiting for edge node '{waiting_node}'",
+                        "node_id": waiting_node,
+                    },
+                    task,
+                    run_id,
+                )
+                raise TaskSuspended(task_id)
             update[f"{role}_result"] = result
 
             if role == "planner":
@@ -555,9 +605,9 @@ class Orchestrator:
         requested = list(dict.fromkeys(
             self._expected(task) +
             self._collect_requested(executor_result, state.get("plan") or {})))
-        evidence = await asyncio.to_thread(
-            validate_all, self._workspace(task), requested,
-            float(state.get("started_at") or 0.0))
+        evidence = await self._validate_artifacts(
+            task, requested, float(state.get("started_at") or 0.0)
+        )
         task = await self._live_task(task.id)  # cancel during validation
         evidence_dicts = [asdict(a) for a in evidence]
         records = await self._load_records(task.id) or self._init_records(task)
@@ -592,9 +642,11 @@ class Orchestrator:
             # requires the exact independently recorded evidence to remain
             # available and unchanged.
             recorded = state.get("evidence") or []
-            recheck = await asyncio.to_thread(
-                validate_all, self._workspace(task),
-                [a["path"] for a in recorded], float(state.get("started_at") or 0.0))
+            recheck = await self._validate_artifacts(
+                task,
+                [a["path"] for a in recorded],
+                float(state.get("started_at") or 0.0),
+            )
             verdict = parse_verdict(result.get("output", ""))
             same = [asdict(a) for a in recheck] == recorded
             accepted = verdict["verdict"] == "accept" and all_present(recheck) and same
@@ -786,10 +838,64 @@ class Orchestrator:
     # startup recovery
     # ------------------------------------------------------------------
 
+    async def wake_waiting_node(self, node_id: str) -> int:
+        """Re-queue all tasks suspended in ``waiting_node`` for ``node_id``."""
+        if not self._started or self._stopping:
+            return 0
+        suspended = await self.storage.list_tasks(states=[TaskState.waiting_node], limit=1000)
+        woken = 0
+        for item in suspended:
+            target = str((item.result or {}).get("waiting_node") or (item.origin or {}).get("node_id") or "").strip()
+            if target != node_id:
+                continue
+            claim = await self.storage.claim_task(item.id, f"wake-{uuid.uuid4().hex[:8]}")
+            if claim is None or claim.state != TaskState.waiting_node:
+                continue
+            token = _current_claim.set(claim)
+            try:
+                records = await self._load_records(claim.id) or self._init_records(claim)
+                records.pop("waiting_node", None)
+                records["status"] = "queued"
+                claim.transition(TaskState.queued)
+                await self._save_task(claim, release=True, records=records)
+                await self._safe_emit(
+                    EventKind.task_state,
+                    {
+                        "from": TaskState.waiting_node.value,
+                        "to": TaskState.queued.value,
+                        "reason": f"edge node '{node_id}' online; resuming task",
+                        "node_id": node_id,
+                    },
+                    claim,
+                )
+                woken += 1
+            except (ClaimLost, StorageClaimLost):
+                pass
+            finally:
+                _current_claim.reset(token)
+        if woken:
+            self._wakeup.set()
+        return woken
+
     async def _recover(self) -> None:
         for task in await self.storage.list_tasks(
                 states=list(TERMINAL_STATES), limit=2147483647):
             await self._catch_up_terminal_events(task)
+        # Keep waiting_node tasks cleanly suspended across restarts; wake if node already online.
+        for suspended in await self.storage.list_tasks(
+                states=[TaskState.waiting_node], limit=2147483647):
+            waiting_id = str((suspended.result or {}).get("waiting_node") or "").strip()
+            if waiting_id and self.node_registry is not None and self.node_registry.is_online(waiting_id):
+                await self.wake_waiting_node(waiting_id)
+            else:
+                claim = await self.storage.claim_task(
+                    suspended.id, f"recovery-{self._instance[:8]}")
+                if claim is not None and claim.state == TaskState.waiting_node:
+                    token = _current_claim.set(claim)
+                    try:
+                        await self._save_task(claim, release=True)
+                    finally:
+                        _current_claim.reset(token)
         # Startup recovery owns all pre-existing non-terminal claims before
         # Workers start; each classification either closes or releases one.
         pending = await self.storage.list_tasks(

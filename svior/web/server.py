@@ -37,6 +37,8 @@ def _collect_secrets(config) -> list[str]:
         secrets.append(config.feishu.resolve_secret())
     if getattr(config, "napcat", None) and config.napcat.token:
         secrets.append(config.napcat.token)
+    if getattr(config, "nodes", None) and config.nodes.resolve_token():
+        secrets.append(config.nodes.resolve_token())
     mcp_cfg = getattr(config, "mcp", None)
     if mcp_cfg is not None:
         for srv in getattr(mcp_cfg, "servers", []) or []:
@@ -152,7 +154,7 @@ def create_server(app, *, static_dir: Path | None = None, manage_lifecycle: bool
         # by *_configured booleans before leaving the runtime.
         saved, revision, pending = (app.settings_view() if hasattr(app, "settings_view") else (app.config, 0, []))
         public = dataclasses.asdict(saved)
-        for section in ("llm", "feishu", "napcat", "embedding", "planner", "executor", "reviewer"):
+        for section in ("llm", "feishu", "napcat", "nodes", "embedding", "planner", "executor", "reviewer"):
             values = public.get(section, {})
             for key in ("api_key", "token", "app_secret"):
                 secret = values.pop(key, None)
@@ -161,6 +163,8 @@ def create_server(app, *, static_dir: Path | None = None, manage_lifecycle: bool
         public["llm"]["api_key_configured"] = bool(saved.llm.resolve_key())
         if "feishu" in public:
             public["feishu"]["app_secret_configured"] = bool(saved.feishu.resolve_secret())
+        if "nodes" in public:
+            public["nodes"]["token_configured"] = bool(saved.nodes.resolve_token())
         if "mcp" in public and isinstance(public["mcp"].get("servers"), list):
             from ..runtime.mcp_client import is_sensitive_key
             sanitized_servers = []
@@ -313,6 +317,17 @@ def create_server(app, *, static_dir: Path | None = None, manage_lifecycle: bool
     @web.post("/api/mcp/reload")
     async def reload_mcp():
         return wire(await facade("reload_mcp")())
+
+    @web.delete("/api/nodes/{node_id}")
+    async def forget_node(node_id: str):
+        return {"ok": await facade("forget_node")(node_id=node_id)}
+
+    @web.websocket("/api/nodes/ws")
+    async def nodes_ws(ws: WebSocket):
+        if not hasattr(app, "nodes"):
+            await ws.close(code=1011, reason="Node registry unavailable")
+            return
+        await app.nodes.handle_websocket(ws)
 
     @web.post("/api/approvals/{request_id}/resolve")
     async def resolve_approval(request_id: str, request: Request):
