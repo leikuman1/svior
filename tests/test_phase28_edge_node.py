@@ -381,3 +381,83 @@ async def test_node_pair_endpoint_mints_token_and_keeps_config_redacted(tmp_path
     finally:
         await app.stop()
 
+
+@pytest.mark.asyncio
+async def test_edge_node_system_prompt_is_static_and_explains_paired_device(tmp_path):
+    storage = Storage(tmp_path / "sys_prompt.db")
+    await storage.init()
+    bus = EventBus()
+    cfg = SviorConfig(data_dir=str(tmp_path))
+    cfg.llm.api_key = "test-p28-sys-key"
+    cfg.nodes = NodesConfig(enabled=True, token="test-p28-sys-token")
+
+    edge_ws = tmp_path / "antilog"
+    edge_ws.mkdir()
+    nodes = NodeRegistry(cfg.nodes, bus, storage)
+    await nodes.start()
+    gov = Governance(cfg.governance, bus)
+
+    edge_exec = NodeExecutor({"antilog": edge_ws}, allow_exec=False)
+    manifest = edge_exec.hello_manifest("laptop-win")
+    manifest["os"] = "windows-x86_64"
+    nodes._manifests["laptop-win"] = {
+        "node_id": "laptop-win",
+        "os": "windows-x86_64",
+        "hostname": "LAPTOP-WIN",
+        "workspaces": ["antilog"],
+        "tools": manifest["tools"],
+        "last_seen": 1000.0,
+    }
+    nodes._rebuild_descriptors()
+
+    captured: list[dict] = []
+
+    def llm_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        captured.append(body)
+        return _json_completion("ok")
+
+    engine = RuntimeEngine(cfg, bus, storage, governance=gov, nodes=nodes)
+    engine.llm.client = httpx.AsyncClient(transport=httpx.MockTransport(llm_handler))
+    try:
+        # Run 1: node is offline.
+        res1 = await engine.run("Can you connect to my Windows PC?", session_id="local")
+        assert res1["ok"] is True
+
+        # Run 2: node comes online with a newer last_seen timestamp.
+        class _DummyWs:
+            async def send_text(self, _text: str) -> None:
+                return None
+
+            async def close(self, **_kw) -> None:
+                return None
+
+        await nodes._register_hello(_DummyWs(), manifest)
+        assert nodes.is_online("laptop-win")
+
+        res2 = await engine.run("Can you connect to my Windows PC?", session_id="local")
+        assert res2["ok"] is True
+
+        assert len(captured) == 2
+        sys1 = captured[0]["messages"][0]["content"]
+        sys2 = captured[1]["messages"][0]["content"]
+        # KV-Cache invariant: system prompt must be byte-identical across offline/online flaps.
+        assert sys1 == sys2
+        assert "laptop-win" in sys1
+        assert "windows-x86_64" in sys1
+        assert "antilog" in sys1
+        assert "node__laptop-win__*" in sys1
+        assert "list_workspaces" in sys1
+
+        tool_descs = {
+            t["function"]["name"]: t["function"]["description"]
+            for t in captured[1]["tools"]
+        }
+        assert "[Paired windows-x86_64 device 'laptop-win', workspaces: antilog]" in tool_descs["node__laptop-win__read"]
+    finally:
+        await engine.close()
+        await nodes.stop()
+        await bus.close()
+        await storage.close()
+
+

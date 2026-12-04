@@ -150,9 +150,30 @@ class NodeRegistry:
         except Exception:
             pass
 
+    def manifest_summary(self, node_id: str) -> dict[str, Any] | None:
+        """Return static, KV-Cache-safe manifest metadata for a known node.
+
+        Volatile fields (online status, last_seen) are deliberately excluded so
+        system-prompt prefixes remain byte-identical across device reconnects.
+        """
+        manifest = self._manifests.get(node_id)
+        if not isinstance(manifest, dict):
+            return None
+        return {
+            "node_id": node_id,
+            "os": str(manifest.get("os") or "unknown"),
+            "hostname": str(manifest.get("hostname") or ""),
+            "workspaces": sorted(str(w) for w in (manifest.get("workspaces") or []) if isinstance(w, str)),
+        }
+
     def _rebuild_descriptors(self) -> None:
         rebuilt: dict[str, ToolDescriptor] = {}
         for node_id, manifest in sorted(self._manifests.items()):
+            os_label = str(manifest.get("os") or "edge").strip()
+            ws_list = ", ".join(
+                sorted(str(w) for w in (manifest.get("workspaces") or []) if isinstance(w, str))
+            ) or "none"
+            desc_prefix = f"[Paired {os_label} device '{node_id}', workspaces: {ws_list}] "
             for raw in manifest.get("tools") or []:
                 if not isinstance(raw, dict):
                     continue
@@ -161,11 +182,13 @@ class NodeRegistry:
                     continue
                 canonical = f"node:{node_id}.{remote_name}"
                 wire = sanitize_wire_name("node", node_id, remote_name)
+                raw_desc = str(raw.get("description") or f"Edge node {node_id} tool {remote_name}").strip()
+                description = raw_desc if raw_desc.startswith("[Paired ") else (desc_prefix + raw_desc)
                 desc = ToolDescriptor(
                     wire_name=wire,
                     canonical_name=canonical,
                     namespace="node",
-                    description=str(raw.get("description") or f"Edge node {node_id} tool {remote_name}"),
+                    description=description,
                     parameters=normalize_parameters_schema(raw.get("parameters")),
                     availability="device_bound",
                     node_id=node_id,

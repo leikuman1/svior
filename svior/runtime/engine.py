@@ -259,6 +259,31 @@ class RuntimeEngine:
                     "use memory_save only for durable preferences or facts worth keeping; "
                     "use memory_revoke to remove outdated or retracted memories."
                 )
+            node_ids = sorted({d.node_id for d in permitted if d.namespace == "node" and d.node_id})
+            if node_ids:
+                node_entries: list[str] = []
+                for nid in node_ids:
+                    meta = (
+                        self.nodes.manifest_summary(nid)
+                        if (self.nodes is not None and hasattr(self.nodes, "manifest_summary"))
+                        else None
+                    )
+                    if meta:
+                        os_name = meta.get("os") or "unknown"
+                        ws = ", ".join(meta.get("workspaces") or []) or "none"
+                        node_entries.append(f"{nid} (os={os_name}, workspaces=[{ws}], tools=node__{nid}__*)")
+                    else:
+                        node_entries.append(f"{nid} (tools=node__{nid}__*)")
+                system += (
+                    " Paired personal-computer edge nodes are configured: "
+                    + "; ".join(node_entries)
+                    + ". Unlike the cloud Linux workspace tools (read/glob/grep/write/edit/bash), "
+                      "node__<device>__* tools directly access authorized folders on the user's paired personal computer "
+                      "(e.g. Windows/macOS). Always check your currently available tools and call "
+                      "node__<device>__list_workspaces (directly, or via call_tool if deferred) to verify live access "
+                      "rather than assuming from earlier conversation turns that the device is unreachable; "
+                      "if the device is currently offline, the tool call will report that."
+                )
             if catalog_prompt:
                 system += catalog_prompt
             history = []
