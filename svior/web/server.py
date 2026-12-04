@@ -27,6 +27,7 @@ _REDACT_HINTS = ("authorization", "api_key", "bearer", "token=")
 
 
 def _collect_secrets(config) -> list[str]:
+    from ..runtime.mcp_client import is_sensitive_key
     secrets = []
     for section in ("llm", "embedding", "planner", "executor", "reviewer"):
         value = getattr(config, section, None)
@@ -36,6 +37,17 @@ def _collect_secrets(config) -> list[str]:
         secrets.append(config.feishu.resolve_secret())
     if getattr(config, "napcat", None) and config.napcat.token:
         secrets.append(config.napcat.token)
+    mcp_cfg = getattr(config, "mcp", None)
+    if mcp_cfg is not None:
+        for srv in getattr(mcp_cfg, "servers", []) or []:
+            if getattr(srv, "auth_token", None):
+                secrets.append(srv.auth_token)
+            for h_key, h_val in (getattr(srv, "headers", None) or {}).items():
+                if h_val and is_sensitive_key(h_key):
+                    secrets.append(h_val)
+            for e_val in (getattr(srv, "env", None) or {}).values():
+                if e_val and len(e_val) >= 6 and not e_val.startswith("${"):
+                    secrets.append(e_val)
     if getattr(config, "llm", None):
         secrets.append(config.llm.resolve_key())
     secrets.append(os.environ.get("SVIOR_EMBED_API_KEY", "").strip())
@@ -149,6 +161,30 @@ def create_server(app, *, static_dir: Path | None = None, manage_lifecycle: bool
         public["llm"]["api_key_configured"] = bool(saved.llm.resolve_key())
         if "feishu" in public:
             public["feishu"]["app_secret_configured"] = bool(saved.feishu.resolve_secret())
+        if "mcp" in public and isinstance(public["mcp"].get("servers"), list):
+            from ..runtime.mcp_client import is_sensitive_key
+            sanitized_servers = []
+            for srv in public["mcp"]["servers"]:
+                entry = dict(srv)
+                raw_token = entry.pop("auth_token", "")
+                entry["auth_token_configured"] = bool(raw_token)
+                raw_headers = entry.get("headers") or {}
+                safe_headers = {}
+                configured_headers = []
+                for h_key, h_val in raw_headers.items():
+                    if is_sensitive_key(h_key):
+                        if h_val:
+                            configured_headers.append(h_key)
+                        safe_headers[h_key] = ""
+                    else:
+                        safe_headers[h_key] = h_val
+                entry["headers"] = safe_headers
+                entry["configured_headers"] = configured_headers
+                raw_env = entry.get("env") or {}
+                entry["configured_env"] = [k for k, v in raw_env.items() if v]
+                entry["env"] = {k: "" for k in raw_env}
+                sanitized_servers.append(entry)
+            public["mcp"]["servers"] = sanitized_servers
         public["_revision"] = revision
         public["_effective"] = {"restart_required": pending}
         return wire(public, headers={"Cache-Control": "no-store"})
@@ -273,6 +309,10 @@ def create_server(app, *, static_dir: Path | None = None, manage_lifecycle: bool
     async def save_settings(request: Request):
         body = await object_body(request)
         return wire(await facade("save_settings")(patch=body))
+
+    @web.post("/api/mcp/reload")
+    async def reload_mcp():
+        return wire(await facade("reload_mcp")())
 
     @web.post("/api/approvals/{request_id}/resolve")
     async def resolve_approval(request_id: str, request: Request):

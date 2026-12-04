@@ -13,12 +13,12 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 from .bus import EventBus
-from .config import PolicyRule, SviorConfig, _merge, dataclass_like
+from .config import McpServerConfig, PolicyRule, SviorConfig, _merge, dataclass_like
 from .storage import Storage
 from .sessions import session_route, web_session_id
 from .types import ChannelMessage, Event, EventKind, MemoryLayer, TaskState, new_id, sha256_text, to_json
 
-_SETTINGS_SECTIONS = {"llm", "feishu", "napcat", "embedding", "context", "identity",
+_SETTINGS_SECTIONS = {"llm", "feishu", "napcat", "mcp", "embedding", "context", "identity",
                       "planner", "executor", "reviewer", "governance"}
 _RESTART_FIELDS = {
     "embedding": {"enabled", "base_url", "api_key", "model", "concurrency", "request_timeout"},
@@ -87,7 +87,7 @@ class SviorApp:
     async def _start_services(self):
         from .memory import MemoryStore
         from .governance import Governance
-        from .runtime import RuntimeEngine
+        from .runtime import McpManager, RuntimeEngine
         from .orchestration import Orchestrator
         from .channels import FeishuChannel, LocalChannel, NapcatChannel
         from .context import ContextHub
@@ -102,11 +102,13 @@ class SviorApp:
         await self.context.start()
         self.governance = Governance(self.config.governance, self.bus,
                                      feishu_admins=self.config.feishu.admin_users)
+        self.mcp = McpManager(self.config.mcp, self.bus)
         self.orchestrator = Orchestrator(self.storage, self.bus, self._execute,
                                          workspace_root=self.data_dir / "workspaces")
         self.engine = RuntimeEngine(self.config, self.bus, self.storage,
                                     memory=self.memory, governance=self.governance,
-                                    context=self.context, orchestrator=self.orchestrator)
+                                    context=self.context, orchestrator=self.orchestrator,
+                                    mcp=self.mcp)
         self.local = LocalChannel(self.bus, self.storage, self._on_message)
         self.feishu = FeishuChannel(self.config.feishu, self.bus, self.storage,
                                     self._on_message, on_approval=self.resolve_approval)
@@ -115,6 +117,7 @@ class SviorApp:
         self._subscriptions.append(self.bus.subscribe(self._approval_event, EventKind.approval_requested.value))
         self.running = True
         await self.local.start()
+        await self.mcp.start()
         await self.feishu.start()
         await self.napcat.start()
         await self.orchestrator.start()
@@ -567,6 +570,11 @@ class SviorApp:
     async def revoke_memory(self, memory_id: str):
         return await self.memory.revoke(memory_id)
 
+    async def reload_mcp(self):
+        if not hasattr(self, "mcp"):
+            return {"enabled": False, "servers": [], "connected_servers": 0, "total_servers": 0, "total_tools": 0}
+        return await self.mcp.reload(self.config.mcp)
+
     def settings_view(self):
         return self._saved_config, self._config_revision, self._restart_required
 
@@ -592,6 +600,23 @@ class SviorApp:
             self._validate_patch(candidate, patch)
             if "owner_id" in patch.get("identity", {}):
                 raise ValueError("所有者不能在运行时修改")
+            # Preserve existing MCP server secrets when omitted from UI patch.
+            mcp_patch = patch.get("mcp")
+            if isinstance(mcp_patch, dict) and isinstance(mcp_patch.get("servers"), list):
+                existing_servers = {srv.name: srv for srv in self._saved_config.mcp.servers}
+                merged_servers = []
+                for item in mcp_patch["servers"]:
+                    entry = dict(item)
+                    prev = existing_servers.get(str(entry.get("name", "")))
+                    if prev is not None:
+                        if "auth_token" not in entry:
+                            entry["auth_token"] = prev.auth_token
+                        if "headers" not in entry:
+                            entry["headers"] = dict(prev.headers)
+                        if "env" not in entry:
+                            entry["env"] = dict(prev.env)
+                    merged_servers.append(entry)
+                patch = {**patch, "mcp": {**mcp_patch, "servers": merged_servers}}
             _merge(candidate, patch)
             # Keep auto_mode aligned when caller switches the 3-tier permission mode.
             gov_patch = patch.get("governance") if isinstance(patch.get("governance"), dict) else {}
@@ -605,13 +630,24 @@ class SviorApp:
                                    if key not in _RESTART_FIELDS.get(section, ())}
                          for section, values in changed.items()}
             effective = {section: values for section, values in effective.items() if values}
+            reloaded: list[str] = []
             if any(changed.values()):
                 await asyncio.to_thread(candidate.save, self.config_path)
                 # Rotate the redaction set before publishing config or making it effective.
+                from .runtime.mcp_client import is_sensitive_key
                 for config in (self._saved_config, candidate, self.config):
                     self.settings_secrets.update(filter(None, [config.llm.resolve_key(),
                         config.embedding.api_key, config.feishu.resolve_secret(), config.napcat.token,
                         config.planner.api_key, config.executor.api_key, config.reviewer.api_key]))
+                    for srv in getattr(config.mcp, "servers", []) or []:
+                        if srv.auth_token:
+                            self.settings_secrets.add(srv.auth_token)
+                        for h_key, h_val in (srv.headers or {}).items():
+                            if h_val and is_sensitive_key(h_key):
+                                self.settings_secrets.add(h_val)
+                        for e_val in (srv.env or {}).values():
+                            if e_val and len(e_val) >= 6 and not e_val.startswith("${"):
+                                self.settings_secrets.add(e_val)
                 _merge(self.config, effective)
                 self._saved_config = candidate
                 self._config_revision += 1
@@ -628,6 +664,9 @@ class SviorApp:
                     self.engine.approvals.reject_pending()
                 if "napcat" in effective and "admin_users" in effective["napcat"] and hasattr(self, "engine"):
                     self.engine.approvals.reject_pending()
+                if "mcp" in effective and hasattr(self, "mcp"):
+                    await self.mcp.reload(self.config.mcp)
+                    reloaded.append("mcp")
             current = self.config.to_dict()
             pending = [f"{section}.{key}" for section, fields in _RESTART_FIELDS.items()
                        for key in fields if current[section][key] != new[section][key]]
@@ -642,7 +681,7 @@ class SviorApp:
                 self.embedding.waiting_for_restart = inherited_endpoint_changed
             self._restart_required = sorted(pending)
             result = {"ok": True, "revision": self._config_revision, "applied": sorted(effective),
-                      "reloaded": [], "restart_required": self._restart_required,
+                      "reloaded": reloaded, "restart_required": self._restart_required,
                       "message": "设置已保存，标注的字段将在服务重启后生效。" if self._restart_required
                                  else "设置已保存，后续操作立即使用新设置。"}
             if any(changed.values()):
@@ -664,8 +703,17 @@ class SviorApp:
                         if not isinstance(rule, dict):
                             raise ValueError("权限规则须为对象")
                         cls._validate_patch(PolicyRule(), rule)
+                elif key == "servers":
+                    for server in value:
+                        if not isinstance(server, dict):
+                            raise ValueError("MCP 服务配置须为对象")
+                        cls._validate_patch(McpServerConfig(), server)
                 elif any(type(item) is not str or len(item) > 4000 for item in value):
                     raise ValueError("设置列表需要有界文本")
+            elif isinstance(sample, dict) and isinstance(value, dict) and len(value) <= 50:
+                if any(type(k) is not str or len(k) > 200 or type(v) is not str or len(v) > 4000
+                       for k, v in value.items()):
+                    raise ValueError("映射配置需要有界键值文本")
             elif type(sample) is float and type(value) in (float, int) and abs(value) <= 10_000_000:
                 continue
             elif type(sample) is int and type(value) is int and abs(value) <= 10_000_000:
@@ -699,18 +747,40 @@ class SviorApp:
         for value in asdict(cfg.context).values():
             if not isinstance(value, bool) and value < 0:
                 raise ValueError("上下文预算不能为负")
-        from .governance import PERMISSION_MODES
+        from .governance import PERMISSION_MODES, is_valid_tool_pattern
         if cfg.governance.mode not in PERMISSION_MODES:
             raise ValueError("权限模式仅支持 ask、auto 或 full_auto")
-        from .runtime.engine import ALL_TOOLS
-        tools = ALL_TOOLS
         for rule in cfg.governance.rules:
             if not (rule.match == "default" or rule.match.startswith(("session:", "user:", "group:"))):
                 raise ValueError("权限规则需要 default/session:/user:/group: 选择器")
-            if set(rule.allowed_tools + rule.denied_tools + rule.approval_tools) - tools:
-                raise ValueError("权限规则包含未知工具")
+            for pattern in rule.allowed_tools + rule.denied_tools + rule.approval_tools:
+                if not is_valid_tool_pattern(pattern):
+                    raise ValueError("权限规则包含无效工具匹配模式")
             if rule.max_tokens <= 0 or rule.max_turns <= 0 or rule.max_reply_chars <= 0 or rule.rate_per_minute < 0:
                 raise ValueError("权限预算无效")
+        from .runtime.mcp_client import is_valid_server_name
+        if not (0 <= cfg.mcp.lazy_schema_threshold <= 200):
+            raise ValueError("MCP 按需加载阈值须在 0 到 200 之间")
+        seen_servers: set[str] = set()
+        for srv in cfg.mcp.servers:
+            if not is_valid_server_name(srv.name):
+                raise ValueError("MCP 服务名称仅允许字母、数字、下划线或连字符（1-32 字符）")
+            if srv.name in seen_servers:
+                raise ValueError("MCP 服务名称不能重复")
+            seen_servers.add(srv.name)
+            if srv.transport not in {"http", "stdio"}:
+                raise ValueError("MCP 传输模式仅支持 http 或 stdio")
+            if not math.isfinite(srv.timeout) or not (1 <= srv.timeout <= 120):
+                raise ValueError("MCP 超时时间须在 1 到 120 秒之间")
+            if srv.transport == "http":
+                if srv.url:
+                    parsed = urlsplit(srv.url)
+                    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                        raise ValueError("MCP HTTP 服务需要有效的 http/https 地址")
+                elif srv.enabled:
+                    raise ValueError("启用的 MCP HTTP 服务必须填写接口地址")
+            elif srv.enabled and not srv.command.strip():
+                raise ValueError("启用的 MCP Stdio 服务必须填写启动命令")
         auto = cfg.governance.auto_policy
         if auto.max_auto_per_run <= 0 or auto.max_auto_per_minute <= 0:
             raise ValueError("自动权限次数上限必须大于零")
@@ -721,9 +791,14 @@ class SviorApp:
         context = await self.context.snapshot("local")
         identity = await self.context.identity()
         identity.update(id=identity["uuid"], owner_id=identity["owner"], bindings=await self.context.list_bindings())
+        mcp_summary = self.mcp.status_summary() if hasattr(self, "mcp") else {
+            "enabled": False, "lazy_schema_threshold": self.config.mcp.lazy_schema_threshold,
+            "connected_servers": 0, "total_servers": 0, "total_tools": 0, "servers": [],
+        }
         return json.loads(to_json({
             "status": {"running": self.running, "components": {"runtime": "ready" if self.config.llm.resolve_key() else "needs_api_key",
-                       "feishu": self.feishu.status, "qq": self.napcat.status},
+                       "feishu": self.feishu.status, "qq": self.napcat.status,
+                       "mcp": f"{mcp_summary['connected_servers']}/{mcp_summary['total_servers']}" if mcp_summary["total_servers"] else "idle"},
                        "tasks_active": sum(t.state not in terminal for t in tasks), "token_total": self._tokens,
                        "prompt_tokens_total": self._prompt_tokens, "cached_tokens_total": self._cached_tokens,
                        "cache_hit_ratio": round(min(1.0, self._cached_tokens / self._prompt_tokens), 4) if self._prompt_tokens > 0 else 0.0},
@@ -735,6 +810,7 @@ class SviorApp:
             "memories": await self.storage.list_memories(scope="local", limit=200),
             "messages": await self.storage.recent_messages("local", "desktop", limit=100),
             "feishu_status": self.feishu.status_detail(),
+            "mcp_status": mcp_summary,
             "napcat_status": self.napcat.status,
         }))
 
@@ -767,6 +843,7 @@ class SviorApp:
             self._debounce_buffers.clear()
             await close_component("feishu", "stop")
             await close_component("napcat", "stop")
+            await close_component("mcp", "stop")
             if self._delivery_job:
                 self._delivery_job.cancel()
                 await asyncio.gather(self._delivery_job, return_exceptions=True)

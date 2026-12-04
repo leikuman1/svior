@@ -174,7 +174,43 @@ export interface AppSnapshot {
     last_seen_open_id?: string;
     last_error?: string;
   };
+  mcp_status?: McpStatusSummary;
   napcat_status?: string;
+}
+
+export interface McpServerStatus {
+  name: string;
+  transport: string;
+  enabled: boolean;
+  state: string;
+  tool_count: number;
+  tools: string[];
+  last_error?: string;
+}
+
+export interface McpStatusSummary {
+  enabled: boolean;
+  lazy_schema_threshold: number;
+  connected_servers: number;
+  total_servers: number;
+  total_tools: number;
+  servers: McpServerStatus[];
+}
+
+export interface McpServerPublicConfig {
+  name: string;
+  enabled: boolean;
+  transport: "http" | "stdio";
+  url?: string;
+  auth_token_configured?: boolean;
+  headers?: Record<string, string>;
+  configured_headers?: string[];
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  configured_env?: string[];
+  timeout?: number;
+  read_only_default?: boolean;
 }
 
 export interface PolicyRuleConfig {
@@ -233,6 +269,11 @@ export interface PublicConfig {
     ws_url?: string;
     token_configured?: boolean;
     allowed_groups?: string[];
+  };
+  mcp?: {
+    enabled?: boolean;
+    lazy_schema_threshold?: number;
+    servers?: McpServerPublicConfig[];
   };
   governance?: {
     mode?: PermissionMode;

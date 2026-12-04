@@ -1,6 +1,8 @@
 """Synchronous policy decisions and channel-scoped inbound rate limits."""
 from __future__ import annotations
 
+import fnmatch
+import re
 import time
 from collections import deque
 from dataclasses import replace
@@ -9,8 +11,64 @@ from .config import GovernanceConfig, PolicyRule
 from .types import ChannelMessage, Decision, Event, EventKind
 
 PERMISSION_MODES = frozenset({"ask", "auto", "full_auto"})
-READ_ONLY_TOOLS = frozenset({"read", "glob", "grep", "memory_search", "check_task"})
-HIGH_RISK_TOOLS = frozenset({"bash"})
+READ_ONLY_TOOLS = frozenset({"read", "glob", "grep", "memory_search", "check_task", "describe_tool"})
+HIGH_RISK_TOOLS = frozenset({"bash", "cloud:bash"})
+TOOL_PATTERN_RE = re.compile(r"^[a-zA-Z0-9_:*.\-?]{1,128}$")
+
+# Built-in short wire names <-> canonical namespace IDs so fnmatch rules like
+# "cloud:*", "memory:*", "task:*", "*:bash", "mcp:github.*", "node:win_pc.*" work uniformly.
+BUILTIN_CANONICAL_NAMES: dict[str, str] = {
+    "read": "cloud:read",
+    "glob": "cloud:glob",
+    "grep": "cloud:grep",
+    "write": "cloud:write",
+    "edit": "cloud:edit",
+    "bash": "cloud:bash",
+    "memory_search": "memory:search",
+    "memory_save": "memory:save",
+    "memory_revoke": "memory:revoke",
+    "spawn_task": "task:spawn",
+    "check_task": "task:check",
+    "cancel_task": "task:cancel",
+    "describe_tool": "meta:describe_tool",
+    "call_tool": "meta:call_tool",
+}
+
+
+def matches_any_pattern(candidates: tuple[str, ...], patterns: list[str]) -> bool:
+    for pattern in patterns:
+        if not pattern:
+            continue
+        for candidate in candidates:
+            if candidate and (candidate == pattern or fnmatch.fnmatchcase(candidate, pattern)):
+                return True
+    return False
+
+
+def is_valid_tool_pattern(pattern: str) -> bool:
+    return isinstance(pattern, str) and bool(TOOL_PATTERN_RE.fullmatch(pattern))
+
+
+def decide_tool(
+    governance,
+    tool_name: str,
+    rule: PolicyRule,
+    *,
+    canonical_name: str | None = None,
+    read_only: bool | None = None,
+    high_risk: bool | None = None,
+) -> Decision:
+    """Invoke ``governance.decide(...)`` while staying compatible with custom
+    2-argument stubs ``decide(name, rule)``."""
+    if isinstance(governance, Governance):
+        return governance.decide(
+            tool_name,
+            rule,
+            canonical_name=canonical_name,
+            read_only=read_only,
+            high_risk=high_risk,
+        )
+    return governance.decide(tool_name, rule)
 
 
 class Governance:
@@ -98,27 +156,52 @@ class Governance:
                            knowledge_scopes=[])
         return replace(default)
 
-    def decide(self, tool_name: str, rule: PolicyRule) -> Decision:
-        """Deny beats allow/approval; permission mode controls approval gates.
+    def decide(
+        self,
+        tool_name: str,
+        rule: PolicyRule,
+        *,
+        canonical_name: str | None = None,
+        read_only: bool | None = None,
+        high_risk: bool | None = None,
+    ) -> Decision:
+        """Deny beats allow/approval; supports fnmatch namespace wildcards.
+
+        Matches rules against both ``tool_name`` (wire name, e.g. ``bash`` or
+        ``mcp__github__list_issues``) and ``canonical_name`` (namespace ID, e.g.
+        ``cloud:bash``, ``memory:search``, ``mcp:github.list_issues``,
+        ``node:win_pc.read``).
 
         Modes:
         - ``ask``: read-only tools allow; all mutating/exec tools require approval.
-        - ``auto`` (default): read + routine edits/memory/task tools allow; high-risk tools (bash) require approval.
+        - ``auto`` (default): read + routine edits/memory/task/MCP tools allow;
+          high-risk tools (bash, destructive MCP) or explicit approval rules require approval.
         - ``full_auto``: all allowlisted tools run directly without approval prompts.
         """
-        if tool_name in rule.denied_tools or tool_name not in rule.allowed_tools:
+        resolved_canonical = canonical_name or BUILTIN_CANONICAL_NAMES.get(tool_name, "")
+        candidates = (tool_name, resolved_canonical) if resolved_canonical and resolved_canonical != tool_name else (tool_name,)
+
+        if matches_any_pattern(candidates, rule.denied_tools):
             return Decision.deny
-        if tool_name in {"spawn", "spawn_task", "task_spawn", "cancel_task"} and not rule.allow_task_spawn:
+        if not matches_any_pattern(candidates, rule.allowed_tools):
             return Decision.deny
+        if (tool_name in {"spawn", "spawn_task", "task_spawn", "cancel_task"}
+                or resolved_canonical in {"task:spawn", "task:cancel"}) and not rule.allow_task_spawn:
+            return Decision.deny
+
+        explicit_approval = matches_any_pattern(candidates, rule.approval_tools)
+        is_read_only = read_only if read_only is not None else (tool_name in READ_ONLY_TOOLS)
+        is_high_risk = bool(high_risk) or (tool_name in HIGH_RISK_TOOLS) or (resolved_canonical in HIGH_RISK_TOOLS)
+
         mode = getattr(self.config, "mode", "auto")
         if mode == "full_auto":
             return Decision.allow
         if mode == "ask":
-            if tool_name in READ_ONLY_TOOLS and tool_name not in rule.approval_tools:
+            if is_read_only and not explicit_approval:
                 return Decision.allow
             return Decision.approval
         # Default "auto" mode: require approval for high-risk or explicitly gated tools.
-        if tool_name in HIGH_RISK_TOOLS or tool_name in rule.approval_tools:
+        if is_high_risk or explicit_approval:
             return Decision.approval
         return Decision.allow
 

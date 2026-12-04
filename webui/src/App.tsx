@@ -18,6 +18,7 @@ import {
   getSession,
   listAllTasks,
   listSessions,
+  reloadMcp,
   renameSession,
   resolveApproval,
   saveSettings,
@@ -889,7 +890,19 @@ export function App() {
           <SettingsView
             config={config}
             feishuStatus={snapshot?.feishu_status}
+            mcpStatus={snapshot?.mcp_status}
             onSaveConfig={handleSaveConfig}
+            onReloadMcp={async () => {
+              try {
+                const summary = await reloadMcp();
+                await loadSnapshot();
+                showNotice(
+                  `MCP 已重新连接：${summary.connected_servers}/${summary.total_servers} 个服务，共 ${summary.total_tools} 个工具。`,
+                );
+              } catch (error) {
+                showNotice((error as Error).message, true);
+              }
+            }}
           />
         ) : null}
 

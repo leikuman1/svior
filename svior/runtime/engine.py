@@ -25,10 +25,12 @@ from ..governance import Governance
 from ..types import Event, EventKind, new_id
 from .approvals import ApprovalManager
 from .llm import LLMClient, ProviderError
-from .memory_tools import MEMORY_TOOLS, MemoryToolRunner, memory_tool_specs
+from .mcp_client import is_sensitive_key
+from .memory_tools import MEMORY_TOOLS, MemoryToolRunner
 from .middleware import RuntimeMiddleware
-from .task_tools import TASK_TOOLS, TaskToolRunner, task_tool_specs
-from .tools import ToolRunner, tool_specs
+from .registry import MemoryToolProvider, TaskToolProvider, ToolRegistry, WorkspaceToolProvider
+from .task_tools import TASK_TOOLS, TaskToolRunner
+from .tools import ToolRunner
 
 WORKSPACE_TOOLS = {"read", "glob", "grep", "write", "edit", "bash"}
 ALL_TOOLS = WORKSPACE_TOOLS | set(MEMORY_TOOLS) | set(TASK_TOOLS)
@@ -74,7 +76,8 @@ class StreamDeltaCallback(AsyncCallbackHandler):
 
 class RuntimeEngine:
     def __init__(self, config: SviorConfig, bus: EventBus, storage: Storage,
-                 memory=None, governance=None, context=None, orchestrator=None):
+                 memory=None, governance=None, context=None, orchestrator=None,
+                 mcp=None, extra_providers=None):
         self.config = config
         self.bus = bus
         self.storage = storage
@@ -82,6 +85,8 @@ class RuntimeEngine:
         self.governance = governance
         self.context = context
         self.orchestrator = orchestrator
+        self.mcp = mcp
+        self.extra_providers = list(extra_providers or [])
         self.approvals = ApprovalManager()
         self.clients = {role: LLMClient(self._role_config(role))
                         for role in ("planner", "executor", "reviewer")}
@@ -112,9 +117,17 @@ class RuntimeEngine:
     def _redact(self, text: str) -> str:
         keys = {self.config.llm.resolve_key(), self.config.feishu.resolve_secret()}
         keys.update(getattr(self.config, role).api_key for role in self.clients)
-        for key in keys:
-            if key:
-                text = text.replace(key, "[REDACTED]")
+        for srv in getattr(self.config.mcp, "servers", []) or []:
+            if srv.auth_token:
+                keys.add(srv.auth_token)
+            for h_key, h_val in (srv.headers or {}).items():
+                if h_val and is_sensitive_key(h_key):
+                    keys.add(h_val)
+            for e_val in (srv.env or {}).values():
+                if e_val and len(e_val) >= 6 and not e_val.startswith("${"):
+                    keys.add(e_val)
+        for key in sorted((k for k in keys if k), key=len, reverse=True):
+            text = text.replace(key, "[REDACTED]")
         text = re.sub(r"(?i)(bearer\s+)[^\s\"']+", r"\1[REDACTED]", text)
         return re.sub(r"(?i)((?:api[_-]?key|token|secret|password)\s*[=:]\s*)[^\s,;]+", r"\1[REDACTED]", text)
 
@@ -185,14 +198,46 @@ class RuntimeEngine:
                 if role_config.base_url.rstrip("/") != self.config.llm.base_url.rstrip("/"):
                     raise ValueError("Policy model override requires the primary LLM endpoint.")
                 configured_model = active_rule.model
-            allowed = (set(active_rule.allowed_tools) & ALL_TOOLS) - set(active_rule.denied_tools)
-            if self.memory is None or not active_rule.memory_layers:
-                allowed -= set(MEMORY_TOOLS)
-            if self.orchestrator is None or task_id is not None or not active_rule.allow_task_spawn:
-                allowed -= set(TASK_TOOLS)
-            if role != "executor":
-                allowed &= READ_TOOLS
             runner = ToolRunner(workspace or self.config.resolve_data_dir() / "workspaces")
+            registry = ToolRegistry()
+            registry.register(WorkspaceToolProvider(runner))
+            if self.memory is not None and active_rule.memory_layers:
+                personal_scope = (
+                    self.context.personal_scope(context_scope)
+                    if (self.context is not None and hasattr(self.context, "personal_scope"))
+                    else context_scope
+                )
+                extra_scopes = list(getattr(active_rule, "knowledge_scopes", []) or [])
+                memory_runner = MemoryToolRunner(
+                    self.memory,
+                    scope=context_scope,
+                    personal_scope=personal_scope,
+                    extra_scopes=extra_scopes,
+                    allowed_layers=active_rule.memory_layers,
+                    max_recall_chars=self.config.context.recall_chars,
+                    session_id=session_id,
+                    run_id=run_id,
+                )
+                registry.register(MemoryToolProvider(memory_runner))
+            if self.orchestrator is not None and task_id is None and active_rule.allow_task_spawn:
+                task_runner = TaskToolRunner(
+                    self.orchestrator,
+                    self.storage,
+                    session_id=session_id,
+                    origin=task_origin,
+                )
+                registry.register(TaskToolProvider(task_runner))
+            if self.mcp is not None and getattr(self.config.mcp, "enabled", True):
+                registry.register(self.mcp)
+            for provider in self.extra_providers:
+                registry.register(provider)
+
+            permitted = registry.permitted_descriptors(self.governance, active_rule, role=role)
+            lazy_threshold = int(getattr(self.config.mcp, "lazy_schema_threshold", 12))
+            tools, catalog_prompt, bound_map, deferred_map = registry.build_run_tools(
+                permitted, lazy_schema_threshold=lazy_threshold
+            )
+            allowed = set(bound_map.keys())
             budget = max(256, min(int(self.config.llm.max_context_chars), 200_000))
             system = (f"You are Svior's {role}. Complete the user's request accurately. "
                       "Use only available tools. Paths are relative to the workspace. "
@@ -206,6 +251,8 @@ class RuntimeEngine:
                     "use memory_save only for durable preferences or facts worth keeping; "
                     "use memory_revoke to remove outdated or retracted memories."
                 )
+            if catalog_prompt:
+                system += catalog_prompt
             history = []
             built_metadata = {}
             dynamic_recall = ""
@@ -232,24 +279,6 @@ class RuntimeEngine:
                             layers=active_rule.memory_layers, max_chars=min(6000, budget // 4))
                 if recalled:
                     dynamic_recall = str(recalled)[:min(6000, budget // 4)]
-            memory_runner = None
-            if self.memory is not None and (allowed & set(MEMORY_TOOLS)):
-                personal_scope = (
-                    self.context.personal_scope(context_scope)
-                    if (self.context is not None and hasattr(self.context, "personal_scope"))
-                    else context_scope
-                )
-                extra_scopes = list(getattr(active_rule, "knowledge_scopes", []) or [])
-                memory_runner = MemoryToolRunner(
-                    self.memory,
-                    scope=context_scope,
-                    personal_scope=personal_scope,
-                    extra_scopes=extra_scopes,
-                    allowed_layers=active_rule.memory_layers,
-                    max_recall_chars=self.config.context.recall_chars,
-                    session_id=session_id,
-                    run_id=run_id,
-                )
             turns = max(1, min(int(role_config.max_turns), int(active_rule.max_turns), 128))
             guard = RuntimeMiddleware(client=client, model=configured_model, usage=usage,
                 token_limit=token_limit, turns=turns, budget=budget, allowed=allowed,
@@ -257,50 +286,8 @@ class RuntimeEngine:
                 governance=self.governance, session_id=session_id, task_id=task_id,
                 run_id=run_id, emit=emit, redact=self._redact,
                 auto_local=auto_local and role == "executor", rules_revision=active_revision,
-                streaming=stream_output)
-            tools = []
-            for spec in tool_specs(allowed & WORKSPACE_TOOLS):
-                function = spec["function"]
-                name = function["name"]
-                def adapter(tool_name):
-                    async def execute(**args):
-                        output = await runner.execute(tool_name, args)
-                        ok = not (tool_name == "bash" and not output.startswith("exit_code=0\n"))
-                        return json.dumps({"ok": ok, "output": output}, ensure_ascii=False)
-                    return execute
-                tools.append(StructuredTool.from_function(coroutine=adapter(name),
-                    name=name, description=function["description"],
-                    args_schema=function["parameters"], infer_schema=False))
-            if memory_runner is not None:
-                for spec in memory_tool_specs(allowed & set(MEMORY_TOOLS)):
-                    function = spec["function"]
-                    name = function["name"]
-                    def mem_adapter(tool_name):
-                        async def execute(**args):
-                            output = await memory_runner.execute(tool_name, args)
-                            return json.dumps({"ok": True, "output": output}, ensure_ascii=False)
-                        return execute
-                    tools.append(StructuredTool.from_function(coroutine=mem_adapter(name),
-                        name=name, description=function["description"],
-                        args_schema=function["parameters"], infer_schema=False))
-            if self.orchestrator is not None and (allowed & set(TASK_TOOLS)):
-                task_runner = TaskToolRunner(
-                    self.orchestrator,
-                    self.storage,
-                    session_id=session_id,
-                    origin=task_origin,
-                )
-                for spec in task_tool_specs(allowed & set(TASK_TOOLS)):
-                    function = spec["function"]
-                    name = function["name"]
-                    def task_adapter(tool_name):
-                        async def execute(**args):
-                            output = await task_runner.execute(tool_name, args)
-                            return json.dumps({"ok": True, "output": output}, ensure_ascii=False)
-                        return execute
-                    tools.append(StructuredTool.from_function(coroutine=task_adapter(name),
-                        name=name, description=function["description"],
-                        args_schema=function["parameters"], infer_schema=False))
+                streaming=stream_output, bound_descriptors=bound_map,
+                deferred_descriptors=deferred_map)
             model = client.model(configured_model, streaming=True) if stream_output else client.model(configured_model)
             backend = StateBackend()
             # Deep Agents owns compaction and offloads evicted history to this

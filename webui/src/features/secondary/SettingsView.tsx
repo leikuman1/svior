@@ -1,11 +1,27 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { AppSnapshot, PublicConfig } from "../../types/api";
+import type { AppSnapshot, McpStatusSummary, PublicConfig } from "../../types/api";
 import { Badge } from "../../components/Badge";
 
 interface SettingsViewProps {
   config: PublicConfig | null;
   feishuStatus?: AppSnapshot["feishu_status"];
+  mcpStatus?: McpStatusSummary;
   onSaveConfig: (revision: number, patch: Record<string, unknown>) => Promise<void>;
+  onReloadMcp?: () => Promise<void>;
+}
+
+interface McpServerDraft {
+  name: string;
+  enabled: boolean;
+  transport: "http" | "stdio";
+  url: string;
+  authTokenConfigured: boolean;
+  authTokenValue: string;
+  authTokenClear: boolean;
+  command: string;
+  argsText: string;
+  timeout: number;
+  readOnlyDefault: boolean;
 }
 
 interface SecretFieldState {
@@ -68,7 +84,13 @@ function feishuBadge(state?: string): { label: string; variant: "ok" | "warn" | 
   return { label: "未启用", variant: "default" };
 }
 
-export function SettingsView({ config, feishuStatus, onSaveConfig }: SettingsViewProps) {
+export function SettingsView({
+  config,
+  feishuStatus,
+  mcpStatus,
+  onSaveConfig,
+  onReloadMcp,
+}: SettingsViewProps) {
   const [llmBaseUrl, setLlmBaseUrl] = useState("");
   const [llmModel, setLlmModel] = useState("");
   const [llmKey, setLlmKey] = useState<SecretFieldState>(EMPTY_SECRET);
@@ -79,6 +101,11 @@ export function SettingsView({ config, feishuStatus, onSaveConfig }: SettingsVie
   const [feishuAdmins, setFeishuAdmins] = useState("");
   const [feishuGroups, setFeishuGroups] = useState("");
   const [feishuDebounce, setFeishuDebounce] = useState(1.8);
+
+  const [mcpEnabled, setMcpEnabled] = useState(true);
+  const [mcpLazyThreshold, setMcpLazyThreshold] = useState(12);
+  const [mcpServers, setMcpServers] = useState<McpServerDraft[]>([]);
+  const [reloadingMcp, setReloadingMcp] = useState(false);
 
   const [agentName, setAgentName] = useState("");
   const [persona, setPersona] = useState("");
@@ -94,6 +121,22 @@ export function SettingsView({ config, feishuStatus, onSaveConfig }: SettingsVie
 
   const [saving, setSaving] = useState(false);
 
+  const toMcpDrafts = useCallback((source: PublicConfig): McpServerDraft[] => {
+    return (source.mcp?.servers ?? []).map((srv) => ({
+      name: srv.name ?? "",
+      enabled: srv.enabled ?? true,
+      transport: srv.transport === "stdio" ? "stdio" : "http",
+      url: srv.url ?? "",
+      authTokenConfigured: Boolean(srv.auth_token_configured),
+      authTokenValue: "",
+      authTokenClear: false,
+      command: srv.command ?? "",
+      argsText: (srv.args ?? []).join(" "),
+      timeout: srv.timeout ?? 30,
+      readOnlyDefault: Boolean(srv.read_only_default),
+    }));
+  }, []);
+
   const syncFromConfig = useCallback((source: PublicConfig) => {
     setLlmBaseUrl(source.llm?.base_url ?? "");
     setLlmModel(source.llm?.model ?? "");
@@ -106,6 +149,10 @@ export function SettingsView({ config, feishuStatus, onSaveConfig }: SettingsVie
     setFeishuGroups((source.feishu?.allowed_groups ?? []).join(", "));
     setFeishuDebounce(source.feishu?.debounce_seconds ?? 1.8);
 
+    setMcpEnabled(source.mcp?.enabled ?? true);
+    setMcpLazyThreshold(source.mcp?.lazy_schema_threshold ?? 12);
+    setMcpServers(toMcpDrafts(source));
+
     setAgentName(source.identity?.name ?? "");
     setPersona(source.identity?.persona ?? "");
     setRecentTurns(source.context?.recent_turns ?? 12);
@@ -117,7 +164,7 @@ export function SettingsView({ config, feishuStatus, onSaveConfig }: SettingsVie
     setEmbedBaseUrl(source.embedding?.base_url ?? "");
     setEmbedModel(source.embedding?.model ?? "");
     setEmbedKey(EMPTY_SECRET);
-  }, []);
+  }, [toMcpDrafts]);
 
   useEffect(() => {
     if (config) {
@@ -131,6 +178,11 @@ export function SettingsView({ config, feishuStatus, onSaveConfig }: SettingsVie
     }
     const savedAdmins = (config.feishu?.admin_users ?? []).join(", ");
     const savedGroups = (config.feishu?.allowed_groups ?? []).join(", ");
+    const savedMcpDrafts = toMcpDrafts(config);
+    const mcpChanged =
+      mcpEnabled !== (config.mcp?.enabled ?? true) ||
+      mcpLazyThreshold !== (config.mcp?.lazy_schema_threshold ?? 12) ||
+      JSON.stringify(mcpServers) !== JSON.stringify(savedMcpDrafts);
     return (
       llmBaseUrl !== (config.llm?.base_url ?? "") ||
       llmModel !== (config.llm?.model ?? "") ||
@@ -143,6 +195,7 @@ export function SettingsView({ config, feishuStatus, onSaveConfig }: SettingsVie
       feishuAdmins !== savedAdmins ||
       feishuGroups !== savedGroups ||
       feishuDebounce !== (config.feishu?.debounce_seconds ?? 1.8) ||
+      mcpChanged ||
       agentName !== (config.identity?.name ?? "") ||
       persona !== (config.identity?.persona ?? "") ||
       recentTurns !== (config.context?.recent_turns ?? 12) ||
@@ -166,6 +219,10 @@ export function SettingsView({ config, feishuStatus, onSaveConfig }: SettingsVie
     feishuAdmins,
     feishuGroups,
     feishuDebounce,
+    mcpEnabled,
+    mcpLazyThreshold,
+    mcpServers,
+    toMcpDrafts,
     agentName,
     persona,
     recentTurns,
@@ -222,10 +279,34 @@ export function SettingsView({ config, feishuStatus, onSaveConfig }: SettingsVie
         embedPatch.api_key = embedKey.clear ? "" : embedKey.value;
       }
 
+      const mcpServersPatch = mcpServers
+        .filter((srv) => srv.name.trim())
+        .map((srv) => {
+          const item: Record<string, unknown> = {
+            name: srv.name.trim(),
+            enabled: srv.enabled,
+            transport: srv.transport,
+            url: srv.url.trim(),
+            command: srv.command.trim(),
+            args: srv.argsText.trim() ? srv.argsText.trim().split(/\s+/) : [],
+            timeout: Number(srv.timeout) || 30,
+            read_only_default: srv.readOnlyDefault,
+          };
+          if (srv.authTokenClear || srv.authTokenValue) {
+            item.auth_token = srv.authTokenClear ? "" : srv.authTokenValue;
+          }
+          return item;
+        });
+
       await onSaveConfig(config._revision, {
         llm: llmPatch,
         feishu: feishuPatch,
         embedding: embedPatch,
+        mcp: {
+          enabled: mcpEnabled,
+          lazy_schema_threshold: Number(mcpLazyThreshold),
+          servers: mcpServersPatch,
+        },
         identity: { name: agentName.trim(), persona: persona.trim() },
         context: {
           recent_turns: Number(recentTurns),
@@ -421,6 +502,229 @@ export function SettingsView({ config, feishuStatus, onSaveConfig }: SettingsVie
               />
             </>
           ) : null}
+        </section>
+
+        <section className="pref-group">
+          <div className="pref-group-header">
+            <h3>外部工具（MCP 服务）</h3>
+            <Badge
+              label={
+                mcpStatus && mcpStatus.total_servers > 0
+                  ? `${mcpStatus.connected_servers}/${mcpStatus.total_servers} 已连 · ${mcpStatus.total_tools} 工具`
+                  : "即时热重载"
+              }
+              variant={
+                mcpStatus && mcpStatus.connected_servers > 0
+                  ? "ok"
+                  : mcpStatus && mcpStatus.total_servers > 0
+                    ? "warn"
+                    : "default"
+              }
+            />
+          </div>
+          <div className="pref-grid">
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={mcpEnabled}
+                onChange={(event) => setMcpEnabled(event.target.checked)}
+              />
+              <span>启用云端 MCP 工具接入（保存后自动热重载，无需重启）</span>
+            </label>
+            <label className="field">
+              <span className="field-label">按需加载 Schema 阈值（超过此工具数自动切换紧凑索引）</span>
+              <input
+                type="number"
+                min={0}
+                max={200}
+                className="input"
+                value={mcpLazyThreshold}
+                onChange={(event) => setMcpLazyThreshold(Number(event.target.value))}
+              />
+            </label>
+          </div>
+          <div className="action-row">
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() =>
+                setMcpServers((prev) => [
+                  ...prev,
+                  {
+                    name: `mcp_${prev.length + 1}`,
+                    enabled: true,
+                    transport: "http",
+                    url: "",
+                    authTokenConfigured: false,
+                    authTokenValue: "",
+                    authTokenClear: false,
+                    command: "",
+                    argsText: "",
+                    timeout: 30,
+                    readOnlyDefault: false,
+                  },
+                ])
+              }
+            >
+              + 添加 MCP 服务
+            </button>
+            {onReloadMcp ? (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={reloadingMcp}
+                onClick={async () => {
+                  setReloadingMcp(true);
+                  try {
+                    await onReloadMcp();
+                  } finally {
+                    setReloadingMcp(false);
+                  }
+                }}
+              >
+                {reloadingMcp ? "重连中…" : "重新连接"}
+              </button>
+            ) : null}
+          </div>
+          {mcpServers.length === 0 ? (
+            <p className="muted-text" style={{ margin: 0, fontSize: 12.5 }}>
+              尚未配置外部 MCP 服务。支持远程 Streamable HTTP（如搜索、GitHub、Notion）或本地 Stdio 子进程。
+            </p>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {mcpServers.map((srv, idx) => {
+                const live = mcpStatus?.servers?.find((item) => item.name === srv.name);
+                const stateBadge =
+                  live?.state === "connected"
+                    ? { label: `已连接 · ${live.tool_count} 工具`, variant: "ok" as const }
+                    : live?.state === "error"
+                      ? { label: "连接异常", variant: "error" as const }
+                      : { label: srv.enabled ? "保存后连接" : "已停用", variant: "default" as const };
+                const updateSrv = (patch: Partial<McpServerDraft>) =>
+                  setMcpServers((prev) => prev.map((row, i) => (i === idx ? { ...row, ...patch } : row)));
+                return (
+                  <div
+                    key={`${idx}-${srv.transport}`}
+                    style={{
+                      border: "1px solid var(--border-subtle)",
+                      borderRadius: "var(--radius-md)",
+                      padding: 12,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 10,
+                    }}
+                  >
+                    <div className="action-row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+                      <div className="action-row">
+                        <Badge label={stateBadge.label} variant={stateBadge.variant} />
+                        <label className="checkbox-row" style={{ margin: 0 }}>
+                          <input
+                            type="checkbox"
+                            checked={srv.enabled}
+                            onChange={(e) => updateSrv({ enabled: e.target.checked })}
+                          />
+                          <span>启用</span>
+                        </label>
+                        <label className="checkbox-row" style={{ margin: 0 }}>
+                          <input
+                            type="checkbox"
+                            checked={srv.readOnlyDefault}
+                            onChange={(e) => updateSrv({ readOnlyDefault: e.target.checked })}
+                          />
+                          <span className="muted-text">默认只读</span>
+                        </label>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => setMcpServers((prev) => prev.filter((_, i) => i !== idx))}
+                      >
+                        删除
+                      </button>
+                    </div>
+                    <div className="pref-grid">
+                      <label className="field">
+                        <span className="field-label">服务名称（命名空间 mcp:&lt;name&gt;.*）</span>
+                        <input
+                          className="input"
+                          placeholder="例如 github / fetch / search"
+                          value={srv.name}
+                          onChange={(e) => updateSrv({ name: e.target.value })}
+                        />
+                      </label>
+                      <label className="field">
+                        <span className="field-label">传输方式</span>
+                        <select
+                          className="select"
+                          value={srv.transport}
+                          onChange={(e) => updateSrv({ transport: e.target.value === "stdio" ? "stdio" : "http" })}
+                        >
+                          <option value="http">Streamable HTTP / SSE（云端远程）</option>
+                          <option value="stdio">Stdio 本地子进程</option>
+                        </select>
+                      </label>
+                    </div>
+                    {srv.transport === "http" ? (
+                      <div className="pref-grid">
+                        <label className="field">
+                          <span className="field-label">MCP Endpoint URL</span>
+                          <input
+                            className="input"
+                            placeholder="https://example.com/mcp"
+                            value={srv.url}
+                            onChange={(e) => updateSrv({ url: e.target.value })}
+                          />
+                        </label>
+                        <label className="field">
+                          <span className="field-label">Bearer Token（可选，留空保留已存值）</span>
+                          <input
+                            type="password"
+                            autoComplete="new-password"
+                            className="input"
+                            placeholder={srv.authTokenConfigured ? "已配置，留空保留" : "可选 Bearer Token"}
+                            value={srv.authTokenValue}
+                            onChange={(e) => updateSrv({ authTokenValue: e.target.value, authTokenClear: false })}
+                          />
+                        </label>
+                      </div>
+                    ) : (
+                      <div className="pref-grid">
+                        <label className="field">
+                          <span className="field-label">启动命令</span>
+                          <input
+                            className="input"
+                            placeholder="例如 uvx / npx / python3"
+                            value={srv.command}
+                            onChange={(e) => updateSrv({ command: e.target.value })}
+                          />
+                        </label>
+                        <label className="field">
+                          <span className="field-label">参数（空格分隔）</span>
+                          <input
+                            className="input"
+                            placeholder="例如 mcp-server-fetch"
+                            value={srv.argsText}
+                            onChange={(e) => updateSrv({ argsText: e.target.value })}
+                          />
+                        </label>
+                      </div>
+                    )}
+                    {live?.last_error ? (
+                      <p className="muted-text" style={{ margin: 0, fontSize: 12 }}>
+                        连接错误：{live.last_error}
+                      </p>
+                    ) : null}
+                    {live?.tools && live.tools.length > 0 ? (
+                      <p className="muted-text" style={{ margin: 0, fontSize: 12, fontFamily: "var(--font-mono)" }}>
+                        已发现工具：{live.tools.slice(0, 8).join("、")}
+                        {live.tools.length > 8 ? ` 等共 ${live.tools.length} 个` : ""}
+                      </p>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </section>
 
         <section className="pref-group">

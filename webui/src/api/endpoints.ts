@@ -4,6 +4,7 @@ import type {
   AppSnapshot,
   ChatMessage,
   ChatRequestRecord,
+  McpStatusSummary,
   PageResponse,
   PublicConfig,
   SessionRecord,
@@ -25,6 +26,10 @@ export function saveSettings(
   patch: Record<string, unknown>,
 ): Promise<{ ok: boolean; message?: string; revision?: number; restart_required?: string[] }> {
   return apiRequest("POST", "/api/settings", { ...patch, _revision: revision });
+}
+
+export function reloadMcp(): Promise<McpStatusSummary> {
+  return apiRequest<McpStatusSummary>("POST", "/api/mcp/reload");
 }
 
 export function listSessions(cursor = "", limit = 40): Promise<PageResponse<SessionRecord>> {

@@ -202,9 +202,10 @@ uv run svior --headless --config path/to/svior.json
 - [Phase 24 静态 System 前缀、模型自主记忆工具与 Eval 基线](docs/backend/phase-24-cache-memory-evals.md)（[实模评测报告](docs/evals/phase-24-live-eval.md)）
 - [Phase 25 编排松绑、产品大瘦身、三档权限与 Lucide 图标升级](docs/backend/phase-25-slim-orchestration-permissions.md)
 - [Phase 26 飞书自建应用长连接通道、交互式审批卡片与设置页清晰化](docs/backend/phase-26-feishu-channel.md)
+- [Phase 27 ToolRegistry 统一工具层、命名空间权限治理与云端 MCP 接入](docs/backend/phase-27-tools-mcp.md)
 
 </details>
 
 ## 当前范围说明
 
-本项目为持续演进的个人智能体中枢实现：Phase 24–26 已完成静态 `system` 前缀 KV-Cache 保护与模型自主记忆工具、`evals/` 行为评测基线、直通/验收双模式编排与三档权限体系，以及飞书官方长连接机器人与交互式卡片审批；命名空间 MCP 工具注册表与可选本机边缘节点正在按阶段推进。
+本项目为持续演进的个人智能体中枢实现：Phase 24–27 已完成静态 `system` 前缀 KV-Cache 保护与模型自主记忆工具、`evals/` 行为评测基线、直通/验收双模式编排与三档权限体系、飞书官方长连接机器人与交互式卡片审批，以及 `ToolRegistry` / `fnmatch` 命名空间治理与零依赖云端 MCP Client（含按需加载 Schema）；可选本机边缘节点（Phase 28 `svior-node`）为下一阶段规划。

@@ -11,6 +11,7 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from openai import APIError
 
 from ..autoperm import safe_query
+from ..governance import decide_tool
 from ..sessions import web_session_id
 from ..types import ApprovalRequest, Decision, sha256_text
 from .llm import ProviderError, completion_usage, estimate_tokens, extract_cache_tokens, provider_error, CircuitBreaker
@@ -23,7 +24,7 @@ class RuntimeMiddleware(AgentMiddleware):
     def __init__(self, *, client, model, usage, token_limit, turns, budget,
                  allowed, rule, runner, approvals, governance, session_id,
                  task_id, run_id, emit, redact, auto_local=False, rules_revision=0,
-                 streaming=False):
+                 streaming=False, bound_descriptors=None, deferred_descriptors=None):
         self.client = client
         self.model_name = model
         self.usage = usage
@@ -48,6 +49,8 @@ class RuntimeMiddleware(AgentMiddleware):
         self.auto_local = auto_local and web_session_id(session_id) is not None
         self.rules_revision = rules_revision
         self.streaming = streaming
+        self.bound_descriptors = bound_descriptors or {}
+        self.deferred_descriptors = deferred_descriptors or {}
 
     def _check_context(self, messages, tools):
         size = len(json.dumps({"messages": messages, "tools": tools}, ensure_ascii=False))
@@ -186,11 +189,55 @@ class RuntimeMiddleware(AgentMiddleware):
             try:
                 if name not in self.allowed:
                     raise PermissionError("Tool is denied by policy or role.")
-                decision = self.governance.decide(name, self.rule) if self.governance else Decision.allow
-                if decision == Decision.deny:
-                    raise PermissionError("Tool is denied by governance.")
                 if not isinstance(args, dict) or args.get("_invalid"):
                     raise ValueError("Tool arguments must be a valid JSON object.")
+                # Resolve descriptor for governance (including deferred target of call_tool).
+                if name == "describe_tool":
+                    desc = self.bound_descriptors.get(name)
+                    decision = Decision.allow
+                    display_name = name
+                    approval_args = args
+                elif name == "call_tool":
+                    target_key = str(args.get("tool_name") or "").strip()
+                    desc = self.deferred_descriptors.get(target_key)
+                    if desc is None:
+                        raise PermissionError("Deferred tool is denied or not found in catalog.")
+                    decision = (
+                        decide_tool(
+                            self.governance,
+                            desc.wire_name,
+                            self.rule,
+                            canonical_name=desc.canonical_name,
+                            read_only=desc.read_only,
+                            high_risk=desc.high_risk,
+                        )
+                        if self.governance
+                        else Decision.allow
+                    )
+                    display_name = desc.canonical_name
+                    approval_args = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
+                else:
+                    desc = self.bound_descriptors.get(name)
+                    decision = (
+                        decide_tool(
+                            self.governance,
+                            name,
+                            self.rule,
+                            canonical_name=desc.canonical_name if desc else None,
+                            read_only=desc.read_only if desc else None,
+                            high_risk=desc.high_risk if desc else None,
+                        )
+                        if self.governance
+                        else Decision.allow
+                    )
+                    display_name = (
+                        name
+                        if (desc is None or desc.namespace in {"cloud", "memory", "task"})
+                        else desc.canonical_name
+                    )
+                    approval_args = args
+                if decision == Decision.deny:
+                    raise PermissionError("Tool is denied by governance.")
                 if self.governance and self.rules_revision != self.governance.rules_revision:
                     raise PermissionError("Permissions changed. Start a new request to use tools.")
                 query = safe_query(name, args) if self.auto_local and self.governance else None
@@ -224,15 +271,15 @@ class RuntimeMiddleware(AgentMiddleware):
                     )
                     if needs_approval:
                         approval = ApprovalRequest(session_id=self.session_id, task_id=self.task_id,
-                            run_id=self.run_id, summary=f"Allow {name} in workspace {self.runner.root}?",
-                            detail=self.redact(json.dumps(args, ensure_ascii=False)))
+                            run_id=self.run_id, summary=f"Allow {display_name} in workspace {self.runner.root}?",
+                            detail=self.redact(json.dumps(approval_args, ensure_ascii=False)))
                         try:
                             approved = await self.approvals.request(approval,
                                 lambda: self.emit("approval_requested", asdict(approval)))
                         finally:
                             await self.emit("approval_resolved", {
                                 "id": approval.id, "decision": approval.decision or "deny",
-                                "tool_name": name, "rule_version": self.rules_revision,
+                                "tool_name": display_name, "rule_version": self.rules_revision,
                             })
                         if not approved:
                             raise PermissionError("Human approval denied or expired.")

@@ -105,6 +105,28 @@ class NapcatConfig:
 
 
 @dataclass
+class McpServerConfig:
+    name: str = ""
+    enabled: bool = True
+    transport: str = "http"        # "http" (Streamable HTTP / SSE) | "stdio"
+    url: str = ""                  # endpoint for transport == "http"
+    auth_token: str = ""           # optional Bearer token (redacted on wire; supports ${ENV_VAR})
+    headers: dict[str, str] = field(default_factory=dict)
+    command: str = ""              # executable for transport == "stdio"
+    args: list[str] = field(default_factory=list)
+    env: dict[str, str] = field(default_factory=dict)
+    timeout: float = 30.0
+    read_only_default: bool = False
+
+
+@dataclass
+class McpConfig:
+    enabled: bool = True
+    lazy_schema_threshold: int = 12
+    servers: list[McpServerConfig] = field(default_factory=list)
+
+
+@dataclass
 class PolicyRule:
     """Governance rule. ``match`` is one of: "default", "group:<id>",
     "user:<id>", "session:<id>". Most specific rule wins."""
@@ -114,6 +136,7 @@ class PolicyRule:
         "read", "glob", "grep", "write", "edit", "bash",
         "memory_search", "memory_save", "memory_revoke",
         "spawn_task", "check_task", "cancel_task",
+        "mcp:*",
     ])
     denied_tools: list[str] = field(default_factory=list)
     approval_tools: list[str] = field(default_factory=lambda: ["bash"])
@@ -170,6 +193,7 @@ class SviorConfig:
     reviewer: AgentProfile = field(default_factory=AgentProfile)
     feishu: FeishuConfig = field(default_factory=FeishuConfig)
     napcat: NapcatConfig = field(default_factory=NapcatConfig)
+    mcp: McpConfig = field(default_factory=McpConfig)
     governance: GovernanceConfig = field(default_factory=GovernanceConfig)
     data_dir: str = "data"               # db, workspaces, logs
     local_channel_enabled: bool = True   # desktop chat channel
@@ -234,8 +258,18 @@ def _merge(target: object, raw: dict) -> None:
                         _merge(rule, item)
                         rules.append(rule)
                 setattr(target, key, rules)
+            elif isinstance(target, McpConfig) and key == "servers":
+                servers = []
+                for item in value:
+                    if isinstance(item, dict):
+                        server = McpServerConfig()
+                        _merge(server, item)
+                        servers.append(server)
+                setattr(target, key, servers)
             else:
                 setattr(target, key, value)
+        elif isinstance(cur, dict) and isinstance(value, dict):
+            setattr(target, key, {str(k): str(v) for k, v in value.items()})
         elif isinstance(cur, bool):
             setattr(target, key, bool(value))
         elif isinstance(cur, float):
