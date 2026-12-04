@@ -14,6 +14,19 @@ from typing import Optional
 
 DEFAULT_CONFIG_PATHS = ("svior.json", "data/svior.json")
 
+_LEGACY_DEFAULT_TOOL_SETS: tuple[frozenset[str], ...] = (
+    # Phase 01-23 stock default
+    frozenset({"read", "glob", "grep", "write", "edit", "bash"}),
+    # Phase 24 stock default
+    frozenset({"read", "glob", "grep", "write", "edit", "bash", "memory_search", "memory_save", "memory_revoke"}),
+    # Phase 25-26 stock default
+    frozenset({
+        "read", "glob", "grep", "write", "edit", "bash",
+        "memory_search", "memory_save", "memory_revoke",
+        "spawn_task", "check_task", "cancel_task",
+    }),
+)
+
 
 @dataclass
 class LLMConfig:
@@ -230,6 +243,13 @@ class SviorConfig:
                 break
         cfg = cls()
         _merge(cfg, raw)
+        # Upgrade untouched legacy stock default tool lists from earlier phases
+        # so existing svior.json files automatically gain task tools and mcp:*.
+        stock = PolicyRule().allowed_tools
+        for rule in cfg.governance.rules:
+            if rule.match == "default" and frozenset(rule.allowed_tools) in _LEGACY_DEFAULT_TOOL_SETS:
+                denied = set(rule.denied_tools)
+                rule.allowed_tools = [t for t in stock if t not in denied]
         return cfg
 
 

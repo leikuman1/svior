@@ -452,3 +452,38 @@ async def test_svior_app_mcp_hot_reload_wildcard_rules_and_secret_redaction(tmp_
             assert "test-p27-ultra-secret-token" not in snap.text
     finally:
         await app.stop()
+
+
+def test_legacy_default_allowed_tools_migrates_to_include_task_and_mcp(tmp_path):
+    legacy_path = tmp_path / "legacy_svior.json"
+    legacy_path.write_text(
+        json.dumps({
+            "governance": {
+                "mode": "auto",
+                "rules": [
+                    {
+                        "match": "default",
+                        "allowed_tools": [
+                            "read", "glob", "grep", "write", "edit", "bash",
+                            "memory_search", "memory_save", "memory_revoke",
+                        ],
+                        "denied_tools": [],
+                        "approval_tools": ["bash"],
+                    },
+                    {
+                        "match": "user:guest1",
+                        "allowed_tools": ["read", "glob", "grep"],
+                    },
+                ],
+            }
+        }),
+        encoding="utf-8",
+    )
+    loaded = SviorConfig.load(legacy_path)
+    default_rule = loaded.governance.rules[0]
+    guest_rule = loaded.governance.rules[1]
+    assert "spawn_task" in default_rule.allowed_tools
+    assert "mcp:*" in default_rule.allowed_tools
+    # Custom/non-default rules must never be broadened.
+    assert guest_rule.allowed_tools == ["read", "glob", "grep"]
+
