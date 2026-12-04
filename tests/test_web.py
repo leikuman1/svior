@@ -208,29 +208,6 @@ async def test_identity_binding_lifecycle(client):
         assert r.status_code == 200 and fake.bindings == []
 
 
-async def test_exploration_propose_approve_reject(client):
-    fake, web, http = client
-    async with http:
-        r = await http.post("/api/exploration/propose")
-        assert r.json()["id"] == "explore-test"
-        r = await http.post("/api/exploration/explore-test/approve")
-        assert r.json() == {"ok": True} and fake.proposals[0]["status"] == "running"
-        r = await http.post("/api/exploration/explore-test/reject")
-        assert fake.proposals[0]["status"] == "rejected"
-
-
-async def test_proposal_failure_maps_to_redacted_400(client):
-    fake, web, http = client
-    async def denied():
-        return {"ok": False, "error": "探索预算不足 private-embedding-key"}
-    fake.propose_exploration = denied
-    async with http:
-        r = await http.post("/api/exploration/propose")
-        assert r.status_code == 400
-        assert "探索预算不足" in r.json()["detail"]
-        assert "private-embedding-key" not in r.text
-
-
 async def test_approval_resolution(client):
     fake, web, http = client
     async with http:

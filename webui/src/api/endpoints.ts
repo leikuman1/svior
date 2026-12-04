@@ -169,15 +169,3 @@ export function unbindIdentity(channel: string, externalId: string): Promise<unk
     `/api/identity/bindings/${encodeURIComponent(channel)}/${encodeURIComponent(externalId)}`,
   );
 }
-
-export function proposeExploration(): Promise<unknown> {
-  return apiRequest("POST", "/api/exploration/propose");
-}
-
-export function approveExploration(proposalId: string): Promise<unknown> {
-  return apiRequest("POST", `/api/exploration/${encodeURIComponent(proposalId)}/approve`);
-}
-
-export function rejectExploration(proposalId: string): Promise<unknown> {
-  return apiRequest("POST", `/api/exploration/${encodeURIComponent(proposalId)}/reject`);
-}

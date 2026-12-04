@@ -18,7 +18,7 @@ from .storage import Storage
 from .sessions import session_route, web_session_id
 from .types import ChannelMessage, Event, EventKind, MemoryLayer, TaskState, new_id, sha256_text, to_json
 
-_SETTINGS_SECTIONS = {"llm", "napcat", "embedding", "context", "identity", "exploration",
+_SETTINGS_SECTIONS = {"llm", "napcat", "embedding", "context", "identity",
                       "planner", "executor", "reviewer", "governance"}
 _RESTART_FIELDS = {
     "embedding": {"enabled", "base_url", "api_key", "model", "concurrency", "request_timeout"},
@@ -89,7 +89,6 @@ class SviorApp:
         from .channels import LocalChannel, NapcatChannel
         from .context import ContextHub
         from .embedding import EmbeddingClient
-        from .exploration import ExplorationManager
 
         await self.storage.init()
         await self.storage.interrupt_chats()
@@ -99,12 +98,11 @@ class SviorApp:
         self.context = ContextHub(self.config, self.storage, self.memory, self.bus)
         await self.context.start()
         self.governance = Governance(self.config.governance, self.bus)
-        self.engine = RuntimeEngine(self.config, self.bus, self.storage,
-                                    memory=self.memory, governance=self.governance, context=self.context)
         self.orchestrator = Orchestrator(self.storage, self.bus, self._execute,
                                          workspace_root=self.data_dir / "workspaces")
-        self.exploration = ExplorationManager(self.config, self.storage, self.bus,
-                                              self.orchestrator, planner=self._plan_exploration)
+        self.engine = RuntimeEngine(self.config, self.bus, self.storage,
+                                    memory=self.memory, governance=self.governance,
+                                    context=self.context, orchestrator=self.orchestrator)
         self.local = LocalChannel(self.bus, self.storage, self._on_message)
         self.napcat = NapcatChannel(self.config.napcat, self.bus, self.storage, self._on_message)
         self._subscriptions.append(self.bus.subscribe(self._task_event, EventKind.task_state.value))
@@ -112,7 +110,6 @@ class SviorApp:
         await self.local.start()
         await self.napcat.start()
         await self.orchestrator.start()
-        await self.exploration.start()
         self._delivery_job = asyncio.create_task(self._reconcile_deliveries())
         await self.bus.publish(Event(EventKind.lifecycle, {"component": "svior", "state": "running"}))
 
@@ -156,10 +153,6 @@ class SviorApp:
             text="", is_group=session.startswith("qq:g:")))
 
     async def _execute(self, **kwargs):
-        task_id = kwargs.get("task_id")
-        task = await self.storage.get_task(task_id) if task_id else None
-        if task and task.origin.get("exploration_id"):
-            return await self.exploration.execute(self._raw_execute, **kwargs)
         return await self._raw_execute(**kwargs)
 
     async def _raw_execute(self, **kwargs):
@@ -168,26 +161,11 @@ class SviorApp:
         origin = task.origin if task else {}
         session = kwargs.get("session_id", "local")
         rule = self._origin_rule(origin, session)
-        if task and task.origin.get("exploration_id"):
-            allowed = set(self.config.exploration.allowed_tools) & {"read", "glob", "grep", "write", "edit"}
-            rule = replace(rule, allowed_tools=sorted(allowed), allow_task_spawn=False,
-                           max_turns=min(rule.max_turns, self.config.exploration.max_turns))
         kwargs["rule"] = rule
         kwargs["rules_revision"] = self.governance.rules_revision
         kwargs["context_scope"] = await self._origin_scope(origin, session)
-        if task and origin.get("channel") == "local" and not origin.get("exploration_id"):
+        if task and origin.get("channel") == "local":
             kwargs["auto_local"] = True
-        return await self.engine.run(**kwargs)
-
-    async def _plan_exploration(self, **kwargs):
-        kwargs["role"] = "planner"
-        rule = self.governance.rule_for("desktop", "local-user", "local")
-        kwargs["rule"] = replace(rule, allowed_tools=["read", "glob", "grep"],
-                                 approval_tools=[], allow_task_spawn=False,
-                                 max_turns=min(rule.max_turns, self.config.exploration.max_turns))
-        workspace = self.data_dir / "workspaces" / "exploration-planning"
-        await asyncio.to_thread(workspace.mkdir, parents=True, exist_ok=True)
-        kwargs["workspace"] = str(workspace)
         return await self.engine.run(**kwargs)
 
     async def _on_message(self, message: ChannelMessage):
@@ -263,7 +241,7 @@ class SviorApp:
                 return
             task = await self.orchestrator.submit(text[6:].strip(), origin={
                 "channel": message.channel, "chat_id": message.chat_id, "sender_id": message.sender_id,
-            }, session_id=session)
+            }, session_id=session, mode="direct")
             if message.raw.get("request_id"):
                 await self.storage.link_chat_task(message.raw["request_id"], task.id)
             await self._send(message.channel, message.chat_id, f"任务已排队：{task.id}",
@@ -285,7 +263,8 @@ class SviorApp:
                                            auto_local=is_local_web_chat,
                                            rules_revision=rules_revision,
                                            stream_output=is_local_web_chat,
-                                           request_id=request_id)
+                                           request_id=request_id,
+                                           task_origin={"channel": message.channel, "chat_id": message.chat_id, "sender_id": message.sender_id})
             reply = result.get("output") or result.get("error") or "未生成回复。"
             # Local durable history retains full replies. QQ keeps its established limit.
             body = str(reply) if message.channel == "local" else str(reply)[:rule.max_reply_chars]
@@ -306,7 +285,6 @@ class SviorApp:
         return await self.local.send(chat_id, text, association=association)
 
     async def _task_event(self, event: Event):
-        await self.exploration.on_task_event(event)
         state = event.payload.get("to", event.payload.get("state", ""))
         if state not in ("accepted", "failed", "takeover", "cancelled"):
             return
@@ -443,7 +421,8 @@ class SviorApp:
                     "session_id": session["id"], "state": request["state"], "run_id": request["run_id"], "duplicate": not created}
 
     async def create_task(self, goal: str, title: str = "", acceptance=None,
-                          dedupe_key: str = "", session_id: str = "legacy"):
+                          dedupe_key: str = "", session_id: str = "legacy",
+                          mode: str | None = None):
         session = await self.storage.get_session(session_id)
         if not isinstance(goal, str) or not goal.strip() or len(goal) > 24000:
             raise ValueError("目标须为 1 到 24000 个字符")
@@ -451,16 +430,20 @@ class SviorApp:
             raise ValueError("任务标题最长 120 字符")
         if not isinstance(dedupe_key, str) or len(dedupe_key) > 128:
             raise ValueError("无效的任务请求 ID")
+        if mode is not None and mode not in {"direct", "verified"}:
+            raise ValueError("任务模式仅支持 direct 或 verified")
         if acceptance is not None and (not isinstance(acceptance, list) or len(acceptance) > 100
                 or any(not isinstance(x, str) or len(x) > 4000 for x in acceptance)):
             raise ValueError("无效的验收标准")
-        origin = {"channel": "local", "chat_id": session["chat_id"], "sender_id": "local-user"}
+        resolved_mode = mode or ("verified" if acceptance else "direct")
+        origin = {"channel": "local", "chat_id": session["chat_id"], "sender_id": "local-user", "mode": resolved_mode}
         if not self._origin_rule(origin, session["runtime_session_id"]).allow_task_spawn:
             raise PermissionError("当前策略禁止创建任务")
         # Preserve old keys for legacy, namespace new keys by immutable runtime scope.
         key = (f"web-task:{session_id}:{dedupe_key}" if session_id != "legacy" and dedupe_key else dedupe_key) or None
         task = await self.orchestrator.submit(goal, title=title, acceptance=acceptance,
-                    origin=origin, session_id=session["runtime_session_id"], dedupe_key=key)
+                    origin=origin, session_id=session["runtime_session_id"], dedupe_key=key,
+                    mode=resolved_mode)
         task_chat = task.origin.get("chat_id", "desktop" if session_id == "legacy" else None)
         if (task.session_id != session["runtime_session_id"] or task_chat != session["chat_id"]
                 or task.origin.get("channel", "local") != "local"):
@@ -494,15 +477,6 @@ class SviorApp:
     async def unbind_identity(self, channel: str, external_id: str):
         return await self.context.unbind_identity(channel, external_id)
 
-    async def propose_exploration(self):
-        return await self.exploration.propose_now()
-
-    async def approve_exploration(self, proposal_id: str):
-        return await self.exploration.approve(proposal_id)
-
-    async def reject_exploration(self, proposal_id: str):
-        return await self.exploration.reject(proposal_id)
-
     async def add_memory(self, content: str, layer: str = "preference"):
         return asdict(await self.memory.add(content, layer=MemoryLayer(layer), scope="local"))
 
@@ -535,6 +509,10 @@ class SviorApp:
             if "owner_id" in patch.get("identity", {}):
                 raise ValueError("所有者不能在运行时修改")
             _merge(candidate, patch)
+            # Keep auto_mode aligned when caller switches the 3-tier permission mode.
+            gov_patch = patch.get("governance") if isinstance(patch.get("governance"), dict) else {}
+            if "mode" in gov_patch and "auto_mode" not in gov_patch:
+                candidate.governance.auto_mode = candidate.governance.mode != "ask"
             self._validate_settings(candidate)
             old, new = self._saved_config.to_dict(), candidate.to_dict()
             changed = {section: {key: value for key, value in new[section].items()
@@ -555,13 +533,11 @@ class SviorApp:
                 self._config_revision += 1
                 governance = getattr(self, "governance", None)
                 if governance:
-                    if "rules" in effective.get("governance", {}):
+                    if "rules" in effective.get("governance", {}) or "mode" in effective.get("governance", {}):
                         governance.rules_revision += 1
                         self.engine.approvals.reject_pending()
                     if effective.get("governance"):
                         governance.auto_revision += 1
-                if "exploration" in effective and hasattr(self, "exploration"):
-                    self.exploration.settings_changed()
                 if "napcat" in effective and "admin_users" in effective["napcat"] and hasattr(self, "engine"):
                     self.engine.approvals.reject_pending()
             current = self.config.to_dict()
@@ -624,17 +600,18 @@ class SviorApp:
                     raise ValueError("模型接口需要有效的 http/https 地址")
         if urlsplit(cfg.napcat.ws_url).scheme not in {"ws", "wss"}:
             raise ValueError("NapCat 需要 ws/wss 地址")
-        for value in [cfg.llm.request_timeout, cfg.embedding.request_timeout, cfg.exploration.interval_seconds,
-                      cfg.exploration.max_task_seconds]:
+        for value in [cfg.llm.request_timeout, cfg.embedding.request_timeout]:
             if not math.isfinite(value) or value <= 0:
                 raise ValueError("时限和间隔必须为正有限数")
-        for value in [cfg.llm.max_turns, cfg.embedding.concurrency, cfg.embedding.max_input_chars,
-                      cfg.exploration.max_tasks_per_day, cfg.exploration.max_tokens_per_day, cfg.exploration.max_turns]:
+        for value in [cfg.llm.max_turns, cfg.embedding.concurrency, cfg.embedding.max_input_chars]:
             if value <= 0:
                 raise ValueError("预算和循环上限必须大于零")
         for value in asdict(cfg.context).values():
             if not isinstance(value, bool) and value < 0:
                 raise ValueError("上下文预算不能为负")
+        from .governance import PERMISSION_MODES
+        if cfg.governance.mode not in PERMISSION_MODES:
+            raise ValueError("权限模式仅支持 ask、auto 或 full_auto")
         from .runtime.engine import ALL_TOOLS
         tools = ALL_TOOLS
         for rule in cfg.governance.rules:
@@ -660,7 +637,6 @@ class SviorApp:
                        "prompt_tokens_total": self._prompt_tokens, "cached_tokens_total": self._cached_tokens,
                        "cache_hit_ratio": round(min(1.0, self._cached_tokens / self._prompt_tokens), 4) if self._prompt_tokens > 0 else 0.0},
             "identity": identity, "context": context, "embedding": self.embedding.status,
-            "exploration": await self.exploration.snapshot(),
             "agents": {role: {"model": getattr(self.config, role).model or self.config.llm.model,
                                "max_turns": getattr(self.config, role).max_turns} for role in ("planner", "executor", "reviewer")},
             "tasks": tasks, "events": await self.storage.recent_events(limit=250),
@@ -691,7 +667,6 @@ class SviorApp:
                     logger.error("Component shutdown failed: %s", name)
                     errors.append(exc)
         try:
-            await close_component("exploration", "stop")
             await close_component("napcat", "stop")
             if self._delivery_job:
                 self._delivery_job.cancel()

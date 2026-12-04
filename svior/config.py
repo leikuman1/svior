@@ -69,18 +69,6 @@ class IdentityConfig:
 
 
 @dataclass
-class ExplorationConfig:
-    enabled: bool = False  # user enables a standing exploration charter locally
-    goal: str = ""
-    interval_seconds: float = 3600.0
-    max_tasks_per_day: int = 3
-    max_tokens_per_day: int = 20000
-    max_task_seconds: float = 600.0
-    max_turns: int = 8
-    allowed_tools: list[str] = field(default_factory=lambda: ["read", "glob", "grep", "write", "edit"])
-
-
-@dataclass
 class AgentProfile:
     model: str = ""  # empty inherits primary model
     base_url: str = ""
@@ -110,6 +98,7 @@ class PolicyRule:
     allowed_tools: list[str] = field(default_factory=lambda: [
         "read", "glob", "grep", "write", "edit", "bash",
         "memory_search", "memory_save", "memory_revoke",
+        "spawn_task", "check_task", "cancel_task",
     ])
     denied_tools: list[str] = field(default_factory=list)
     approval_tools: list[str] = field(default_factory=lambda: ["bash"])
@@ -120,7 +109,6 @@ class PolicyRule:
     max_reply_chars: int = 2000
     rate_per_minute: int = 12            # inbound msgs per chat
     allow_task_spawn: bool = True
-    allow_exploration: bool = False
     model: str = ""  # optional model override per identity
     max_tokens: int = 32000
     knowledge_scopes: list[str] = field(default_factory=list)  # explicit extra sources
@@ -134,8 +122,9 @@ class AutoPolicyConfig:
 
 @dataclass
 class GovernanceConfig:
+    mode: str = "auto"  # "ask" | "auto" | "full_auto"
     rules: list[PolicyRule] = field(default_factory=lambda: [PolicyRule()])
-    auto_mode: bool = False
+    auto_mode: bool = True
     auto_policy: AutoPolicyConfig = field(default_factory=AutoPolicyConfig)
 
     def rule_for(self, chat_id: str, sender_id: str, session_id: str = "") -> PolicyRule:
@@ -161,7 +150,6 @@ class SviorConfig:
     embedding: EmbeddingConfig = field(default_factory=EmbeddingConfig)
     context: ContextConfig = field(default_factory=ContextConfig)
     identity: IdentityConfig = field(default_factory=IdentityConfig)
-    exploration: ExplorationConfig = field(default_factory=ExplorationConfig)
     planner: AgentProfile = field(default_factory=AgentProfile)
     executor: AgentProfile = field(default_factory=AgentProfile)
     reviewer: AgentProfile = field(default_factory=AgentProfile)

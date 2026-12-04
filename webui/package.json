@@ -9,6 +9,7 @@
     "check": "tsc --noEmit"
   },
   "dependencies": {
+    "lucide-react": "^1.87.0",
     "marked": "15.0.12",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"

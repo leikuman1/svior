@@ -218,6 +218,8 @@ def create_server(app, *, static_dir: Path | None = None, manage_lifecycle: bool
             kwargs["dedupe_key"] = string_field(body, "dedupe_key", maximum=128)
         if "session_id" in body:
             kwargs["session_id"] = string_field(body, "session_id", maximum=100)
+        if "mode" in body and body.get("mode") is not None:
+            kwargs["mode"] = string_field(body, "mode", maximum=32)
         return wire(await facade("create_task")(**kwargs))
 
     @web.get("/api/tasks/{task_id}")
@@ -262,21 +264,6 @@ def create_server(app, *, static_dir: Path | None = None, manage_lifecycle: bool
     @web.delete("/api/identity/bindings/{channel}/{external_id}")
     async def unbind_identity(channel: str, external_id: str):
         return await app.unbind_identity(channel, external_id)
-
-    @web.post("/api/exploration/propose")
-    async def propose_exploration():
-        result = await app.propose_exploration()
-        if isinstance(result, dict) and result.get("ok") is False:
-            raise HTTPException(status_code=400, detail=redact(result.get("error", "提案未生成")))
-        return wire(result)
-
-    @web.post("/api/exploration/{proposal_id}/approve")
-    async def approve_exploration(proposal_id: str):
-        return await app.approve_exploration(proposal_id)
-
-    @web.post("/api/exploration/{proposal_id}/reject")
-    async def reject_exploration(proposal_id: str):
-        return await app.reject_exploration(proposal_id)
 
     @web.post("/api/settings")
     async def save_settings(request: Request):

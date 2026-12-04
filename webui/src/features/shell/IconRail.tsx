@@ -1,7 +1,6 @@
 import type { AppRoute, SecondaryPageId } from "../../types/api";
 import {
   ChatIcon,
-  CompassIcon,
   IdentityIcon,
   MemoryIcon,
   SettingsIcon,
@@ -21,8 +20,7 @@ interface IconRailProps {
 const SECONDARY_ITEMS: { id: SecondaryPageId; label: string; Icon: typeof MemoryIcon }[] = [
   { id: "memory", label: "记忆", Icon: MemoryIcon },
   { id: "identity", label: "身份与上下文", Icon: IdentityIcon },
-  { id: "exploration", label: "自主探索", Icon: CompassIcon },
-  { id: "governance", label: "工具与权限", Icon: ShieldIcon },
+  { id: "governance", label: "权限模式", Icon: ShieldIcon },
   { id: "settings", label: "设置", Icon: SettingsIcon },
 ];
 

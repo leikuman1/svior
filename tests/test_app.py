@@ -281,12 +281,12 @@ async def test_separate_settings_saves_preserve_previous_changes(app):
     result = await app.save_settings({"embedding": {"model": "embed-custom"}, "planner": {"model": "plan-custom"}})
     assert result["restart_required"] == ["embedding.model"]
     assert result["applied"] == ["planner"]
-    result = await app.save_settings({"exploration": {"goal": "bounded local analysis"}})
+    result = await app.save_settings({"governance": {"mode": "full_auto"}})
     assert result["restart_required"] == ["embedding.model"]
     saved = SviorConfig.load(app.config_path)
     assert saved.embedding.model == "embed-custom"
     assert saved.planner.model == "plan-custom"
-    assert saved.exploration.goal == "bounded local analysis"
+    assert saved.governance.mode == "full_auto"
     assert app.config.embedding.model != "embed-custom"
     assert app.settings_view()[0].embedding.model == "embed-custom"
     with pytest.raises(ValueError):
@@ -334,56 +334,6 @@ async def test_inherited_embedding_endpoint_change_uses_lexical_fallback(app):
     result = await app.save_settings({'llm': {'base_url': original}})
     assert not result['restart_required']
     assert not app.embedding.waiting_for_restart
-
-
-async def test_exploration_real_runtime_roles_artifact_and_budget(app):
-    app.config.exploration.enabled = True
-    app.config.exploration.goal = "Test local report generation"
-    app.config.exploration.max_tokens_per_day = 100000
-    app.config.exploration.max_tasks_per_day = 2
-    app.config.exploration.interval_seconds = 86400
-    seen_roles = []
-    proposal = {"question": "Can we write evidence?", "hypothesis": "A report can record evidence",
-                "experiment": "Write result.txt with observed evidence", "acceptance": ["report contains evidence"],
-                "expected_artifacts": ["result.txt"]}
-    async def provider(request):
-        if request.url.path.endswith("/embeddings"):
-            return httpx.Response(200, json={"data": [{"embedding": [1.0, .5]}]})
-        payload = json.loads(request.content)
-        messages = payload["messages"]
-        role = messages[0]["content"]
-        seen_roles.append(role)
-        assert "bash" not in {t["function"]["name"] for t in payload["tools"]}
-        if "USER CHARTER" in messages[-1]["content"]:
-            return completion(json.dumps(proposal))
-        if "Svior's planner" in role:
-            return completion('{"steps":["Write result.txt"],"artifacts":[]}')
-        if "Svior's reviewer" in role:
-            return completion('{"verdict":"accept","reason":"Evidence exists"}')
-        if any(m["role"] == "tool" for m in messages):
-            return completion("Created evidence report")
-        return httpx.Response(200, json={"id": "chatcmpl-exploration", "object": "chat.completion",
-            "created": 1, "model": payload["model"], "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
-            "role": "assistant", "content": None, "tool_calls": [{"id": "evidence-write", "type": "function",
-            "function": {"name": "write", "arguments": json.dumps({"path": "result.txt", "content": "observed evidence"})}}]}}],
-            "usage": {"total_tokens": 10}})
-    await install_provider(app, provider)
-    generated = await app.propose_exploration()
-    assert generated["ok"], generated
-    assert not await app.storage.list_tasks()
-    approved = await app.approve_exploration(generated["proposal"]["id"])
-    assert approved["ok"], approved
-    async def finished():
-        task = await app.storage.get_task(approved["task_id"])
-        return task.state in {TaskState.accepted, TaskState.failed, TaskState.cancelled, TaskState.takeover}
-    await wait_for(finished, 5)
-    task = await app.storage.get_task(approved["task_id"])
-    assert task.state == TaskState.accepted, task.result
-    assert (app.data_dir / "workspaces" / task.id / "result.txt").read_text("utf-8") == "observed evidence"
-    snapshot = await app.exploration.snapshot()
-    assert snapshot["proposals"][0]["tokens_used"] > 0
-    assert any("Svior's reviewer" in r for r in seen_roles)
-    assert (await app.context.snapshot())["history_turns"] == 0
 
 
 async def test_terminal_delivery_replays_after_restart_without_event(app):

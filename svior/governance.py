@@ -8,6 +8,10 @@ from dataclasses import replace
 from .config import GovernanceConfig, PolicyRule
 from .types import ChannelMessage, Decision, Event, EventKind
 
+PERMISSION_MODES = frozenset({"ask", "auto", "full_auto"})
+READ_ONLY_TOOLS = frozenset({"read", "glob", "grep", "memory_search", "check_task"})
+HIGH_RISK_TOOLS = frozenset({"bash"})
+
 
 class Governance:
     """Explicit QQ rules grant capabilities; local sessions use the default rule.
@@ -78,22 +82,37 @@ class Governance:
         if remote:
             return replace(default, allowed_tools=["read", "glob", "grep"],
                            approval_tools=[], allow_task_spawn=False,
-                           allow_exploration=False, knowledge_scopes=[])
+                           knowledge_scopes=[])
         return replace(default)
 
     def decide(self, tool_name: str, rule: PolicyRule) -> Decision:
-        """Deny beats allow/approval; every tool requires explicit allowlisting."""
+        """Deny beats allow/approval; permission mode controls approval gates.
+
+        Modes:
+        - ``ask``: read-only tools allow; all mutating/exec tools require approval.
+        - ``auto`` (default): read + routine edits/memory/task tools allow; high-risk tools (bash) require approval.
+        - ``full_auto``: all allowlisted tools run directly without approval prompts.
+        """
         if tool_name in rule.denied_tools or tool_name not in rule.allowed_tools:
             return Decision.deny
-        if tool_name in {"spawn", "spawn_task", "task_spawn"} and not rule.allow_task_spawn:
+        if tool_name in {"spawn", "spawn_task", "task_spawn", "cancel_task"} and not rule.allow_task_spawn:
             return Decision.deny
-        if tool_name in rule.approval_tools:
+        mode = getattr(self.config, "mode", "auto")
+        if mode == "full_auto":
+            return Decision.allow
+        if mode == "ask":
+            if tool_name in READ_ONLY_TOOLS and tool_name not in rule.approval_tools:
+                return Decision.allow
+            return Decision.approval
+        # Default "auto" mode: require approval for high-risk or explicitly gated tools.
+        if tool_name in HIGH_RISK_TOOLS or tool_name in rule.approval_tools:
             return Decision.approval
         return Decision.allow
 
     def reserve_auto(self, used: int) -> bool:
         policy = self.config.auto_policy
-        if self.config.auto_mode is not True or used >= policy.max_auto_per_run:
+        mode = getattr(self.config, "mode", "auto")
+        if mode == "ask" or self.config.auto_mode is not True or used >= policy.max_auto_per_run:
             return False
         current = time.monotonic()
         while self._auto_arrivals and self._auto_arrivals[0] <= current - 60:

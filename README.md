@@ -200,6 +200,7 @@ uv run svior --headless --config path/to/svior.json
 - [Phase 22 命令面板、原生分组偏好与权限规则矩阵](docs/front/phase-22-command-palette-preferences.md)
 - [Phase 23 移动端响应式打磨、无障碍与性能复核及最终验收](docs/front/phase-23-polish-responsive-release.md)
 - [Phase 24 静态 System 前缀、模型自主记忆工具与 Eval 基线](docs/backend/phase-24-cache-memory-evals.md)（[实模评测报告](docs/evals/phase-24-live-eval.md)）
+- [Phase 25 编排松绑、产品大瘦身、三档权限与 Lucide 图标升级](docs/backend/phase-25-slim-orchestration-permissions.md)
 
 </details>
 

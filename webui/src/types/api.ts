@@ -4,8 +4,9 @@ export type SecondaryPageId =
   | "memory"
   | "settings"
   | "identity"
-  | "exploration"
   | "governance";
+
+export type PermissionMode = "ask" | "auto" | "full_auto";
 
 export type AppRoute =
   | { kind: "session"; sessionId: string | null }
@@ -58,7 +59,7 @@ export interface TaskOrigin {
   channel?: string;
   chat_id?: string;
   sender_id?: string;
-  exploration_id?: string;
+  mode?: "direct" | "verified";
 }
 
 export interface TaskRecord {
@@ -118,18 +119,6 @@ export interface IdentityBinding {
   principal?: string;
 }
 
-export interface ExplorationProposal {
-  id: string;
-  status: string;
-  question?: string;
-  hypothesis?: string;
-  experiment?: string;
-  acceptance?: unknown;
-  task_id?: string;
-  error?: string;
-  proposal?: Record<string, unknown>;
-}
-
 export interface BusEventRecord {
   id?: number;
   kind: string;
@@ -154,6 +143,9 @@ export interface AppSnapshot {
     running?: boolean;
     tasks_active?: number;
     token_total?: number;
+    prompt_tokens_total?: number;
+    cached_tokens_total?: number;
+    cache_hit_ratio?: number;
     components?: Record<string, string>;
   };
   identity?: {
@@ -170,11 +162,6 @@ export interface AppSnapshot {
   embedding?: {
     state?: string;
     model?: string;
-  };
-  exploration?: {
-    enabled?: boolean;
-    proposals?: ExplorationProposal[];
-    budget?: Record<string, unknown>;
   };
   agents?: Record<string, { model?: string; max_turns?: number }>;
   tasks?: TaskRecord[];
@@ -231,14 +218,8 @@ export interface PublicConfig {
     token_configured?: boolean;
     allowed_groups?: string[];
   };
-  exploration?: {
-    enabled?: boolean;
-    goal?: string;
-    max_tasks_per_day?: number;
-    max_tokens_per_day?: number;
-    max_task_seconds?: number;
-  };
   governance?: {
+    mode?: PermissionMode;
     auto_mode?: boolean;
     auto_policy?: {
       max_auto_per_run?: number;

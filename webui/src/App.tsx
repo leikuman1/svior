@@ -48,15 +48,13 @@ import { GlobalTasksView } from "./features/secondary/GlobalTasksView";
 import { MemoryView } from "./features/secondary/MemoryView";
 import { SettingsView } from "./features/secondary/SettingsView";
 import { IdentityView } from "./features/secondary/IdentityView";
-import { ExplorationView } from "./features/secondary/ExplorationView";
 import { GovernanceView } from "./features/secondary/GovernanceView";
 
 const SECONDARY_TITLES: Record<SecondaryPageId, { title: string; subtitle: string }> = {
   memory: { title: "记忆", subtitle: "常驻偏好与语义召回管理" },
-  settings: { title: "设置", subtitle: "模型端点、上下文预算与通道配置" },
+  settings: { title: "设置", subtitle: "主模型与个人身份设定" },
   identity: { title: "身份与上下文", subtitle: "持久智能体身份与外部绑定" },
-  exploration: { title: "自主探索", subtitle: "章程预算与提案审核" },
-  governance: { title: "工具与权限", subtitle: "Auto 模式与细粒度访问策略" },
+  governance: { title: "权限模式", subtitle: "Ask / Auto / Full Auto 三档执行自主度" },
 };
 
 export function App() {
@@ -726,7 +724,7 @@ export function App() {
   let topbarSubtitle = "本地持久会话";
   if (route.kind === "tasks") {
     topbarTitle = "全部任务与审批";
-    topbarSubtitle = "所有会话、QQ 与自主探索";
+    topbarSubtitle = "本地会话与外部通道任务";
   } else if (route.kind === "secondary") {
     topbarTitle = SECONDARY_TITLES[route.pageId].title;
     topbarSubtitle = SECONDARY_TITLES[route.pageId].subtitle;
@@ -809,7 +807,7 @@ export function App() {
           splitEnabled={effectiveSplit}
           inspectorCount={inspectorCount}
           modelName={config?.llm?.model ?? ""}
-          autoMode={config?.governance?.auto_mode}
+          permissionMode={config?.governance?.mode ?? "auto"}
           themePreference={themePreference}
           resolvedTheme={resolvedTheme}
           onToggleSidebar={handleToggleSidebar}
@@ -820,6 +818,7 @@ export function App() {
           }}
           onToggleSplit={handleToggleSplit}
           onOpenPalette={() => setPaletteOpen(true)}
+          onOpenGovernance={() => navigateTo("#/page/governance")}
           onCycleTheme={cycleTheme}
         />
 
@@ -893,16 +892,6 @@ export function App() {
         {route.kind === "secondary" && route.pageId === "identity" ? (
           <IdentityView
             snapshot={snapshot}
-            onRefresh={() => void loadSnapshot()}
-            onNotice={showNotice}
-          />
-        ) : null}
-
-        {route.kind === "secondary" && route.pageId === "exploration" ? (
-          <ExplorationView
-            config={config}
-            snapshot={snapshot}
-            onSaveConfig={handleSaveConfig}
             onRefresh={() => void loadSnapshot()}
             onNotice={showNotice}
           />

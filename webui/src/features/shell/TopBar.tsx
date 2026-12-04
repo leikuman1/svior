@@ -1,3 +1,4 @@
+import type { PermissionMode } from "../../types/api";
 import type { ResolvedTheme, ThemePreference } from "../../state/useTheme";
 import {
   MoonIcon,
@@ -7,6 +8,12 @@ import {
   SplitPaneIcon,
   SunIcon,
 } from "../../components/Icons";
+
+const MODE_LABELS: Record<PermissionMode, string> = {
+  ask: "Ask",
+  auto: "Auto",
+  full_auto: "Full Auto",
+};
 
 interface TopBarProps {
   title: string;
@@ -18,13 +25,14 @@ interface TopBarProps {
   splitEnabled: boolean;
   inspectorCount: number;
   modelName: string;
-  autoMode: boolean | undefined;
+  permissionMode: PermissionMode | undefined;
   themePreference: ThemePreference;
   resolvedTheme: ResolvedTheme;
   onToggleSidebar: () => void;
   onRename: () => void;
   onToggleSplit: () => void;
   onOpenPalette: () => void;
+  onOpenGovernance: () => void;
   onCycleTheme: () => void;
 }
 
@@ -38,13 +46,14 @@ export function TopBar({
   splitEnabled,
   inspectorCount,
   modelName,
-  autoMode,
+  permissionMode,
   themePreference,
   resolvedTheme,
   onToggleSidebar,
   onRename,
   onToggleSplit,
   onOpenPalette,
+  onOpenGovernance,
   onCycleTheme,
 }: TopBarProps) {
   const themeLabel =
@@ -108,10 +117,15 @@ export function TopBar({
           </span>
         ) : null}
 
-        {typeof autoMode === "boolean" ? (
-          <span className="topbar-meta-chip" title="Auto 只读自动权限状态">
-            Auto {autoMode ? "开" : "关"}
-          </span>
+        {permissionMode ? (
+          <button
+            type="button"
+            className="topbar-meta-chip topbar-meta-btn"
+            title="点击切换权限模式"
+            onClick={onOpenGovernance}
+          >
+            权限 · {MODE_LABELS[permissionMode] ?? permissionMode}
+          </button>
         ) : null}
 
         {showSplitToggle ? (

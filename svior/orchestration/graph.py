@@ -33,6 +33,7 @@ class GraphState(TypedDict, total=False):
     """Workflow state, checkpointed after every completed node."""
 
     task_id: str
+    mode: str             # "direct" (executor -> finish) | "verified" (planner -> executor -> verify -> reviewer)
     attempt: int            # 0-based attempt index (bounded rework)
     max_rework: int
     run_id: str             # Run row for the current attempt
@@ -60,6 +61,10 @@ class WorkflowHarness(Protocol):
     async def finish_node(self, state: GraphState) -> dict: ...
 
 
+def route_start(state: GraphState) -> str:
+    return "executor" if state.get("mode") == "direct" else "planner"
+
+
 def route_after_planner(state: GraphState) -> str:
     if (state.get("planner_result") or {}).get("ok"):
         return "executor"
@@ -68,7 +73,7 @@ def route_after_planner(state: GraphState) -> str:
 
 def route_after_executor(state: GraphState) -> str:
     if (state.get("executor_result") or {}).get("ok"):
-        return "verify"
+        return "finish" if state.get("mode") == "direct" else "verify"
     return _route_failure(state)
 
 
@@ -80,13 +85,17 @@ def route_after_reviewer(state: GraphState) -> str:
     return "finish" if state.get("review_accepted") else _route_failure(state)
 
 
+def route_after_rework(state: GraphState) -> str:
+    return "executor" if state.get("mode") == "direct" else "planner"
+
+
 def _route_failure(state: GraphState) -> str:
     failures = int(state.get("attempt", 0)) + 1
     return "rework" if failures <= int(state.get("max_rework", 1)) else "finish"
 
 
 def build_graph(harness: WorkflowHarness, checkpointer: Any = None):
-    """Compile the planner/executor/verify/reviewer/rework/finish graph."""
+    """Compile the direct/verified orchestration StateGraph."""
     graph = StateGraph(GraphState)
     graph.add_node("planner", harness.planner_node)
     graph.add_node("executor", harness.executor_node)
@@ -94,7 +103,8 @@ def build_graph(harness: WorkflowHarness, checkpointer: Any = None):
     graph.add_node("reviewer", harness.reviewer_node)
     graph.add_node("rework", harness.rework_node)
     graph.add_node("finish", harness.finish_node)
-    graph.add_edge(START, "planner")
+    graph.add_conditional_edges(START, route_start,
+                                {"planner": "planner", "executor": "executor"})
     for source, router in (("planner", route_after_planner),
                            ("executor", route_after_executor),
                            ("verify", route_after_verify),
@@ -102,6 +112,7 @@ def build_graph(harness: WorkflowHarness, checkpointer: Any = None):
         graph.add_conditional_edges(source, router,
             {"executor": "executor", "verify": "verify", "reviewer": "reviewer",
              "rework": "rework", "finish": "finish"})
-    graph.add_edge("rework", "planner")
+    graph.add_conditional_edges("rework", route_after_rework,
+                                {"planner": "planner", "executor": "executor"})
     graph.add_edge("finish", END)
     return graph.compile(checkpointer=checkpointer)

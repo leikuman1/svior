@@ -5,7 +5,6 @@ const SECONDARY_PAGES = new Set<SecondaryPageId>([
   "memory",
   "settings",
   "identity",
-  "exploration",
   "governance",
 ]);
 

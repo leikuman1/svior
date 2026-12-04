@@ -27,11 +27,12 @@ from .approvals import ApprovalManager
 from .llm import LLMClient, ProviderError
 from .memory_tools import MEMORY_TOOLS, MemoryToolRunner, memory_tool_specs
 from .middleware import RuntimeMiddleware
+from .task_tools import TASK_TOOLS, TaskToolRunner, task_tool_specs
 from .tools import ToolRunner, tool_specs
 
 WORKSPACE_TOOLS = {"read", "glob", "grep", "write", "edit", "bash"}
-ALL_TOOLS = WORKSPACE_TOOLS | set(MEMORY_TOOLS)
-READ_TOOLS = {"read", "glob", "grep", "memory_search"}
+ALL_TOOLS = WORKSPACE_TOOLS | set(MEMORY_TOOLS) | set(TASK_TOOLS)
+READ_TOOLS = {"read", "glob", "grep", "memory_search", "check_task"}
 
 
 class StreamDeltaCallback(AsyncCallbackHandler):
@@ -73,13 +74,14 @@ class StreamDeltaCallback(AsyncCallbackHandler):
 
 class RuntimeEngine:
     def __init__(self, config: SviorConfig, bus: EventBus, storage: Storage,
-                 memory=None, governance=None, context=None):
+                 memory=None, governance=None, context=None, orchestrator=None):
         self.config = config
         self.bus = bus
         self.storage = storage
         self.memory = memory
         self.governance = governance
         self.context = context
+        self.orchestrator = orchestrator
         self.approvals = ApprovalManager()
         self.clients = {role: LLMClient(self._role_config(role))
                         for role in ("planner", "executor", "reviewer")}
@@ -133,7 +135,7 @@ class RuntimeEngine:
                   token_budget: int | None = None, run_id: str | None = None,
                   context_scope: str | None = None, auto_local: bool = False,
                   rules_revision: int | None = None, stream_output: bool = False,
-                  request_id: str | None = None) -> dict:
+                  request_id: str | None = None, task_origin: dict | None = None) -> dict:
         usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
                  "cached_tokens": 0, "cache_creation_tokens": 0, "cache_hit_ratio": 0.0,
                  "calls": 0, "estimated": False, "budget_tokens": 0}
@@ -186,6 +188,8 @@ class RuntimeEngine:
             allowed = (set(active_rule.allowed_tools) & ALL_TOOLS) - set(active_rule.denied_tools)
             if self.memory is None or not active_rule.memory_layers:
                 allowed -= set(MEMORY_TOOLS)
+            if self.orchestrator is None or task_id is not None or not active_rule.allow_task_spawn:
+                allowed -= set(TASK_TOOLS)
             if role != "executor":
                 allowed &= READ_TOOLS
             runner = ToolRunner(workspace or self.config.resolve_data_dir() / "workspaces")
@@ -277,6 +281,24 @@ class RuntimeEngine:
                             return json.dumps({"ok": True, "output": output}, ensure_ascii=False)
                         return execute
                     tools.append(StructuredTool.from_function(coroutine=mem_adapter(name),
+                        name=name, description=function["description"],
+                        args_schema=function["parameters"], infer_schema=False))
+            if self.orchestrator is not None and (allowed & set(TASK_TOOLS)):
+                task_runner = TaskToolRunner(
+                    self.orchestrator,
+                    self.storage,
+                    session_id=session_id,
+                    origin=task_origin,
+                )
+                for spec in task_tool_specs(allowed & set(TASK_TOOLS)):
+                    function = spec["function"]
+                    name = function["name"]
+                    def task_adapter(tool_name):
+                        async def execute(**args):
+                            output = await task_runner.execute(tool_name, args)
+                            return json.dumps({"ok": True, "output": output}, ensure_ascii=False)
+                        return execute
+                    tools.append(StructuredTool.from_function(coroutine=task_adapter(name),
                         name=name, description=function["description"],
                         args_schema=function["parameters"], infer_schema=False))
             model = client.model(configured_model, streaming=True) if stream_output else client.model(configured_model)

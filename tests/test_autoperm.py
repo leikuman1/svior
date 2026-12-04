@@ -23,7 +23,7 @@ async def test_auto_is_local_bounded_and_audited(tmp_path):
     (tmp_path / "report.txt").write_text("sample", encoding="utf-8")
     (tmp_path / "nested").mkdir()
     (tmp_path / "nested" / "inside.txt").touch()
-    governance = Governance(GovernanceConfig())
+    governance = Governance(GovernanceConfig(mode="ask", auto_mode=False))
     approvals = ApprovalManager()
     events = []
 
@@ -48,6 +48,7 @@ async def test_auto_is_local_bounded_and_audited(tmp_path):
         return result
 
     assert (await invoke(guard())).status == "error"
+    governance.config.mode = "auto"
     governance.config.auto_mode = True
     governance.config.auto_policy.max_auto_per_run = 1
     governance.config.auto_policy.max_auto_per_minute = 2

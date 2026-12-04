@@ -217,7 +217,12 @@ class RuntimeMiddleware(AgentMiddleware):
                 if automatic:
                     output, ok = f"exit_code=0\n{output}", True
                 else:
-                    if name == "bash" or decision == Decision.approval or name in self.rule.approval_tools:
+                    needs_approval = (
+                        decision == Decision.approval
+                        if self.governance is not None
+                        else (name == "bash" or name in self.rule.approval_tools)
+                    )
+                    if needs_approval:
                         approval = ApprovalRequest(session_id=self.session_id, task_id=self.task_id,
                             run_id=self.run_id, summary=f"Allow {name} in workspace {self.runner.root}?",
                             detail=self.redact(json.dumps(args, ensure_ascii=False)))

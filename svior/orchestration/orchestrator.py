@@ -244,19 +244,27 @@ class Orchestrator:
                      acceptance: Optional[list[str]] = None,
                      origin: Optional[dict] = None, session_id: str = "local",
                      workspace: Optional[str] = None,
-                     dedupe_key: Optional[str] = None) -> Task:
+                     dedupe_key: Optional[str] = None,
+                     mode: Optional[str] = None) -> Task:
         goal = (goal or "").strip()
         if not goal:
             raise ValueError("goal must be a non-empty string")
+        if mode is not None and mode not in {"direct", "verified"}:
+            raise ValueError("task mode must be 'direct' or 'verified'")
         key = (dedupe_key or "").strip() or None
         if key:
             existing = await self.storage.get_task_by_dedupe_key(key)
             if existing is not None:
                 return existing
+        task_origin = dict(origin or {})
+        if mode is not None:
+            task_origin["mode"] = mode
+        elif "mode" in task_origin and task_origin["mode"] not in {"direct", "verified"}:
+            raise ValueError("task mode must be 'direct' or 'verified'")
         task = Task(title=(title or goal[:60]).strip(), goal=goal,
                     acceptance=[a for a in (acceptance or [])
                                 if isinstance(a, str) and a.strip()],
-                    origin=dict(origin or {}), session_id=session_id,
+                    origin=task_origin, session_id=session_id,
                     max_rework=self.max_rework, dedupe_key=key)
         ws = Path(workspace) if workspace else self.workspace_root / task.id
         await asyncio.to_thread(ws.mkdir, parents=True, exist_ok=True)
@@ -293,11 +301,17 @@ class Orchestrator:
     async def takeover(self, task_id: str) -> bool:
         return await self._interrupt(task_id, TaskState.takeover, "human takeover")
 
+    @staticmethod
+    def _task_mode(task: Task) -> str:
+        origin = task.origin if isinstance(task.origin, dict) else {}
+        return "direct" if origin.get("mode") == "direct" else "verified"
+
     async def task_details(self, task_id: str) -> dict:
         """Persisted role outputs, plans, usage and evidence, also after restart."""
         task = await self.storage.get_task(task_id)
         if task is None:
             return {}
+        mode = self._task_mode(task)
         records = await self._load_records(task_id) or {}
         stages = sorted(records.get("stages", {}).values(),
                         key=lambda s: (s.get("attempt", 0), s.get("generation", 0)))
@@ -308,11 +322,11 @@ class Orchestrator:
         elif task.state in TERMINAL_STATES:
             phase, status = "finish", "terminal"
         else:
-            phase = stages[-1]["role"] if stages else "planner"
+            phase = stages[-1]["role"] if stages else ("executor" if mode == "direct" else "planner")
             status = "pending"
         return {"task": asdict(task), "runs": [asdict(r) for r in
                 await self.storage.list_runs(task_id)],
-                "stages": stages, "phase": phase, "status": status,
+                "stages": stages, "phase": phase, "status": status, "mode": mode,
                 "generation": records.get("seq", 0),
                 "attempt": records.get("attempt", task.attempts),
                 "workspace": task.workspace,
@@ -392,8 +406,8 @@ class Orchestrator:
             # their durable records without re-invoking any role.
             payload = None
         else:
-            payload = {"task_id": task_id, "attempt": task.attempts,
-                       "max_rework": task.max_rework}
+            payload = {"task_id": task_id, "mode": self._task_mode(task),
+                       "attempt": task.attempts, "max_rework": task.max_rework}
         try:
             await self._stream_graph(task_id, payload, config)
         finally:
@@ -626,14 +640,28 @@ class Orchestrator:
     async def finish_node(self, state: GraphState) -> dict:
         task = await self._live_task(state["task_id"])
         records = await self._load_records(state["task_id"]) or {}
-        if state.get("review_accepted"):
+        mode = state.get("mode") or self._task_mode(task)
+        execution = state.get("executor_result") or {}
+        if mode == "direct" and execution.get("ok"):
+            outcome = {"state": TaskState.accepted.value,
+                       "reason": "completed in direct mode",
+                       "run_state": RunState.done.value,
+                       "result": {
+                           "accepted": True,
+                           "mode": "direct",
+                           "output": str(execution.get("output", ""))[:_SUMMARY_CHARS],
+                           "artifacts": list(execution.get("artifacts") or []),
+                           "usage": self._usage(state),
+                           "workspace": task.workspace,
+                           "retention": records.get("retention", {})}}
+        elif state.get("review_accepted"):
             verdict = state.get("verdict") or {}
-            execution = state.get("executor_result") or {}
             outcome = {"state": TaskState.accepted.value,
                        "reason": "verified: reviewer accepted, artifacts fresh",
                        "run_state": RunState.done.value,
                        "result": {
                            "accepted": True,
+                           "mode": "verified",
                            "output": str(execution.get("output", ""))[:_SUMMARY_CHARS],
                            "verdict_reason": verdict.get("reason", ""),
                            "reviewer": verdict,
@@ -650,6 +678,7 @@ class Orchestrator:
                        "run_state": failure.get("run_state", RunState.error.value),
                        "attempts": failures,
                        "result": {"accepted": False,
+                                  "mode": mode,
                                   "error": str(failure.get("reason", "task failed")),
                                   "output": "", "attempts": failures}}
         return {"outcome": outcome}
@@ -1044,9 +1073,15 @@ class Orchestrator:
 
     def _executor_text(self, task: Task, plan: dict) -> str:
         acc = "\n".join(f"- {a}" for a in task.acceptance) or "- (none specified)"
+        steps = plan.get("steps") if isinstance(plan, dict) else None
+        if not steps:
+            return (
+                "Complete the goal directly in the given workspace and report your concrete results.\n\n"
+                f"GOAL:\n{task.goal}\n\nACCEPTANCE CRITERIA:\n{acc}"
+            )
         return ("You are the executor. Complete the goal in the given workspace.\n\n"
                 f"GOAL:\n{task.goal}\n\nACCEPTANCE CRITERIA:\n{acc}\n\n"
-                f"PLAN:\n{json.dumps(plan.get('steps'), ensure_ascii=False)}\n\n"
+                f"PLAN:\n{json.dumps(steps, ensure_ascii=False)}\n\n"
                 "Produce every artifact listed in the plan inside the workspace "
                 "and report their relative paths.")
 

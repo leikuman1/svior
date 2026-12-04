@@ -10,7 +10,7 @@ import { ApprovalCard } from "../workspace/ApprovalCard";
 import { TaskCard } from "../workspace/TaskCard";
 
 type StatusFilter = "all" | "active" | "completed" | "failed";
-type SourceFilter = "all" | "local" | "qq" | "exploration";
+type SourceFilter = "all" | "local" | "qq";
 
 interface GlobalTasksViewProps {
   approvals: ApprovalRecord[];
@@ -28,10 +28,7 @@ interface GlobalTasksViewProps {
   onLoadMore: () => void;
 }
 
-function classifySource(task: TaskRecord): "local" | "qq" | "exploration" {
-  if (task.origin?.exploration_id) {
-    return "exploration";
-  }
+function classifySource(task: TaskRecord): "local" | "qq" {
   if (task.origin?.channel === "qq" || String(task.session_id ?? "").startsWith("qq:")) {
     return "qq";
   }
@@ -107,7 +104,7 @@ export function GlobalTasksView({
       <div className="secondary-container">
         <div className="page-intro">
           <h2>全部任务与审批</h2>
-          <p>汇集来自本地会话、QQ 通道与自主探索的所有后台任务和待审请求。</p>
+          <p>汇集来自本地会话与外部通道的所有后台任务和待审请求。</p>
         </div>
 
         <div className="metric-strip" aria-label="任务状态统计">
@@ -184,8 +181,7 @@ export function GlobalTasksView({
             >
               <option value="all">全部来源</option>
               <option value="local">本地会话</option>
-              <option value="qq">QQ 通道</option>
-              <option value="exploration">自主探索</option>
+              <option value="qq">外部通道</option>
             </select>
 
             <input

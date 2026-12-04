@@ -2,8 +2,6 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import type { PublicConfig } from "../../types/api";
 import { Badge } from "../../components/Badge";
 
-type SettingsSection = "all" | "models" | "context" | "embedding" | "napcat";
-
 interface SettingsViewProps {
   config: PublicConfig | null;
   onSaveConfig: (revision: number, patch: Record<string, unknown>) => Promise<void>;
@@ -54,16 +52,9 @@ function SecretField({
 }
 
 export function SettingsView({ config, onSaveConfig }: SettingsViewProps) {
-  const [section, setSection] = useState<SettingsSection>("all");
-
   const [llmBaseUrl, setLlmBaseUrl] = useState("");
   const [llmModel, setLlmModel] = useState("");
   const [llmKey, setLlmKey] = useState<SecretFieldState>(EMPTY_SECRET);
-
-  const [embedEnabled, setEmbedEnabled] = useState(false);
-  const [embedBaseUrl, setEmbedBaseUrl] = useState("");
-  const [embedModel, setEmbedModel] = useState("");
-  const [embedKey, setEmbedKey] = useState<SecretFieldState>(EMPTY_SECRET);
 
   const [agentName, setAgentName] = useState("");
   const [persona, setPersona] = useState("");
@@ -72,14 +63,10 @@ export function SettingsView({ config, onSaveConfig }: SettingsViewProps) {
   const [residentChars, setResidentChars] = useState(4000);
   const [recallChars, setRecallChars] = useState(6000);
 
-  const [plannerModel, setPlannerModel] = useState("");
-  const [executorModel, setExecutorModel] = useState("");
-  const [reviewerModel, setReviewerModel] = useState("");
-
-  const [napEnabled, setNapEnabled] = useState(false);
-  const [napWsUrl, setNapWsUrl] = useState("");
-  const [napToken, setNapToken] = useState<SecretFieldState>(EMPTY_SECRET);
-  const [napGroups, setNapGroups] = useState("");
+  const [embedEnabled, setEmbedEnabled] = useState(false);
+  const [embedBaseUrl, setEmbedBaseUrl] = useState("");
+  const [embedModel, setEmbedModel] = useState("");
+  const [embedKey, setEmbedKey] = useState<SecretFieldState>(EMPTY_SECRET);
 
   const [saving, setSaving] = useState(false);
 
@@ -88,11 +75,6 @@ export function SettingsView({ config, onSaveConfig }: SettingsViewProps) {
     setLlmModel(source.llm?.model ?? "");
     setLlmKey(EMPTY_SECRET);
 
-    setEmbedEnabled(Boolean(source.embedding?.enabled));
-    setEmbedBaseUrl(source.embedding?.base_url ?? "");
-    setEmbedModel(source.embedding?.model ?? "");
-    setEmbedKey(EMPTY_SECRET);
-
     setAgentName(source.identity?.name ?? "");
     setPersona(source.identity?.persona ?? "");
     setRecentTurns(source.context?.recent_turns ?? 12);
@@ -100,14 +82,10 @@ export function SettingsView({ config, onSaveConfig }: SettingsViewProps) {
     setResidentChars(source.context?.resident_chars ?? 4000);
     setRecallChars(source.context?.recall_chars ?? 6000);
 
-    setPlannerModel(source.planner?.model ?? "");
-    setExecutorModel(source.executor?.model ?? "");
-    setReviewerModel(source.reviewer?.model ?? "");
-
-    setNapEnabled(Boolean(source.napcat?.enabled));
-    setNapWsUrl(source.napcat?.ws_url ?? "");
-    setNapToken(EMPTY_SECRET);
-    setNapGroups((source.napcat?.allowed_groups ?? []).join(","));
+    setEmbedEnabled(Boolean(source.embedding?.enabled));
+    setEmbedBaseUrl(source.embedding?.base_url ?? "");
+    setEmbedModel(source.embedding?.model ?? "");
+    setEmbedKey(EMPTY_SECRET);
   }, []);
 
   useEffect(() => {
@@ -120,54 +98,38 @@ export function SettingsView({ config, onSaveConfig }: SettingsViewProps) {
     if (!config) {
       return false;
     }
-    const savedGroups = (config.napcat?.allowed_groups ?? []).join(",");
     return (
       llmBaseUrl !== (config.llm?.base_url ?? "") ||
       llmModel !== (config.llm?.model ?? "") ||
       Boolean(llmKey.value) ||
       llmKey.clear ||
-      embedEnabled !== Boolean(config.embedding?.enabled) ||
-      embedBaseUrl !== (config.embedding?.base_url ?? "") ||
-      embedModel !== (config.embedding?.model ?? "") ||
-      Boolean(embedKey.value) ||
-      embedKey.clear ||
       agentName !== (config.identity?.name ?? "") ||
       persona !== (config.identity?.persona ?? "") ||
       recentTurns !== (config.context?.recent_turns ?? 12) ||
       historyChars !== (config.context?.history_chars ?? 12000) ||
       residentChars !== (config.context?.resident_chars ?? 4000) ||
       recallChars !== (config.context?.recall_chars ?? 6000) ||
-      plannerModel !== (config.planner?.model ?? "") ||
-      executorModel !== (config.executor?.model ?? "") ||
-      reviewerModel !== (config.reviewer?.model ?? "") ||
-      napEnabled !== Boolean(config.napcat?.enabled) ||
-      napWsUrl !== (config.napcat?.ws_url ?? "") ||
-      Boolean(napToken.value) ||
-      napToken.clear ||
-      napGroups !== savedGroups
+      embedEnabled !== Boolean(config.embedding?.enabled) ||
+      embedBaseUrl !== (config.embedding?.base_url ?? "") ||
+      embedModel !== (config.embedding?.model ?? "") ||
+      Boolean(embedKey.value) ||
+      embedKey.clear
     );
   }, [
     config,
     llmBaseUrl,
     llmModel,
     llmKey,
-    embedEnabled,
-    embedBaseUrl,
-    embedModel,
-    embedKey,
     agentName,
     persona,
     recentTurns,
     historyChars,
     residentChars,
     recallChars,
-    plannerModel,
-    executorModel,
-    reviewerModel,
-    napEnabled,
-    napWsUrl,
-    napToken,
-    napGroups,
+    embedEnabled,
+    embedBaseUrl,
+    embedModel,
+    embedKey,
   ]);
 
   if (!config) {
@@ -203,15 +165,6 @@ export function SettingsView({ config, onSaveConfig }: SettingsViewProps) {
         embedPatch.api_key = embedKey.clear ? "" : embedKey.value;
       }
 
-      const napPatch: Record<string, unknown> = {
-        enabled: napEnabled,
-        ws_url: napWsUrl.trim(),
-        allowed_groups: napGroups.split(/[,，\s]+/).filter(Boolean),
-      };
-      if (napToken.clear || napToken.value) {
-        napPatch.token = napToken.clear ? "" : napToken.value;
-      }
-
       await onSaveConfig(config._revision, {
         llm: llmPatch,
         embedding: embedPatch,
@@ -222,10 +175,6 @@ export function SettingsView({ config, onSaveConfig }: SettingsViewProps) {
           resident_chars: Number(residentChars),
           recall_chars: Number(recallChars),
         },
-        planner: { model: plannerModel.trim() },
-        executor: { model: executorModel.trim() },
-        reviewer: { model: reviewerModel.trim() },
-        napcat: napPatch,
       });
     } finally {
       setSaving(false);
@@ -233,43 +182,13 @@ export function SettingsView({ config, onSaveConfig }: SettingsViewProps) {
   }
 
   const restartRequired = config._effective?.restart_required ?? [];
-  const showSection = (target: Exclude<SettingsSection, "all">) =>
-    section === "all" || section === target;
 
   return (
     <div className="secondary-scroll">
       <div className="secondary-container">
         <div className="page-intro">
           <h2>设置</h2>
-          <p>按模块管理模型端点、上下文预算、向量检索与 QQ 通道；常规字段保存后立即生效。</p>
-        </div>
-
-        <div className="filter-toolbar" style={{ justifyContent: "space-between" }}>
-          <div className="segmented-control" role="tablist" aria-label="设置分组">
-            {([
-              ["all", "全部"],
-              ["models", "模型与角色"],
-              ["context", "身份与上下文"],
-              ["embedding", "向量检索"],
-              ["napcat", "QQ 通道"],
-            ] as const).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                role="tab"
-                className="segmented-btn"
-                aria-selected={section === key}
-                aria-pressed={section === key}
-                onClick={() => setSection(key)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
-          <span className="muted-text" style={{ fontFamily: "var(--font-mono)", fontSize: 11.5 }}>
-            rev #{config._revision}
-          </span>
+          <p>精简为核心模型与个人身份设定；常规改动保存后即时生效。</p>
         </div>
 
         {restartRequired.length > 0 ? (
@@ -278,229 +197,148 @@ export function SettingsView({ config, onSaveConfig }: SettingsViewProps) {
           </div>
         ) : null}
 
-        {showSection("models") ? (
-          <>
-            <section className="pref-group">
-              <div className="pref-group-header">
-                <h3>主模型（OpenAI 兼容接口）</h3>
-                <Badge label="即时生效" variant="ok" />
-              </div>
-              <div className="pref-grid">
-                <label className="field">
-                  <span className="field-label">接口地址（不含 /chat/completions）</span>
-                  <input
-                    className="input"
-                    value={llmBaseUrl}
-                    onChange={(event) => setLlmBaseUrl(event.target.value)}
-                  />
-                </label>
-                <label className="field">
-                  <span className="field-label">模型</span>
-                  <input
-                    id="settings-model"
-                    className="input"
-                    value={llmModel}
-                    onChange={(event) => setLlmModel(event.target.value)}
-                  />
-                </label>
-              </div>
-              <SecretField
-                label="API Key"
-                configured={Boolean(config.llm?.api_key_configured)}
-                state={llmKey}
-                onChange={setLlmKey}
-              />
-            </section>
-
-            <section className="pref-group">
-              <div className="pref-group-header">
-                <h3>协作智能体模型</h3>
-                <Badge label="即时生效" variant="ok" />
-              </div>
-              <div className="pref-grid">
-                <label className="field">
-                  <span className="field-label">规划者 planner</span>
-                  <input
-                    className="input"
-                    placeholder="留空继承主模型"
-                    value={plannerModel}
-                    onChange={(event) => setPlannerModel(event.target.value)}
-                  />
-                </label>
-                <label className="field">
-                  <span className="field-label">执行者 executor</span>
-                  <input
-                    className="input"
-                    placeholder="留空继承主模型"
-                    value={executorModel}
-                    onChange={(event) => setExecutorModel(event.target.value)}
-                  />
-                </label>
-                <label className="field">
-                  <span className="field-label">验收者 reviewer</span>
-                  <input
-                    className="input"
-                    placeholder="留空继承主模型"
-                    value={reviewerModel}
-                    onChange={(event) => setReviewerModel(event.target.value)}
-                  />
-                </label>
-              </div>
-            </section>
-          </>
-        ) : null}
-
-        {showSection("context") ? (
-          <section className="pref-group">
-            <div className="pref-group-header">
-              <h3>身份与上下文预算</h3>
-              <Badge label="即时生效" variant="ok" />
-            </div>
+        <section className="pref-group">
+          <div className="pref-group-header">
+            <h3>主模型（OpenAI 兼容接口）</h3>
+            <Badge label="即时生效" variant="ok" />
+          </div>
+          <div className="pref-grid">
             <label className="field">
-              <span className="field-label">智能体名称</span>
+              <span className="field-label">接口地址（不含 /chat/completions）</span>
               <input
                 className="input"
-                value={agentName}
-                onChange={(event) => setAgentName(event.target.value)}
+                value={llmBaseUrl}
+                onChange={(event) => setLlmBaseUrl(event.target.value)}
               />
             </label>
             <label className="field">
-              <span className="field-label">角色设定</span>
-              <textarea
-                className="textarea"
-                value={persona}
-                onChange={(event) => setPersona(event.target.value)}
+              <span className="field-label">模型名称</span>
+              <input
+                id="settings-model"
+                className="input"
+                value={llmModel}
+                onChange={(event) => setLlmModel(event.target.value)}
               />
             </label>
-            <div className="pref-grid">
-              <label className="field">
-                <span className="field-label">最近对话轮数</span>
-                <input
-                  type="number"
-                  min={0}
-                  className="input"
-                  value={recentTurns}
-                  onChange={(event) => setRecentTurns(Number(event.target.value))}
-                />
-              </label>
-              <label className="field">
-                <span className="field-label">历史字符预算</span>
-                <input
-                  type="number"
-                  min={0}
-                  className="input"
-                  value={historyChars}
-                  onChange={(event) => setHistoryChars(Number(event.target.value))}
-                />
-              </label>
-              <label className="field">
-                <span className="field-label">常驻偏好字符预算</span>
-                <input
-                  type="number"
-                  min={0}
-                  className="input"
-                  value={residentChars}
-                  onChange={(event) => setResidentChars(Number(event.target.value))}
-                />
-              </label>
-              <label className="field">
-                <span className="field-label">召回字符预算</span>
-                <input
-                  type="number"
-                  min={0}
-                  className="input"
-                  value={recallChars}
-                  onChange={(event) => setRecallChars(Number(event.target.value))}
-                />
-              </label>
-            </div>
-          </section>
-        ) : null}
+          </div>
+          <SecretField
+            label="API Key"
+            configured={Boolean(config.llm?.api_key_configured)}
+            state={llmKey}
+            onChange={setLlmKey}
+          />
+        </section>
 
-        {showSection("embedding") ? (
-          <section className="pref-group">
-            <div className="pref-group-header">
-              <h3>向量检索</h3>
-              <Badge label="需重启生效" variant="warn" />
-            </div>
+        <section className="pref-group">
+          <div className="pref-group-header">
+            <h3>身份与上下文预算</h3>
+            <Badge label="即时生效" variant="ok" />
+          </div>
+          <label className="field">
+            <span className="field-label">智能体名称</span>
+            <input
+              className="input"
+              value={agentName}
+              onChange={(event) => setAgentName(event.target.value)}
+            />
+          </label>
+          <label className="field">
+            <span className="field-label">角色设定</span>
+            <textarea
+              className="textarea"
+              value={persona}
+              onChange={(event) => setPersona(event.target.value)}
+            />
+          </label>
+          <div className="pref-grid">
+            <label className="field">
+              <span className="field-label">最近对话轮数</span>
+              <input
+                type="number"
+                min={0}
+                className="input"
+                value={recentTurns}
+                onChange={(event) => setRecentTurns(Number(event.target.value))}
+              />
+            </label>
+            <label className="field">
+              <span className="field-label">历史字符预算</span>
+              <input
+                type="number"
+                min={0}
+                className="input"
+                value={historyChars}
+                onChange={(event) => setHistoryChars(Number(event.target.value))}
+              />
+            </label>
+            <label className="field">
+              <span className="field-label">常驻偏好字符预算</span>
+              <input
+                type="number"
+                min={0}
+                className="input"
+                value={residentChars}
+                onChange={(event) => setResidentChars(Number(event.target.value))}
+              />
+            </label>
+            <label className="field">
+              <span className="field-label">记忆检索字符预算</span>
+              <input
+                type="number"
+                min={0}
+                className="input"
+                value={recallChars}
+                onChange={(event) => setRecallChars(Number(event.target.value))}
+              />
+            </label>
+          </div>
+        </section>
+
+        <details className="pref-group">
+          <summary className="pref-group-summary">
+            <span>高级选项（可选向量检索）</span>
+            <Badge label={embedEnabled ? "已开启" : "默认关闭"} variant="default" />
+          </summary>
+          <div style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 12 }}>
             <label className="checkbox-row">
               <input
                 type="checkbox"
                 checked={embedEnabled}
                 onChange={(event) => setEmbedEnabled(event.target.checked)}
               />
-              <span>启用向量检索</span>
+              <span>启用外部 Embedding 向量检索（关闭时使用本地 SQLite FTS5，需重启生效）</span>
             </label>
-            <div className="pref-grid">
-              <label className="field">
-                <span className="field-label">API 地址</span>
-                <input
-                  className="input"
-                  placeholder="留空继承主模型地址"
-                  value={embedBaseUrl}
-                  onChange={(event) => setEmbedBaseUrl(event.target.value)}
+            {embedEnabled ? (
+              <>
+                <div className="pref-grid">
+                  <label className="field">
+                    <span className="field-label">Embedding API 地址</span>
+                    <input
+                      className="input"
+                      placeholder="留空继承主模型地址"
+                      value={embedBaseUrl}
+                      onChange={(event) => setEmbedBaseUrl(event.target.value)}
+                    />
+                  </label>
+                  <label className="field">
+                    <span className="field-label">向量模型</span>
+                    <input
+                      className="input"
+                      value={embedModel}
+                      onChange={(event) => setEmbedModel(event.target.value)}
+                    />
+                  </label>
+                </div>
+                <SecretField
+                  label="向量检索 API Key"
+                  configured={Boolean(config.embedding?.api_key_configured)}
+                  state={embedKey}
+                  onChange={setEmbedKey}
                 />
-              </label>
-              <label className="field">
-                <span className="field-label">向量模型</span>
-                <input
-                  className="input"
-                  value={embedModel}
-                  onChange={(event) => setEmbedModel(event.target.value)}
-                />
-              </label>
-            </div>
-            <SecretField
-              label="向量检索 API Key"
-              configured={Boolean(config.embedding?.api_key_configured)}
-              state={embedKey}
-              onChange={setEmbedKey}
-            />
-          </section>
-        ) : null}
-
-        {showSection("napcat") ? (
-          <section className="pref-group">
-            <div className="pref-group-header">
-              <h3>QQ（NapCat / OneBot 11）</h3>
-              <Badge label="连接变更需重启" variant="warn" />
-            </div>
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={napEnabled}
-                onChange={(event) => setNapEnabled(event.target.checked)}
-              />
-              <span>启用 QQ 通道</span>
-            </label>
-            <div className="pref-grid">
-              <label className="field">
-                <span className="field-label">WebSocket 地址</span>
-                <input
-                  className="input"
-                  placeholder="ws://127.0.0.1:3001"
-                  value={napWsUrl}
-                  onChange={(event) => setNapWsUrl(event.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span className="field-label">允许的群号（逗号分隔）</span>
-                <input
-                  className="input"
-                  placeholder="留空不响应任何群聊"
-                  value={napGroups}
-                  onChange={(event) => setNapGroups(event.target.value)}
-                />
-              </label>
-            </div>
-            <SecretField
-              label="Token"
-              configured={Boolean(config.napcat?.token_configured)}
-              state={napToken}
-              onChange={setNapToken}
-            />
-          </section>
-        ) : null}
+              </>
+            ) : null}
+          </div>
+        </details>
 
         <div className="sticky-save-bar">
           <div className="action-row">
@@ -508,7 +346,7 @@ export function SettingsView({ config, onSaveConfig }: SettingsViewProps) {
               <Badge label="有未保存的更改" variant="warn" />
             ) : (
               <span className="muted-text" style={{ fontSize: 12.5 }}>
-                所有设置已与本机配置同步
+                已同步 · rev #{config._revision}
               </span>
             )}
           </div>
