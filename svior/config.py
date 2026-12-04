@@ -28,6 +28,7 @@ class LLMConfig:
     max_turns: int = 24                # agent loop bound
     temperature: float = 0.3
     max_context_chars: int = 48_000
+    stream_usage: bool = True          # request stream_options.include_usage for cache metrics
 
     def resolve_key(self) -> str:
         if self.api_key:
@@ -56,7 +57,8 @@ class ContextConfig:
     history_chars: int = 12000
     resident_chars: int = 4000
     recall_chars: int = 6000
-    consolidate: bool = True
+    consolidate: bool = False          # legacy regex extraction disabled; model manages memory via tools
+    auto_recall: bool = False          # optional per-turn recall appended to user message (never system)
 
 
 @dataclass
@@ -107,6 +109,7 @@ class PolicyRule:
     match: str = "default"
     allowed_tools: list[str] = field(default_factory=lambda: [
         "read", "glob", "grep", "write", "edit", "bash",
+        "memory_search", "memory_save", "memory_revoke",
     ])
     denied_tools: list[str] = field(default_factory=list)
     approval_tools: list[str] = field(default_factory=lambda: ["bash"])

@@ -32,8 +32,27 @@ register_harness_profile("svior", HarnessProfile(
     general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False)))
 
 
+def _normalize_provider_usage(raw_usage: dict | None) -> dict | None:
+    """Normalize DeepSeek/Anthropic cache fields into OpenAI prompt_tokens_details."""
+    if not isinstance(raw_usage, dict):
+        return raw_usage
+    cached = raw_usage.get("prompt_cache_hit_tokens")
+    if cached is None:
+        cached = raw_usage.get("cache_read_input_tokens")
+    details = raw_usage.get("prompt_tokens_details")
+    if cached is not None and not (isinstance(details, dict) and details.get("cached_tokens") is not None):
+        normalized = dict(raw_usage)
+        merged_details = dict(details) if isinstance(details, dict) else {}
+        merged_details["cached_tokens"] = cached
+        normalized["prompt_tokens_details"] = merged_details
+        return normalized
+    return raw_usage
+
+
 def _build_chunk_from_json_completion(model: ChatOpenAI, raw_json: dict) -> ChatGenerationChunk:
     """Convert a non-streaming OpenAI JSON payload into a single ChatGenerationChunk."""
+    if isinstance(raw_json, dict) and isinstance(raw_json.get("usage"), dict):
+        raw_json = {**raw_json, "usage": _normalize_provider_usage(raw_json["usage"])}
     chat_result = model._create_chat_result(raw_json)
     generation = chat_result.generations[0]
     message = generation.message
@@ -81,8 +100,20 @@ class SviorChatOpenAI(ChatOpenAI):
         try:
             raw_response = await self.async_client.with_raw_response.create(**payload)
         except openai.BadRequestError as exc:
-            _handle_openai_bad_request(exc)
-            raise
+            # Some OpenAI-compatible gateways reject stream_options; retry once without it.
+            if use_stream_usage and "stream_options" in payload:
+                fallback_payload = {k: v for k, v in payload.items() if k != "stream_options"}
+                try:
+                    raw_response = await self.async_client.with_raw_response.create(**fallback_payload)
+                except openai.BadRequestError as retry_exc:
+                    _handle_openai_bad_request(retry_exc)
+                    raise
+                except openai.APIError as retry_exc:
+                    _handle_openai_api_error(retry_exc)
+                    raise
+            else:
+                _handle_openai_bad_request(exc)
+                raise
         except openai.APIError as exc:
             _handle_openai_api_error(exc)
             raise
@@ -108,6 +139,8 @@ class SviorChatOpenAI(ChatOpenAI):
                 ):
                     if not isinstance(chunk, dict):
                         chunk = chunk.model_dump()
+                    if isinstance(chunk.get("usage"), dict):
+                        chunk = {**chunk, "usage": _normalize_provider_usage(chunk["usage"])}
                     generation_chunk = self._convert_chunk_to_generation_chunk(
                         chunk,
                         default_chunk_class,
@@ -181,17 +214,63 @@ def estimate_tokens(value) -> int:
     return max(1, non_ascii + math.ceil((len(text) - non_ascii) / 4))
 
 
+def _nonneg_int(value) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return max(0, int(value))
+
+
+def extract_cache_tokens(raw_usage: dict | None, usage_metadata: dict | None = None) -> tuple[int, int]:
+    """Extract (cached_read_tokens, cache_creation_tokens) across OpenAI, DeepSeek, and LangChain schemas."""
+    raw = raw_usage if isinstance(raw_usage, dict) else {}
+    meta = usage_metadata if isinstance(usage_metadata, dict) else {}
+    prompt_details = raw.get("prompt_tokens_details") if isinstance(raw.get("prompt_tokens_details"), dict) else {}
+    input_details = meta.get("input_token_details") if isinstance(meta.get("input_token_details"), dict) else {}
+
+    read_candidates = [
+        raw.get("cached_tokens"),
+        prompt_details.get("cached_tokens"),
+        raw.get("prompt_cache_hit_tokens"),
+        raw.get("cache_read_input_tokens"),
+        input_details.get("cache_read"),
+        input_details.get("priority_cache_read"),
+        input_details.get("flex_cache_read"),
+    ]
+    create_candidates = [
+        raw.get("cache_creation_tokens"),
+        prompt_details.get("cache_write_tokens"),
+        raw.get("cache_creation_input_tokens"),
+        input_details.get("cache_creation"),
+        input_details.get("priority_cache_creation"),
+        input_details.get("flex_cache_creation"),
+    ]
+    cached_read = next((v for item in read_candidates if (v := _nonneg_int(item)) is not None), 0)
+    cached_create = next((v for item in create_candidates if (v := _nonneg_int(item)) is not None), 0)
+    return cached_read, cached_create
+
+
 def completion_usage(raw, messages, tools, message) -> dict:
     raw = raw if isinstance(raw, dict) else {}
-    measured = {key: max(0, int(value)) for key, value in raw.items()
-                if key in {"prompt_tokens", "completion_tokens", "total_tokens"}
-                and isinstance(value, (int, float)) and math.isfinite(value)}
+    measured = {}
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        val = _nonneg_int(raw.get(key))
+        if val is not None:
+            measured[key] = val
     estimated = not all(key in measured for key in ("prompt_tokens", "completion_tokens"))
     prompt = measured.get("prompt_tokens", estimate_tokens({"messages": messages, "tools": tools}))
     output = measured.get("completion_tokens", estimate_tokens(message))
-    return {"prompt_tokens": prompt, "completion_tokens": output,
-            "total_tokens": max(measured.get("total_tokens", 0), prompt + output),
-            "estimated": estimated}
+    cached_read, cached_create = extract_cache_tokens(raw, raw)
+    cached_read = min(cached_read, prompt) if prompt > 0 else 0
+    hit_ratio = round(cached_read / prompt, 4) if prompt > 0 else 0.0
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": output,
+        "total_tokens": max(measured.get("total_tokens", 0), prompt + output),
+        "cached_tokens": cached_read,
+        "cache_creation_tokens": cached_create,
+        "cache_hit_ratio": hit_ratio,
+        "estimated": estimated,
+    }
 
 
 def provider_error(exc) -> ProviderError:
@@ -221,7 +300,7 @@ class LLMClient:
             api_key=self.config.resolve_key(), temperature=self.config.temperature,
             timeout=max(1.0, min(float(self.config.request_timeout), 300.0)),
             max_retries=0, http_async_client=self.client, use_responses_api=False,
-            stream_usage=False, streaming=streaming,
+            stream_usage=bool(self.config.stream_usage), streaming=streaming,
             # The async transport is svior's own (trust_env=False); opting out
             # of keepalive injection keeps the default sync client proxy-neutral
             # instead of warning about shadowed system proxies.

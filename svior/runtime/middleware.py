@@ -13,7 +13,7 @@ from openai import APIError
 from ..autoperm import safe_query
 from ..sessions import web_session_id
 from ..types import ApprovalRequest, Decision, sha256_text
-from .llm import ProviderError, completion_usage, estimate_tokens, provider_error, CircuitBreaker
+from .llm import ProviderError, completion_usage, estimate_tokens, extract_cache_tokens, provider_error, CircuitBreaker
 from .tools import bounded
 
 
@@ -101,12 +101,30 @@ class RuntimeMiddleware(AgentMiddleware):
                 await self.emit("breaker", {"model": name, "state": "closed"})
             self.last_model = name
             raw = message.usage_metadata or {}
-            measured = {"prompt_tokens": raw["input_tokens"], "completion_tokens": raw["output_tokens"],
-                        "total_tokens": raw["total_tokens"]} if raw else {}
+            token_usage = (message.response_metadata or {}).get("token_usage")
+            measured: dict = {}
+            if raw:
+                measured["prompt_tokens"] = raw["input_tokens"]
+                measured["completion_tokens"] = raw["output_tokens"]
+                measured["total_tokens"] = raw["total_tokens"]
+            cached_read, cached_create = extract_cache_tokens(
+                token_usage if isinstance(token_usage, dict) else None,
+                raw if isinstance(raw, dict) else None,
+            )
+            if cached_read:
+                measured["cached_tokens"] = cached_read
+            if cached_create:
+                measured["cache_creation_tokens"] = cached_create
             turn_usage = completion_usage(measured, wire, schemas, convert_to_openai_messages(message))
             self.usage["calls"] += 1
-            for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                self.usage[key] += turn_usage[key]
+            for key in ("prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens", "cache_creation_tokens"):
+                self.usage[key] = self.usage.get(key, 0) + turn_usage[key]
+            total_prompt = self.usage.get("prompt_tokens", 0)
+            self.usage["cache_hit_ratio"] = (
+                round(min(1.0, self.usage.get("cached_tokens", 0) / total_prompt), 4)
+                if total_prompt > 0
+                else 0.0
+            )
             self.usage["estimated"] |= turn_usage["estimated"]
             self.usage["budget_tokens"] += max(prompt + turn_usage["completion_tokens"], turn_usage["total_tokens"])
             await self.emit("llm_result", {"model": name, "usage": turn_usage, "degraded": index > 0})

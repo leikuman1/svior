@@ -54,6 +54,8 @@ class SviorApp:
         self._chat_count = 0
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._tokens = 0
+        self._prompt_tokens = 0
+        self._cached_tokens = 0
         self._delivery_locks: dict[str, asyncio.Lock] = {}
         self._delivery_job = None
         self._settings_lock = asyncio.Lock()
@@ -137,7 +139,10 @@ class SviorApp:
         if event.id is None:
             await self.storage.append_event(event)
         if event.kind == EventKind.llm_result:
-            self._tokens += int(event.payload.get("usage", {}).get("total_tokens", 0) or 0)
+            turn_usage = event.payload.get("usage") or {}
+            self._tokens += int(turn_usage.get("total_tokens", 0) or 0)
+            self._prompt_tokens += int(turn_usage.get("prompt_tokens", 0) or 0)
+            self._cached_tokens += int(turn_usage.get("cached_tokens", 0) or 0)
 
     def _origin_rule(self, origin: dict, session: str):
         return self.governance.rule_for(origin.get("chat_id", "desktop"),
@@ -630,7 +635,8 @@ class SviorApp:
         for value in asdict(cfg.context).values():
             if not isinstance(value, bool) and value < 0:
                 raise ValueError("上下文预算不能为负")
-        tools = {"read", "glob", "grep", "write", "edit", "bash"}
+        from .runtime.engine import ALL_TOOLS
+        tools = ALL_TOOLS
         for rule in cfg.governance.rules:
             if not (rule.match == "default" or rule.match.startswith(("session:", "user:", "group:"))):
                 raise ValueError("权限规则需要 default/session:/user:/group: 选择器")
@@ -650,7 +656,9 @@ class SviorApp:
         identity.update(id=identity["uuid"], owner_id=identity["owner"], bindings=await self.context.list_bindings())
         return json.loads(to_json({
             "status": {"running": self.running, "components": {"runtime": "ready" if self.config.llm.resolve_key() else "needs_api_key", "qq": self.napcat.status},
-                       "tasks_active": sum(t.state not in terminal for t in tasks), "token_total": self._tokens},
+                       "tasks_active": sum(t.state not in terminal for t in tasks), "token_total": self._tokens,
+                       "prompt_tokens_total": self._prompt_tokens, "cached_tokens_total": self._cached_tokens,
+                       "cache_hit_ratio": round(min(1.0, self._cached_tokens / self._prompt_tokens), 4) if self._prompt_tokens > 0 else 0.0},
             "identity": identity, "context": context, "embedding": self.embedding.status,
             "exploration": await self.exploration.snapshot(),
             "agents": {role: {"model": getattr(self.config, role).model or self.config.llm.model,

@@ -361,6 +361,7 @@ async def test_memory_scope_is_session(runtime, tmp_path):
             return "context"
         async def remember_session(self, session_id, text, scope):
             scopes.append(scope)
+    runtime.config.context.auto_recall = True
     runtime.memory = Memory()
     mock_http(runtime, lambda request: httpx.Response(200, json=completion()))
     assert (await runtime.run("go", session_id="qq:g:123", workspace=str(tmp_path)))["ok"]

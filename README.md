@@ -199,9 +199,10 @@ uv run svior --headless --config path/to/svior.json
 - [Phase 21 任务编排流水线与审批检视深化](docs/front/phase-21-task-pipeline-inspector.md)
 - [Phase 22 命令面板、原生分组偏好与权限规则矩阵](docs/front/phase-22-command-palette-preferences.md)
 - [Phase 23 移动端响应式打磨、无障碍与性能复核及最终验收](docs/front/phase-23-polish-responsive-release.md)
+- [Phase 24 静态 System 前缀、模型自主记忆工具与 Eval 基线](docs/backend/phase-24-cache-memory-evals.md)
 
 </details>
 
 ## 当前范围说明
 
-本项目为持续演进的本地实现：上下文沉淀采用确定性规则抽取，真实模型 / Embedding / QQ 连通性取决于外部服务配置，Debian/systemd 实机验收与 MCP / 原生 Computer Use 等能力仍在后续演进范围中。
+本项目为持续演进的个人智能体中枢实现：Phase 24 已将记忆抽取从正则规则升级为模型自主调用工具，并加入静态 `system` 前缀 KV-Cache 保护与 `evals/` 行为评测基线；松绑编排、Telegram 薄通道、命名空间 MCP 与可选本机边缘节点正在按阶段推进。

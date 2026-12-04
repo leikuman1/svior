@@ -199,6 +199,7 @@ def completion(content, tokens=10):
 
 async def test_history_preferences_and_identity_survive_app_restart(app):
     seen = []
+    await app.add_memory("以后请始终使用中文回复", layer="preference")
     async def provider(request):
         if request.url.path.endswith("/embeddings"):
             return httpx.Response(200, json={"data": [{"embedding": [1.0, .5]}]})

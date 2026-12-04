@@ -76,21 +76,30 @@ async def test_resident_preferences_ignore_query_overlap_and_scope(hub):
 
 
 @pytest.mark.asyncio
-async def test_recall_extra_scopes_require_supplied_rule(hub):
+async def test_recall_never_mutates_system_and_respects_scopes(hub):
     await hub.memory.add("coconut LOCAL secret", scope="local")
     await hub.memory.add("coconut SHARED fact", scope="shared:kb")
     await hub.memory.add("coconut PRIVATE fact", scope="qq:u:2")
     await hub.memory.add("coconut own fact", scope="qq:u:1")
     hub.config.governance.rules[0].knowledge_scopes = ["local", "qq:u:2"]
-    result = await hub.build("coconut", "qq:u:1")
-    assert "own fact" in result["system"]
-    assert all(word not in result["system"] for word in ("LOCAL", "SHARED", "PRIVATE"))
+    # Default mode: auto_recall is off; system prefix is strictly static across queries.
+    first = await hub.build("coconut", "qq:u:1")
+    second = await hub.build("completely different query", "qq:u:1")
+    assert first["system"] == second["system"]
+    assert first["recall"] == ""
+    assert first["metadata"]["cache_stable_system"] is True
+    # Opt-in auto_recall returns recalled text separately (never in system) and obeys rule scopes.
+    hub.config.context.auto_recall = True
+    opt_in = await hub.build("coconut", "qq:u:1")
+    assert "own fact" in opt_in["recall"]
+    assert "own fact" not in opt_in["system"]
+    assert all(word not in opt_in["recall"] for word in ("LOCAL", "SHARED", "PRIVATE"))
     rule = PolicyRule(knowledge_scopes=["shared:kb", "shared:kb"])
-    result = await hub.build("coconut", "qq:u:1", rule)
-    assert "SHARED fact" in result["system"] and "LOCAL" not in result["system"]
-    assert result["metadata"]["knowledge_scopes"] == ["qq:u:1", "shared:kb"]
+    scoped = await hub.build("coconut", "qq:u:1", rule)
+    assert "SHARED fact" in scoped["recall"] and "LOCAL" not in scoped["recall"]
+    assert scoped["metadata"]["knowledge_scopes"] == ["qq:u:1", "shared:kb"]
     disabled = await hub.build("coconut", "local", PolicyRule(memory_layers=[]))
-    assert not disabled["metadata"]["sources"]
+    assert not disabled["metadata"]["sources"] and disabled["recall"] == ""
 
 
 @pytest.mark.asyncio
@@ -98,7 +107,7 @@ async def test_exact_context_budgets_and_complete_pairs(hub):
     cfg = hub.config.context
     cfg.recent_turns, cfg.history_chars = 2, 80
     cfg.resident_chars, cfg.recall_chars = 21, 37
-    cfg.consolidate = False
+    cfg.auto_recall = True
     for index in range(5):
         await hub.record("local", f"user{index}" * 2, f"assistant{index}" * 2)
     await hub.memory.add("coconut resident" * 5, MemoryLayer.preference, "local")
@@ -123,7 +132,6 @@ async def test_exact_context_budgets_and_complete_pairs(hub):
 @pytest.mark.asyncio
 async def test_concurrent_history_updates_across_hubs(hub):
     hub.config.context.recent_turns = 30
-    hub.config.context.consolidate = False
     other = ContextHub(hub.config, hub.storage, hub.memory)
     await asyncio.gather(*(instance.record("local", f"u-{i}", f"a-{i}")
                            for i, instance in enumerate([hub, other] * 10)))
@@ -134,60 +142,14 @@ async def test_concurrent_history_updates_across_hubs(hub):
 
 
 @pytest.mark.asyncio
-async def test_explicit_user_extraction_provenance_and_rolling_digest(hub):
-    await hub.record("local", "请始终简洁回答。我的编辑器是VS Code。我使用Python。",
-                     "我偏好英文。我的密码是assistant-claimed。", {"source": "assistant"})
-    prefs = await hub.memory.list(MemoryLayer.preference, "local")
-    facts = await hub.memory.list(MemoryLayer.semantic_fact, "local")
-    assert [r.content for r in prefs] == ["请始终简洁回答"]
-    assert {r.content for r in facts} == {"我的编辑器是VS Code", "我使用Python"}
-    for record in prefs + facts:
-        assert record.meta["source"] == "user"
-        assert record.meta["method"] == "deterministic_explicit"
-        assert record.meta["evidence"] == record.content
-        assert record.meta["scope"] == "local" and record.meta["turn_id"]
-    assert all("assistant-claimed" not in r.content for r in await hub.memory.list(scope="local"))
-    digest = await hub.memory.list(MemoryLayer.task_summary, "local")
-    assert len(digest) == 1 and digest[0].meta["method"] == "extractive"
-    assert digest[0].content.startswith("Extractive session digest")
-    await hub.record("local", "下一步处理项目构建", "开始处理")
-    digest = await hub.memory.list(MemoryLayer.task_summary, "local")
-    assert len(digest) == 1 and "下一步处理项目构建" in digest[0].content
-    assert len(digest[0].meta["turn_ids"]) == 2
-    await hub.record("local", "我使用Rust", "收到")
-    facts = await hub.memory.list(MemoryLayer.semantic_fact, "local")
-    assert {"我使用Python", "我使用Rust"} <= {record.content for record in facts}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("text", ["我的编辑器是什么？", "如果我使用Rust", "例如我偏好英文", "不要记住我的名字", "不用记住我的名字", "记住“我偏好英文”", "我偏好英文吗"])
-async def test_conservative_extraction_rejects_questions_hypotheticals_quotes(hub, text):
-    await hub.record("local", text, "明白")
-    assert not await hub.memory.list(MemoryLayer.preference, "local")
-    assert not await hub.memory.list(MemoryLayer.semantic_fact, "local")
-
-
-@pytest.mark.asyncio
-async def test_exact_revoke_correction_and_consolidation_switch(hub):
-    await hub.record("local", "我的编辑器是Vim。请始终简短回答", "收到")
-    other = await hub.memory.add("请始终简短回答", MemoryLayer.preference, "qq:u:1")
-    await hub.record("local", "我的编辑器是VS Code", "收到")
-    facts = await hub.memory.list(MemoryLayer.semantic_fact, "local")
-    assert [r.content for r in facts] == ["我的编辑器是VS Code"]
-    await hub.record("local", "更正：请始终简短回答 => 请始终详细回答", "已更正")
-    assert [r.content for r in await hub.memory.list(MemoryLayer.preference, "local")] == ["请始终详细回答"]
-    await hub.record("local", "忘记全部", "需要明确目标")
-    assert await hub.memory.list(MemoryLayer.preference, "local")
-    await hub.record("local", "忘记请始终详细回答", "已忘记")
-    assert not await hub.memory.list(MemoryLayer.preference, "local")
-    assert await hub.storage.get_memory(other.id) is not None
-    after = (await hub.build("请始终详细回答 Vim", "local", history=False))["system"]
-    assert "请始终详细回答" not in after and "Vim" not in after
-    hub.config.context.consolidate = False
-    before = len(await hub.memory.list(scope="local"))
-    await hub.record("local", "以后回答用英文", "好")
-    assert len(await hub.memory.list(scope="local")) == before
-    assert (await hub.snapshot())["history_turns"] == 6
+async def test_record_persists_history_only_without_regex_memory_mutations(hub):
+    await hub.record("local", "请始终简洁回答。我的编辑器是VS Code。我使用Python。", "明白")
+    assert await hub.memory.list(MemoryLayer.preference, "local") == []
+    assert await hub.memory.list(MemoryLayer.semantic_fact, "local") == []
+    assert await hub.memory.list(MemoryLayer.task_summary, "local") == []
+    built = await hub.build("next", "local")
+    assert len(built["messages"]) == 2
+    assert built["messages"][0]["content"].startswith("请始终简洁回答")
 
 
 @pytest.mark.asyncio
@@ -196,7 +158,7 @@ async def test_explicit_private_binding_restart_unbind_and_group_isolation(hub):
     assert await hub.resolve_scope(ChannelMessage("local", "desktop", "local-user")) == "local"
     assert await hub.resolve_scope(private) == "qq:u:123"
     await hub.bind_identity("qq", "123")
-    await hub.record("local", "以后用中文回答", "明白")
+    await hub.memory.add("以后用中文回答", MemoryLayer.preference, "local")
     restarted = ContextHub(hub.config, hub.storage, hub.memory)
     assert await restarted.resolve_scope(private) == "local"
     assert "以后用中文回答" in (await restarted.build("unrelated", await restarted.resolve_scope(private)))["system"]

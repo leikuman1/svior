@@ -179,8 +179,7 @@ async def test_web_context_isolation_shared_profile_and_qq_unchanged(app):
     await wait_until(lambda: request_done(app, b["id"]))
     encoded = json.dumps(seen[-1], ensure_ascii=False)
     assert "请使用中文回复" in encoded and "A secret" not in encoded and "legacy secret" not in encoded
-    await app.chat("以后请始终简短回复", a["id"], "a2")
-    await wait_until(lambda: request_done(app, a["id"]))
+    await app.add_memory("以后请始终简短回复", layer="preference")
     built = await app.context.build("question", b["runtime_session_id"])
     assert "以后请始终简短回复" in built["system"]
     assert len(built["messages"]) == 2 and built["messages"][0]["content"] == "B question"

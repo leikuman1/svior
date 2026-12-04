@@ -18,8 +18,6 @@ from .types import MemoryLayer, sha256_text
 
 _IDENTITY_KEY = "context:agent_uuid"
 _BINDINGS_KEY = "context:identity_bindings"
-_PREFERENCE = re.compile(r"^(?:记住[：:,，]?\s*|以后|我习惯|我偏好|请始终).+")
-_FACT = re.compile(r"^(我的[^，,。！？!?；;\n]{1,24}?是|我使用)([^。！？!?；;\n]{1,300})$")
 
 
 def _scope(value: str) -> str:
@@ -113,6 +111,13 @@ class ContextHub:
         return "local" if scope.startswith("local:web:") else scope
 
     async def build(self, query: str, scope: str, rule=None, history: bool = True) -> dict:
+        """Build a KV-Cache-friendly static system prefix plus bounded history.
+
+        Per-query recall is never appended to ``system`` so the prompt prefix
+        stays byte-identical across turns. When ``config.context.auto_recall``
+        is enabled, recalled snippets are returned separately in ``recall`` for
+        tail attachment to the latest user message.
+        """
         scope = _scope(scope)
         identity, limits = await self.identity(), self._limits()
         system = (f"Agent identity: {identity['name']} (UUID {identity['uuid']}).\n"
@@ -123,9 +128,11 @@ class ContextHub:
         remaining = limits["resident_chars"]
         resident = []
         if MemoryLayer.preference.value in allowed:
-            # Administrative list is always supplied the exact scope. Preferences
-            # are resident, so query lexical overlap is deliberately irrelevant.
-            for record in await self.memory.list(MemoryLayer.preference, self.personal_scope(scope)):
+            # Stable ordering guarantees byte-identical system prefixes across
+            # turns unless preferences themselves change.
+            pref_records = await self.memory.list(MemoryLayer.preference, self.personal_scope(scope))
+            pref_records.sort(key=lambda r: (r.created_at, r.id))
+            for record in pref_records:
                 line = record.content + "\n"
                 if remaining <= 0:
                     break
@@ -142,37 +149,41 @@ class ContextHub:
             extra = _scope(extra)
             if extra not in scopes:
                 scopes.append(extra)
-        remaining = limits["recall_chars"]
-        recall_layers = [layer for layer in ("task_summary", "semantic_fact") if layer in allowed]
-        for source_scope in scopes:
-            if remaining <= 0 or not recall_layers:
-                break
-            text = await self.memory.context(query, source_scope, recall_layers, max_chars=remaining)
-            text = text[:remaining]
-            if text:
-                system += "\n" + text
-                sources.append({"kind": "recall", "scope": source_scope, "chars": len(text)})
-                remaining -= len(text)
-        personal = self.personal_scope(scope)
-        if personal != scope and remaining > 0 and "semantic_fact" in allowed:
-            text = (await self.memory.context(query, personal, ["semantic_fact"], max_chars=remaining))[:remaining]
-            if text:
-                system += "\n" + text
-                sources.append({"kind": "recall", "scope": personal, "chars": len(text)})
+        recall_chunks = []
+        if self.config.context.auto_recall and query.strip():
+            remaining = limits["recall_chars"]
+            recall_layers = [layer for layer in ("task_summary", "semantic_fact") if layer in allowed]
+            for source_scope in scopes:
+                if remaining <= 0 or not recall_layers:
+                    break
+                text = await self.memory.context(query, source_scope, recall_layers, max_chars=remaining)
+                text = text[:remaining]
+                if text:
+                    recall_chunks.append(text)
+                    sources.append({"kind": "recall", "scope": source_scope, "chars": len(text)})
+                    remaining -= len(text)
+            personal = self.personal_scope(scope)
+            if personal != scope and remaining > 0 and "semantic_fact" in allowed:
+                text = (await self.memory.context(query, personal, ["semantic_fact"], max_chars=remaining))[:remaining]
+                if text:
+                    recall_chunks.append(text)
+                    sources.append({"kind": "recall", "scope": personal, "chars": len(text)})
+        recall_text = "\n".join(recall_chunks)
         messages = []
         turns = await self._history(scope) if history else []
         for turn in turns:
             messages.extend(({"role": "user", "content": turn["user"]},
                              {"role": "assistant", "content": turn["assistant"]}))
-        return {"system": system, "messages": messages,
+        return {"system": system, "recall": recall_text, "messages": messages,
                 "metadata": {"scope": scope, "sources": sources, "limits": limits,
-                             "history_turns": len(turns), "knowledge_scopes": scopes}}
+                             "history_turns": len(turns), "knowledge_scopes": scopes,
+                             "cache_stable_system": True}}
 
     async def record(self, scope: str, user: str, assistant: str, metadata=None) -> None:
-        """Record a successful chat pair. The runtime decides when it succeeded.
+        """Record a successful chat pair to rolling history.
 
-        Extract only explicit user statements. Caller metadata is not allowed to
-        override evidence/provenance, and raw provider/tool metadata is not saved.
+        Long-term memory persistence (preferences, facts, summaries) is owned
+        by model-driven memory tools rather than regex extraction.
         """
         scope = _scope(scope)
         if not isinstance(user, str) or not isinstance(assistant, str) or not user.strip() or not assistant.strip():
@@ -188,78 +199,6 @@ class ContextHub:
                 encoded = json.dumps(turns, ensure_ascii=False)
                 if await self.storage.kv_compare_set(key, previous, encoded):
                     break
-            if self.config.context.consolidate:
-                await self._consolidate(scope, user, turn_id, turns)
-
-    async def _consolidate(self, scope: str, user: str, turn_id: str, turns: list[dict]) -> None:
-        # Deliberately bounded deterministic extraction. Questions, quotations,
-        # hypothetical statements and assistant prose are never fact sources.
-        profile_scope = self.personal_scope(scope)
-        provenance = {"source": "user", "method": "deterministic_explicit",
-                      "turn_id": turn_id, "scope": scope}
-        for sentence in re.split(r"[。！!；;\n]+", user[:8000]):
-            sentence = sentence.strip()
-            if not sentence or len(sentence) > 500 or any(token in sentence for token in
-                    ('"', "“", "”", "「", "」", "？", "?", "如果", "假如", "例如", "比如", "是否", "吗", "不要记住", "别记住", "不需要记住", "不用记住")):
-                continue
-            if sentence.startswith("忘记"):
-                target = sentence[2:].lstrip("：:,， ")
-                # Exact content only; no substring, fuzzy or scope-wide deletion.
-                if target:
-                    for record in await self.memory.list(scope=profile_scope):
-                        if record.layer in (MemoryLayer.preference, MemoryLayer.semantic_fact) and record.content == target:
-                            await self.memory.revoke(record.id)
-                continue
-            correction = re.fullmatch(r"(?:更正|纠正)[：:]\s*(.+?)\s*(?:=>|→)\s*(.+)", sentence)
-            if correction:
-                old, new = correction.groups()
-                for record in await self.memory.list(scope=profile_scope):
-                    if record.content == old and record.layer in (MemoryLayer.preference, MemoryLayer.semantic_fact):
-                        await self.memory.revoke(record.id)
-                        await self.memory.add(new, record.layer, profile_scope,
-                                              {**provenance, "evidence": sentence, "replaces": record.id})
-                continue
-            if _PREFERENCE.fullmatch(sentence):
-                await self.memory.add(sentence, MemoryLayer.preference, profile_scope,
-                                      {**provenance, "evidence": sentence})
-            else:
-                match = _FACT.fullmatch(sentence)
-                if match:
-                    # A repeated explicit fact with the same subject is a narrow
-                    # correction; only this extractor's own records are replaced.
-                    slot = match.group(1) if match.group(1).startswith("我的") else None
-                    if slot is not None:
-                        for record in await self.memory.list(MemoryLayer.semantic_fact, profile_scope):
-                            if record.meta.get("slot") == slot and record.meta.get("source") == "user" and record.content != sentence:
-                                await self.memory.revoke(record.id)
-                    await self.memory.add(sentence, MemoryLayer.semantic_fact, profile_scope,
-                                          {**provenance, "evidence": sentence, "slot": slot})
-        if turns:
-            # This is a real extractive rolling session digest, explicitly labeled
-            # and kept separate from semantic facts. No assistant claim is learned.
-            digest = "Extractive session digest (user excerpts; not verified facts):\n"
-            excerpts = []
-            for turn in turns[-12:]:
-                parts = []
-                for part in re.split(r"[。！!；;\n]+", turn["user"][:8000]):
-                    part = part.strip()
-                    # Profile evidence is owned by its dedicated layer. Keeping
-                    # another copy in digests would resurrect revoked preferences
-                    # or superseded facts through task-summary recall.
-                    if (not part or part.startswith(("忘记", "更正", "纠正"))
-                            or _PREFERENCE.fullmatch(part) or _FACT.fullmatch(part)):
-                        continue
-                    parts.append(part)
-                if parts:
-                    excerpts.append("User: " + "。".join(parts)[:240])
-            digest += "\n".join(excerpts) or "[Explicit profile statements are stored in their dedicated layers.]"
-            record = await self.memory.add(digest[:3200], MemoryLayer.task_summary, scope,
-                                           {"source": "session", "method": "extractive",
-                                            "turn_ids": [t["id"] for t in turns[-12:]],
-                                            "digest_key": sha256_text(scope)})
-            for old in await self.memory.list(MemoryLayer.task_summary, scope):
-                if old.id != record.id and old.meta.get("digest_key") == sha256_text(scope):
-                    await self.memory.revoke(old.id)
 
     @staticmethod
     def _binding(channel: str, external_id: str) -> tuple[str, str]:

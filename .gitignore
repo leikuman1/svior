@@ -16,6 +16,7 @@ node_modules/
 .env
 svior.json
 data/
+evals/reports/
 .pytest_cache/
 
 # Instance lock, logs and caches
