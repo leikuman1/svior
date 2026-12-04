@@ -282,7 +282,8 @@ class RuntimeEngine:
                       "(e.g. Windows/macOS). Always check your currently available tools and call "
                       "node__<device>__list_workspaces (directly, or via call_tool if deferred) to verify live access "
                       "rather than assuming from earlier conversation turns that the device is unreachable; "
-                      "if the device is currently offline, the tool call will report that."
+                      "if the device is currently offline, the tool call will report that. "
+                      "Do not store paired device or tool availability in memory_save; it is tracked automatically."
                 )
             if catalog_prompt:
                 system += catalog_prompt
