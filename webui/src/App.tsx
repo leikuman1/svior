@@ -886,7 +886,11 @@ export function App() {
         ) : null}
 
         {route.kind === "secondary" && route.pageId === "settings" ? (
-          <SettingsView config={config} onSaveConfig={handleSaveConfig} />
+          <SettingsView
+            config={config}
+            feishuStatus={snapshot?.feishu_status}
+            onSaveConfig={handleSaveConfig}
+          />
         ) : null}
 
         {route.kind === "secondary" && route.pageId === "identity" ? (

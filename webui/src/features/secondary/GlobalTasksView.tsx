@@ -10,7 +10,7 @@ import { ApprovalCard } from "../workspace/ApprovalCard";
 import { TaskCard } from "../workspace/TaskCard";
 
 type StatusFilter = "all" | "active" | "completed" | "failed";
-type SourceFilter = "all" | "local" | "qq";
+type SourceFilter = "all" | "local" | "feishu" | "qq";
 
 interface GlobalTasksViewProps {
   approvals: ApprovalRecord[];
@@ -28,7 +28,10 @@ interface GlobalTasksViewProps {
   onLoadMore: () => void;
 }
 
-function classifySource(task: TaskRecord): "local" | "qq" {
+function classifySource(task: TaskRecord): "local" | "feishu" | "qq" {
+  if (task.origin?.channel === "feishu" || String(task.session_id ?? "").startsWith("feishu:")) {
+    return "feishu";
+  }
   if (task.origin?.channel === "qq" || String(task.session_id ?? "").startsWith("qq:")) {
     return "qq";
   }
@@ -181,7 +184,8 @@ export function GlobalTasksView({
             >
               <option value="all">全部来源</option>
               <option value="local">本地会话</option>
-              <option value="qq">外部通道</option>
+              <option value="feishu">飞书通道</option>
+              <option value="qq">QQ 通道</option>
             </select>
 
             <input

@@ -168,6 +168,12 @@ export interface AppSnapshot {
   events?: BusEventRecord[];
   approvals?: ApprovalRecord[];
   memories?: MemoryItem[];
+  feishu_status?: {
+    state?: string;
+    enabled?: boolean;
+    last_seen_open_id?: string;
+    last_error?: string;
+  };
   napcat_status?: string;
 }
 
@@ -212,6 +218,16 @@ export interface PublicConfig {
   planner?: { model?: string };
   executor?: { model?: string };
   reviewer?: { model?: string };
+  feishu?: {
+    enabled?: boolean;
+    app_id?: string;
+    app_secret_configured?: boolean;
+    admin_users?: string[];
+    allowed_users?: string[];
+    allowed_groups?: string[];
+    debounce_seconds?: number;
+    quiet_mode?: boolean;
+  };
   napcat?: {
     enabled?: boolean;
     ws_url?: string;

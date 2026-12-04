@@ -20,9 +20,10 @@ class Governance:
     user, group or session selector must match before its capabilities apply.
     """
 
-    def __init__(self, config: GovernanceConfig, bus=None):
+    def __init__(self, config: GovernanceConfig, bus=None, *, feishu_admins: list[str] | None = None):
         self.config = config
         self.bus = bus
+        self.feishu_admins = feishu_admins
         self._arrivals: dict[str, deque[float]] = {}
         self._auto_arrivals: deque[float] = deque()
         self.rules_revision = 0
@@ -36,6 +37,10 @@ class Governance:
             if identity.startswith(("g:", "u:")):
                 identity = identity[2:]
             return f"qq:{kind}:{identity}"
+        if message.channel == "feishu":
+            if message.is_group:
+                return f"feishu:g:{message.chat_id}"
+            return f"feishu:u:{message.sender_id or message.chat_id}"
         return f"local:{message.chat_id or 'desktop'}"
 
     @staticmethod
@@ -66,10 +71,14 @@ class Governance:
             if isinstance(rule, dict):
                 rule = PolicyRule(**rule)
             rules[self._selector(rule.match)] = rule
-        remote = session_id.startswith("qq:") or chat_id.startswith(("g:", "u:"))
-        group = session_id.startswith("qq:g:") or chat_id.startswith("g:")
-        group_id = (session_id[len("qq:g:"):] if session_id.startswith("qq:g:")
-                    else chat_id.removeprefix("g:"))
+        remote = session_id.startswith(("qq:", "feishu:")) or chat_id.startswith(("g:", "u:"))
+        group = session_id.startswith(("qq:g:", "feishu:g:")) or chat_id.startswith("g:")
+        if session_id.startswith("qq:g:"):
+            group_id = session_id[len("qq:g:"):]
+        elif session_id.startswith("feishu:g:"):
+            group_id = session_id[len("feishu:g:"):]
+        else:
+            group_id = chat_id.removeprefix("g:")
         user_id = sender_id.removeprefix("u:")
         selectors = [f"session:{session_id}"] if session_id else []
         selectors.append(f"user:{user_id}")
@@ -79,6 +88,10 @@ class Governance:
             if selector in rules:
                 return replace(rules[selector])
         default = rules.get("default", PolicyRule())
+        # Configured Feishu admin in a private (p2p) chat shares owner permissions.
+        if (session_id.startswith("feishu:u:") and not group
+                and user_id and user_id in (self.feishu_admins or [])):
+            return replace(default)
         if remote:
             return replace(default, allowed_tools=["read", "glob", "grep"],
                            approval_tools=[], allow_task_spawn=False,

@@ -77,6 +77,21 @@ class AgentProfile:
 
 
 @dataclass
+class FeishuConfig:
+    enabled: bool = False
+    app_id: str = ""
+    app_secret: str = ""          # env SVIOR_FEISHU_APP_SECRET overrides if empty
+    admin_users: list[str] = field(default_factory=list)     # open_id list (owner/admin: approvals + full mode)
+    allowed_users: list[str] = field(default_factory=list)   # additional p2p open_id allowlist
+    allowed_groups: list[str] = field(default_factory=list)  # chat_id allowlist for @bot group chat
+    debounce_seconds: float = 1.8                            # merge rapid follow-up messages before inference
+    quiet_mode: bool = True                                  # proactive push only for approvals and finished tasks
+
+    def resolve_secret(self) -> str:
+        return self.app_secret or os.environ.get("SVIOR_FEISHU_APP_SECRET", "").strip()
+
+
+@dataclass
 class NapcatConfig:
     enabled: bool = False
     ws_url: str = "ws://127.0.0.1:3001"   # napcat forward-ws server
@@ -153,6 +168,7 @@ class SviorConfig:
     planner: AgentProfile = field(default_factory=AgentProfile)
     executor: AgentProfile = field(default_factory=AgentProfile)
     reviewer: AgentProfile = field(default_factory=AgentProfile)
+    feishu: FeishuConfig = field(default_factory=FeishuConfig)
     napcat: NapcatConfig = field(default_factory=NapcatConfig)
     governance: GovernanceConfig = field(default_factory=GovernanceConfig)
     data_dir: str = "data"               # db, workspaces, logs

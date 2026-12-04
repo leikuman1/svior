@@ -18,10 +18,11 @@ from .storage import Storage
 from .sessions import session_route, web_session_id
 from .types import ChannelMessage, Event, EventKind, MemoryLayer, TaskState, new_id, sha256_text, to_json
 
-_SETTINGS_SECTIONS = {"llm", "napcat", "embedding", "context", "identity",
+_SETTINGS_SECTIONS = {"llm", "feishu", "napcat", "embedding", "context", "identity",
                       "planner", "executor", "reviewer", "governance"}
 _RESTART_FIELDS = {
     "embedding": {"enabled", "base_url", "api_key", "model", "concurrency", "request_timeout"},
+    "feishu": {"enabled", "app_id", "app_secret"},
     "napcat": {"enabled", "ws_url", "token", "reconnect_min", "reconnect_max", "heartbeat_tolerance"},
 }
 
@@ -61,6 +62,8 @@ class SviorApp:
         self._settings_lock = asyncio.Lock()
         self._accept_lock = asyncio.Lock()
         self._chat_runs: dict[str, tuple[str, str]] = {}
+        self._debounce_buffers: dict[tuple[str, str, str], list[ChannelMessage]] = {}
+        self._debounce_timers: dict[tuple[str, str, str], asyncio.Task] = {}
         from .instance import InstanceLock
         self._instance = InstanceLock(self.data_dir / "svior.lock")
         self._started = False
@@ -86,7 +89,7 @@ class SviorApp:
         from .governance import Governance
         from .runtime import RuntimeEngine
         from .orchestration import Orchestrator
-        from .channels import LocalChannel, NapcatChannel
+        from .channels import FeishuChannel, LocalChannel, NapcatChannel
         from .context import ContextHub
         from .embedding import EmbeddingClient
 
@@ -97,17 +100,22 @@ class SviorApp:
                                   embedder=self.embedding if self.config.embedding.enabled else None)
         self.context = ContextHub(self.config, self.storage, self.memory, self.bus)
         await self.context.start()
-        self.governance = Governance(self.config.governance, self.bus)
+        self.governance = Governance(self.config.governance, self.bus,
+                                     feishu_admins=self.config.feishu.admin_users)
         self.orchestrator = Orchestrator(self.storage, self.bus, self._execute,
                                          workspace_root=self.data_dir / "workspaces")
         self.engine = RuntimeEngine(self.config, self.bus, self.storage,
                                     memory=self.memory, governance=self.governance,
                                     context=self.context, orchestrator=self.orchestrator)
         self.local = LocalChannel(self.bus, self.storage, self._on_message)
+        self.feishu = FeishuChannel(self.config.feishu, self.bus, self.storage,
+                                    self._on_message, on_approval=self.resolve_approval)
         self.napcat = NapcatChannel(self.config.napcat, self.bus, self.storage, self._on_message)
         self._subscriptions.append(self.bus.subscribe(self._task_event, EventKind.task_state.value))
+        self._subscriptions.append(self.bus.subscribe(self._approval_event, EventKind.approval_requested.value))
         self.running = True
         await self.local.start()
+        await self.feishu.start()
         await self.napcat.start()
         await self.orchestrator.start()
         self._delivery_job = asyncio.create_task(self._reconcile_deliveries())
@@ -146,11 +154,12 @@ class SviorApp:
                                         origin.get("sender_id", "local-user"), session)
 
     async def _origin_scope(self, origin: dict, session: str):
-        if origin.get("channel") != "qq":
+        channel = origin.get("channel")
+        if channel not in {"qq", "feishu"}:
             return session
         return await self.context.resolve_scope(ChannelMessage(
-            channel="qq", chat_id=origin.get("chat_id", ""), sender_id=origin.get("sender_id", ""),
-            text="", is_group=session.startswith("qq:g:")))
+            channel=channel, chat_id=origin.get("chat_id", ""), sender_id=origin.get("sender_id", ""),
+            text="", is_group=session.startswith(("qq:g:", "feishu:g:"))))
 
     async def _execute(self, **kwargs):
         return await self._raw_execute(**kwargs)
@@ -174,10 +183,41 @@ class SviorApp:
         if self._chat_count >= 32:
             await self._send(message.channel, message.chat_id, "当前队列已满，请稍后重试。")
             return
+        # Colleague-style rapid-fire message coalescing (debounce) for Feishu IM chats.
+        stripped = message.text.strip()
+        debounce_sec = float(getattr(self.config.feishu, "debounce_seconds", 0.0) or 0.0)
+        if (message.channel == "feishu" and debounce_sec > 0
+                and not stripped.startswith(("/approve ", "/deny ", "/task "))):
+            key = (message.channel, message.chat_id, message.sender_id)
+            self._debounce_buffers.setdefault(key, []).append(message)
+            existing = self._debounce_timers.get(key)
+            if existing is not None and not existing.done():
+                existing.cancel()
+            timer = asyncio.create_task(self._flush_debounced(key, debounce_sec))
+            self._debounce_timers[key] = timer
+            return
+        self._schedule_message(message)
+
+    def _schedule_message(self, message: ChannelMessage) -> None:
         self._chat_count += 1
         job = asyncio.create_task(self._handle_message(message))
         self._active_chats.add(job)
         job.add_done_callback(self._active_chats.discard)
+
+    async def _flush_debounced(self, key: tuple[str, str, str], delay: float) -> None:
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        items = self._debounce_buffers.pop(key, [])
+        self._debounce_timers.pop(key, None)
+        if not items or not self.running:
+            return
+        merged = items[-1]
+        if len(items) > 1:
+            combined_text = "\n".join(item.text.strip() for item in items if item.text.strip())
+            merged = replace(merged, text=combined_text)
+        self._schedule_message(merged)
 
     async def _handle_message(self, message: ChannelMessage):
         request_id = message.raw.get("request_id") if message.channel == "local" else None
@@ -192,7 +232,7 @@ class SviorApp:
                 if request_id:
                     await self.storage.update_chat_request(request_id, "completed")
                 return
-            scope = await self.context.resolve_scope(message) if message.channel == "qq" else session
+            scope = await self.context.resolve_scope(message) if message.channel in {"qq", "feishu"} else session
             async with self._chat_slots:
                 async with self._session_locks.setdefault(scope, asyncio.Lock()):
                     if request_id:
@@ -227,6 +267,10 @@ class SviorApp:
                 request = next((r for r in self.engine.approvals.pending() if r.id == request_id), None)
                 if request is None or request.session_id != session:
                     await self._send(message.channel, message.chat_id, "该审批不属于当前会话，请在本地窗口处理。")
+                    return
+            elif message.channel == "feishu":
+                if message.is_group or message.sender_id not in self.config.feishu.admin_users:
+                    await self._send(message.channel, message.chat_id, "请使用管理员私聊或审批卡片处理。")
                     return
             approved = await self.resolve_approval(text.split(maxsplit=1)[1].strip(), text.startswith("/approve "))
             await self._send(message.channel, message.chat_id, "已处理审批。" if approved else "审批不存在或已经过期。",
@@ -266,8 +310,10 @@ class SviorApp:
                                            request_id=request_id,
                                            task_origin={"channel": message.channel, "chat_id": message.chat_id, "sender_id": message.sender_id})
             reply = result.get("output") or result.get("error") or "未生成回复。"
-            # Local durable history retains full replies. QQ keeps its established limit.
-            body = str(reply) if message.channel == "local" else str(reply)[:rule.max_reply_chars]
+            # Local and Feishu admin chats keep full markdown replies; untrusted remote chats obey cap.
+            is_feishu_admin = (message.channel == "feishu" and not message.is_group
+                               and message.sender_id in self.config.feishu.admin_users)
+            body = str(reply) if (message.channel == "local" or is_feishu_admin) else str(reply)[:rule.max_reply_chars]
             await self._send(message.channel, message.chat_id, body,
                 association={"request_id": request_id, "run_id": run_id} if request_id else None)
             if request_id:
@@ -280,9 +326,34 @@ class SviorApp:
             self._chat_runs.pop(run_id, None)
 
     async def _send(self, channel: str, chat_id: str, text: str, association: dict | None = None):
+        if channel == "feishu":
+            return await self.feishu.send(chat_id, text, association=association)
         if channel == "qq":
             return await self.napcat.send(chat_id, text)
         return await self.local.send(chat_id, text, association=association)
+
+    async def _approval_event(self, event: Event):
+        """Proactively push interactive approval cards to Feishu when enabled."""
+        if not getattr(self, "feishu", None) or not self.config.feishu.enabled:
+            return
+        approval_id = str(event.payload.get("id") or "")
+        if not approval_id:
+            return
+        pending = next((item for item in self.engine.approvals.pending() if item.id == approval_id), None)
+        if pending is None:
+            return
+        session_id = str(pending.session_id or "")
+        target_id = ""
+        target_type = "chat_id"
+        if session_id.startswith("feishu:u:"):
+            open_id = session_id[len("feishu:u:"):]
+            target_id, target_type = self.feishu.target_for_admin(open_id)
+        elif session_id.startswith("feishu:g:"):
+            target_id, target_type = session_id[len("feishu:g:"):], "chat_id"
+        elif self.config.feishu.admin_users:
+            target_id, target_type = self.feishu.target_for_admin(self.config.feishu.admin_users[0])
+        if target_id:
+            await self.feishu.send_approval_card(target_id, pending, receive_id_type=target_type)
 
     async def _task_event(self, event: Event):
         state = event.payload.get("to", event.payload.get("state", ""))
@@ -315,6 +386,19 @@ class SviorApp:
                 association={"task_id": task.id, "delivery_key": f"task-result:{task.id}"})
             if receipt.ok:
                 await self.storage.kv_set(f"task-delivered:{task_id}", to_json({"hash": sha256_text(body), "receipt": receipt}))
+                # Quiet colleague push: also notify Feishu admin on terminal local tasks when Feishu is active.
+                if (origin.get("channel", "local") == "local"
+                        and getattr(self, "feishu", None)
+                        and self.config.feishu.enabled
+                        and self.config.feishu.admin_users):
+                    admin_target, target_type = self.feishu.target_for_admin(self.config.feishu.admin_users[0])
+                    await self.feishu.send(
+                        admin_target,
+                        body,
+                        receive_id_type=target_type,
+                        title=f"后台任务完成 · {task.title or task.id}",
+                        association={"task_id": task.id, "delivery_key": f"feishu-notify:{task.id}"},
+                    )
             scope = await self._origin_scope(origin, task.session_id or "local")
             await self.memory.summarize_task(task.id, body[:6000], scope=scope)
 
@@ -526,18 +610,22 @@ class SviorApp:
                 # Rotate the redaction set before publishing config or making it effective.
                 for config in (self._saved_config, candidate, self.config):
                     self.settings_secrets.update(filter(None, [config.llm.resolve_key(),
-                        config.embedding.api_key, config.napcat.token, config.planner.api_key,
-                        config.executor.api_key, config.reviewer.api_key]))
+                        config.embedding.api_key, config.feishu.resolve_secret(), config.napcat.token,
+                        config.planner.api_key, config.executor.api_key, config.reviewer.api_key]))
                 _merge(self.config, effective)
                 self._saved_config = candidate
                 self._config_revision += 1
                 governance = getattr(self, "governance", None)
                 if governance:
+                    governance.feishu_admins = self.config.feishu.admin_users
                     if "rules" in effective.get("governance", {}) or "mode" in effective.get("governance", {}):
                         governance.rules_revision += 1
                         self.engine.approvals.reject_pending()
                     if effective.get("governance"):
                         governance.auto_revision += 1
+                if ("feishu" in effective and "admin_users" in effective["feishu"]
+                        and hasattr(self, "engine")):
+                    self.engine.approvals.reject_pending()
                 if "napcat" in effective and "admin_users" in effective["napcat"] and hasattr(self, "engine"):
                     self.engine.approvals.reject_pending()
             current = self.config.to_dict()
@@ -600,6 +688,8 @@ class SviorApp:
                     raise ValueError("模型接口需要有效的 http/https 地址")
         if urlsplit(cfg.napcat.ws_url).scheme not in {"ws", "wss"}:
             raise ValueError("NapCat 需要 ws/wss 地址")
+        if not math.isfinite(cfg.feishu.debounce_seconds) or not (0 <= cfg.feishu.debounce_seconds <= 30):
+            raise ValueError("飞书连发防抖间隔须在 0 到 30 秒之间")
         for value in [cfg.llm.request_timeout, cfg.embedding.request_timeout]:
             if not math.isfinite(value) or value <= 0:
                 raise ValueError("时限和间隔必须为正有限数")
@@ -632,7 +722,8 @@ class SviorApp:
         identity = await self.context.identity()
         identity.update(id=identity["uuid"], owner_id=identity["owner"], bindings=await self.context.list_bindings())
         return json.loads(to_json({
-            "status": {"running": self.running, "components": {"runtime": "ready" if self.config.llm.resolve_key() else "needs_api_key", "qq": self.napcat.status},
+            "status": {"running": self.running, "components": {"runtime": "ready" if self.config.llm.resolve_key() else "needs_api_key",
+                       "feishu": self.feishu.status, "qq": self.napcat.status},
                        "tasks_active": sum(t.state not in terminal for t in tasks), "token_total": self._tokens,
                        "prompt_tokens_total": self._prompt_tokens, "cached_tokens_total": self._cached_tokens,
                        "cache_hit_ratio": round(min(1.0, self._cached_tokens / self._prompt_tokens), 4) if self._prompt_tokens > 0 else 0.0},
@@ -643,6 +734,7 @@ class SviorApp:
             "approvals": self.engine.approvals.pending(),
             "memories": await self.storage.list_memories(scope="local", limit=200),
             "messages": await self.storage.recent_messages("local", "desktop", limit=100),
+            "feishu_status": self.feishu.status_detail(),
             "napcat_status": self.napcat.status,
         }))
 
@@ -667,6 +759,13 @@ class SviorApp:
                     logger.error("Component shutdown failed: %s", name)
                     errors.append(exc)
         try:
+            for timer in list(self._debounce_timers.values()):
+                timer.cancel()
+            if self._debounce_timers:
+                await asyncio.gather(*self._debounce_timers.values(), return_exceptions=True)
+            self._debounce_timers.clear()
+            self._debounce_buffers.clear()
+            await close_component("feishu", "stop")
             await close_component("napcat", "stop")
             if self._delivery_job:
                 self._delivery_job.cancel()

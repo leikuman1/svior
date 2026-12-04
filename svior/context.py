@@ -202,11 +202,16 @@ class ContextHub:
 
     @staticmethod
     def _binding(channel: str, external_id: str) -> tuple[str, str]:
-        # Only QQ private user identifiers can currently be linked. Group aliases,
-        # arbitrary namespaces and local-user supplied remote flags are rejected.
-        if channel != "qq" or not isinstance(external_id, str) or not re.fullmatch(r"[0-9]{1,32}", external_id):
-            raise ValueError("identity binding requires channel qq and a numeric private user id")
-        return channel, external_id
+        # Support QQ numeric private IDs and Feishu open_id (ou_...) private IDs.
+        if channel == "qq":
+            if not isinstance(external_id, str) or not re.fullmatch(r"[0-9]{1,32}", external_id):
+                raise ValueError("identity binding requires channel qq and a numeric private user id")
+            return channel, external_id
+        if channel == "feishu":
+            if not isinstance(external_id, str) or not re.fullmatch(r"ou_[A-Za-z0-9_-]{4,128}", external_id):
+                raise ValueError("feishu identity binding requires a valid open_id starting with ou_")
+            return channel, external_id
+        raise ValueError("identity binding supports channel qq or feishu")
 
     async def list_bindings(self) -> list[dict]:
         raw = await self.storage.kv_get(_BINDINGS_KEY)
@@ -245,6 +250,19 @@ class ContextHub:
             from .sessions import session_route
             chat = str(message.chat_id)
             return session_route(chat[4:])[1] if chat.startswith("web:") else "local"
+        if message.channel == "feishu":
+            chat = str(message.chat_id)
+            if message.is_group:
+                return _scope("feishu:g:" + chat)
+            sender = str(message.sender_id)
+            if sender and sender in (self.config.feishu.admin_users or []):
+                return "local"
+            if sender:
+                for binding in await self.list_bindings():
+                    if (binding.get("channel") == "feishu" and binding.get("external_id") == sender
+                            and binding.get("principal") == "owner" and binding.get("verified_local") is True):
+                        return "local"
+            return _scope("feishu:u:" + (sender or chat))
         if message.channel != "qq":
             raise ValueError("unsupported identity channel")
         chat = str(message.chat_id)

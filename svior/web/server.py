@@ -32,6 +32,8 @@ def _collect_secrets(config) -> list[str]:
         value = getattr(config, section, None)
         if value is not None and getattr(value, "api_key", None):
             secrets.append(value.api_key)
+    if getattr(config, "feishu", None) and config.feishu.resolve_secret():
+        secrets.append(config.feishu.resolve_secret())
     if getattr(config, "napcat", None) and config.napcat.token:
         secrets.append(config.napcat.token)
     if getattr(config, "llm", None):
@@ -138,13 +140,15 @@ def create_server(app, *, static_dir: Path | None = None, manage_lifecycle: bool
         # by *_configured booleans before leaving the runtime.
         saved, revision, pending = (app.settings_view() if hasattr(app, "settings_view") else (app.config, 0, []))
         public = dataclasses.asdict(saved)
-        for section in ("llm", "napcat", "embedding", "planner", "executor", "reviewer"):
+        for section in ("llm", "feishu", "napcat", "embedding", "planner", "executor", "reviewer"):
             values = public.get(section, {})
-            for key in ("api_key", "token"):
+            for key in ("api_key", "token", "app_secret"):
                 secret = values.pop(key, None)
                 if secret is not None:
                     values[f"{key}_configured"] = bool(secret)
         public["llm"]["api_key_configured"] = bool(saved.llm.resolve_key())
+        if "feishu" in public:
+            public["feishu"]["app_secret_configured"] = bool(saved.feishu.resolve_secret())
         public["_revision"] = revision
         public["_effective"] = {"restart_required": pending}
         return wire(public, headers={"Cache-Control": "no-store"})

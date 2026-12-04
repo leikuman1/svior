@@ -110,7 +110,7 @@ class RuntimeEngine:
                        fallback_models=list(fallbacks))
 
     def _redact(self, text: str) -> str:
-        keys = {self.config.llm.resolve_key()}
+        keys = {self.config.llm.resolve_key(), self.config.feishu.resolve_secret()}
         keys.update(getattr(self.config, role).api_key for role in self.clients)
         for key in keys:
             if key:
