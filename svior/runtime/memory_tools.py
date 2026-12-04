@@ -24,7 +24,8 @@ def memory_tool_specs(names: set[str]) -> list[dict]:
     specs = {
         "memory_search": (
             "Search long-term memory in the current allowed scopes. "
-            "Use this on demand when prior facts, preferences, or task summaries are relevant.",
+            "Use this on demand when prior facts, preferences, or task summaries are relevant. "
+            "Check scope_total and exhausted in the response before repeating searches.",
             {
                 "query": {"type": "string", "description": "Search query text."},
                 "layers": {
@@ -135,7 +136,7 @@ class MemoryToolRunner:
                 if layer in self.allowed_layers
             ]
         if not layers:
-            return json.dumps({"results": [], "count": 0}, ensure_ascii=False)
+            return json.dumps({"results": [], "count": 0, "scope_total": 0, "exhausted": True}, ensure_ascii=False)
 
         raw_limit = args.get("limit", 8)
         if isinstance(raw_limit, bool) or not isinstance(raw_limit, int):
@@ -149,6 +150,22 @@ class MemoryToolRunner:
             profile_layers = [layer for layer in ("preference", "semantic_fact") if layer in layers]
             if profile_layers:
                 search_targets.append((self.personal_scope, profile_layers))
+
+        # Count unique active records across allowed scopes/layers so the model
+        # knows immediately when memory is empty or fully returned.
+        all_candidate_ids: set[str] = set()
+        for source_scope, target_layers in search_targets:
+            target_set = set(target_layers)
+            for rec in await self.memory.list(scope=source_scope):
+                if rec.layer.value in target_set:
+                    all_candidate_ids.add(rec.id)
+        scope_total = len(all_candidate_ids)
+
+        if scope_total == 0:
+            return json.dumps(
+                {"results": [], "count": 0, "scope_total": 0, "exhausted": True},
+                ensure_ascii=False,
+            )
 
         results: list[dict] = []
         seen_ids: set[str] = set()
@@ -178,7 +195,16 @@ class MemoryToolRunner:
                 remaining -= len(content)
                 if remaining <= 0:
                     break
-        return json.dumps({"results": results, "count": len(results)}, ensure_ascii=False)
+        exhausted = len(results) >= scope_total
+        return json.dumps(
+            {
+                "results": results,
+                "count": len(results),
+                "scope_total": scope_total,
+                "exhausted": exhausted,
+            },
+            ensure_ascii=False,
+        )
 
     async def _save(self, args: dict) -> str:
         content = args.get("content")

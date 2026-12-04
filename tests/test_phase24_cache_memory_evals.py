@@ -149,11 +149,14 @@ async def test_memory_tools_end_to_end_and_strict_scope_isolation(tmp_path):
 
         found = json.loads(await runner.execute("memory_search", {"query": "uv Python"}))
         assert found["count"] == 1
+        assert found["scope_total"] == 1
+        assert found["exhausted"] is True
         assert found["results"][0]["id"] == saved["id"]
 
         # Must never read or revoke records outside active scopes.
         cross_search = json.loads(await runner.execute("memory_search", {"query": "SECRET"}))
         assert cross_search["count"] == 0
+        assert cross_search["scope_total"] == 1
         with pytest.raises(PermissionError):
             await runner.execute("memory_revoke", {"memory_id": other_rec.id})
 
