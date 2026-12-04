@@ -585,6 +585,36 @@ class SviorApp:
             return False
         return await self.nodes.forget_node(node_id)
 
+    async def generate_node_pairing(self, *, host_hint: str = ""):
+        """Generate and persist a fresh high-entropy pairing token + pair_code."""
+        import base64
+        import secrets
+
+        token = "svnode_" + secrets.token_urlsafe(24)
+        async with self._settings_lock:
+            revision = self._config_revision
+        await self.save_settings({
+            "_revision": revision,
+            "nodes": {"enabled": True, "token": token},
+        })
+        payload: dict[str, object] = {"v": 1, "token": token}
+        clean_host = (host_hint or "").strip()
+        if clean_host.startswith(("http://", "https://")):
+            payload["mode"] = "direct"
+            payload["url"] = clean_host.rstrip("/")
+        elif clean_host:
+            payload["mode"] = "ssh"
+            payload["ssh_host"] = clean_host
+        encoded = base64.urlsafe_b64encode(
+            json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ).decode("ascii").rstrip("=")
+        return {
+            "ok": True,
+            "token": token,
+            "pair_code": f"svior-pair:{encoded}",
+            "revision": self._config_revision,
+        }
+
     def settings_view(self):
         return self._saved_config, self._config_revision, self._restart_required
 

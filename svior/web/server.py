@@ -322,6 +322,21 @@ def create_server(app, *, static_dir: Path | None = None, manage_lifecycle: bool
     async def forget_node(node_id: str):
         return {"ok": await facade("forget_node")(node_id=node_id)}
 
+    @web.post("/api/nodes/pair")
+    async def generate_node_pairing(request: Request):
+        body = {}
+        try:
+            parsed = await request.json()
+            if isinstance(parsed, dict):
+                body = parsed
+        except ValueError:
+            pass
+        host_hint = string_field(body, "host_hint", maximum=256) if "host_hint" in body else ""
+        # Intentionally returns the newly minted pairing token/code once to the
+        # caller; GET /api/config continues to expose only token_configured.
+        result = await facade("generate_node_pairing")(host_hint=host_hint)
+        return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
+
     @web.websocket("/api/nodes/ws")
     async def nodes_ws(ws: WebSocket):
         if not hasattr(app, "nodes"):

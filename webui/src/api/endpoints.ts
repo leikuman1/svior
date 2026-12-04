@@ -36,6 +36,15 @@ export function forgetNode(nodeId: string): Promise<{ ok: boolean }> {
   return apiRequest<{ ok: boolean }>("DELETE", `/api/nodes/${encodeURIComponent(nodeId)}`);
 }
 
+export function generateNodePairing(hostHint = ""): Promise<{
+  ok: boolean;
+  token: string;
+  pair_code: string;
+  revision: number;
+}> {
+  return apiRequest("POST", "/api/nodes/pair", hostHint ? { host_hint: hostHint } : {});
+}
+
 export function listSessions(cursor = "", limit = 40): Promise<PageResponse<SessionRecord>> {
   const params = new URLSearchParams({ limit: String(limit) });
   if (cursor) {

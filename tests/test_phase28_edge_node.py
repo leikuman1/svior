@@ -337,3 +337,47 @@ def test_phase27_legacy_default_migrates_to_include_node_wildcard(tmp_path):
     )
     loaded = SviorConfig.load(p27_path)
     assert "node:*" in loaded.governance.rules[0].allowed_tools
+
+
+@pytest.mark.asyncio
+async def test_node_pair_endpoint_mints_token_and_keeps_config_redacted(tmp_path):
+    import base64
+    from fastapi.testclient import TestClient
+
+    cfg_path = tmp_path / "svior.json"
+    cfg = SviorConfig(data_dir=str(tmp_path))
+    cfg.llm.api_key = "test-p28-pair-api-key"
+    cfg.save(cfg_path)
+
+    app = SviorApp(str(cfg_path))
+    await app.start()
+    try:
+        web = create_server(app)
+        with TestClient(web) as client:
+            res = client.post("/api/nodes/pair", json={"host_hint": "svior-agent"})
+            assert res.status_code == 200
+            body = res.json()
+            assert body["ok"] is True
+            token = body["token"]
+            pair_code = body["pair_code"]
+            assert token.startswith("svnode_")
+            assert pair_code.startswith("svior-pair:")
+
+            # Decode pair_code payload and verify structure.
+            raw_b64 = pair_code[len("svior-pair:"):]
+            padded = raw_b64 + "=" * (-len(raw_b64) % 4)
+            decoded = json.loads(base64.urlsafe_b64decode(padded))
+            assert decoded["token"] == token
+            assert decoded["ssh_host"] == "svior-agent"
+
+            # Verify live NodeRegistry accepts minted token immediately.
+            assert app.nodes.verify_token(f"Bearer {token}") is True
+
+            # GET /api/config must NEVER leak the raw minted token.
+            cfg_res = client.get("/api/config")
+            assert cfg_res.status_code == 200
+            assert token not in cfg_res.text
+            assert cfg_res.json()["nodes"]["token_configured"] is True
+    finally:
+        await app.stop()
+

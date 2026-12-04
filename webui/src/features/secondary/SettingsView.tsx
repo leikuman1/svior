@@ -15,6 +15,7 @@ interface SettingsViewProps {
   onSaveConfig: (revision: number, patch: Record<string, unknown>) => Promise<void>;
   onReloadMcp?: () => Promise<void>;
   onForgetNode?: (nodeId: string) => Promise<void>;
+  onGenerateNodePairing?: () => Promise<{ token: string; pair_code: string }>;
 }
 
 interface McpServerDraft {
@@ -99,6 +100,7 @@ export function SettingsView({
   onSaveConfig,
   onReloadMcp,
   onForgetNode,
+  onGenerateNodePairing,
 }: SettingsViewProps) {
   const [llmBaseUrl, setLlmBaseUrl] = useState("");
   const [llmModel, setLlmModel] = useState("");
@@ -118,6 +120,9 @@ export function SettingsView({
 
   const [nodesEnabled, setNodesEnabled] = useState(true);
   const [nodesToken, setNodesToken] = useState<SecretFieldState>(EMPTY_SECRET);
+  const [pairingBusy, setPairingBusy] = useState(false);
+  const [freshPair, setFreshPair] = useState<{ token: string; pair_code: string } | null>(null);
+  const [copiedPair, setCopiedPair] = useState(false);
 
   const [agentName, setAgentName] = useState("");
   const [persona, setPersona] = useState("");
@@ -757,14 +762,14 @@ export function SettingsView({
 
         <section className="pref-group">
           <div className="pref-group-header">
-            <h3>本机边缘节点（svior-node · 反向挂载）</h3>
+            <h3>桌面客户端与本机节点配对</h3>
             <Badge
               label={
                 nodesStatus && nodesStatus.total_nodes > 0
                   ? `${nodesStatus.online_nodes}/${nodesStatus.total_nodes} 在线 · ${nodesStatus.total_tools} 工具`
                   : config.nodes?.token_configured
-                    ? "等待节点连入"
-                    : "待配对 Token"
+                    ? "已配对 · 等待连入"
+                    : "待生成配对码"
               }
               variant={
                 nodesStatus && nodesStatus.online_nodes > 0
@@ -781,31 +786,86 @@ export function SettingsView({
               checked={nodesEnabled}
               onChange={(event) => setNodesEnabled(event.target.checked)}
             />
-            <span>启用边缘节点 WebSocket 网关（/api/nodes/ws，即时生效；未设 Token 时默认拒绝所有连入）</span>
+            <span>允许 Windows 桌面客户端（Svior Desktop）挂载本机白名单目录</span>
           </label>
-          <SecretField
-            label="节点配对 Token（也可用环境变量 SVIOR_NODE_TOKEN）"
-            configured={Boolean(config.nodes?.token_configured)}
-            state={nodesToken}
-            onChange={setNodesToken}
-          />
-          <div
-            style={{
-              border: "1px solid var(--border-subtle)",
-              borderRadius: "var(--radius-md)",
-              padding: "10px 12px",
-              fontSize: 12,
-              fontFamily: "var(--font-mono)",
-              overflowX: "auto",
-            }}
-          >
-            <div className="muted-text" style={{ marginBottom: 4, fontFamily: "var(--font-sans)" }}>
-              Windows 本机启动示例（配合 SSH 隧道或 HTTPS 反代）：
-            </div>
-            <code>
-              uv run svior-node --url ws://127.0.0.1:8000/api/nodes/ws --token &lt;配对Token&gt; --node-id win_pc --workspace antilog=D:\antilog
-            </code>
+          <div className="action-row" style={{ flexWrap: "wrap" }}>
+            {onGenerateNodePairing ? (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={pairingBusy}
+                onClick={async () => {
+                  setPairingBusy(true);
+                  setCopiedPair(false);
+                  try {
+                    const issued = await onGenerateNodePairing();
+                    setFreshPair(issued);
+                    if (navigator.clipboard?.writeText) {
+                      await navigator.clipboard.writeText(issued.pair_code).catch(() => {});
+                      setCopiedPair(true);
+                    }
+                  } finally {
+                    setPairingBusy(false);
+                  }
+                }}
+              >
+                {pairingBusy
+                  ? "生成中…"
+                  : config.nodes?.token_configured
+                    ? "重新生成并复制客户端配对码"
+                    : "一键生成并复制客户端配对码"}
+              </button>
+            ) : null}
+            <span className="muted-text" style={{ fontSize: 12 }}>
+              打开 Svior Desktop，粘贴配对码点击连接即可，无需命令行或手动配置端口。
+            </span>
           </div>
+          {freshPair ? (
+            <div
+              style={{
+                border: "1px solid var(--border-subtle)",
+                borderRadius: "var(--radius-md)",
+                padding: "10px 12px",
+                display: "flex",
+                flexDirection: "column",
+                gap: 6,
+              }}
+            >
+              <div className="action-row" style={{ justifyContent: "space-between" }}>
+                <span style={{ fontSize: 12, fontWeight: 500 }}>
+                  新配对码（仅本次显示，请粘贴到桌面客户端）：
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={async () => {
+                    if (navigator.clipboard?.writeText) {
+                      await navigator.clipboard.writeText(freshPair.pair_code).catch(() => {});
+                      setCopiedPair(true);
+                    }
+                  }}
+                >
+                  {copiedPair ? "已复制" : "复制配对码"}
+                </button>
+              </div>
+              <code style={{ fontSize: 11.5, wordBreak: "break-all", fontFamily: "var(--font-mono)" }}>
+                {freshPair.pair_code}
+              </code>
+            </div>
+          ) : null}
+          <details>
+            <summary className="muted-text" style={{ fontSize: 12, cursor: "pointer" }}>
+              手动填写 / 清除配对 Token
+            </summary>
+            <div style={{ marginTop: 8 }}>
+              <SecretField
+                label="自定义配对 Token（也可用环境变量 SVIOR_NODE_TOKEN）"
+                configured={Boolean(config.nodes?.token_configured)}
+                state={nodesToken}
+                onChange={setNodesToken}
+              />
+            </div>
+          </details>
           {nodesStatus && nodesStatus.nodes.length > 0 ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               {nodesStatus.nodes.map((node) => (

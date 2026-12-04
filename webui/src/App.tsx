@@ -16,6 +16,7 @@ import {
   fetchSnapshot,
   fetchTaskDetails,
   forgetNode,
+  generateNodePairing,
   getSession,
   listAllTasks,
   listSessions,
@@ -913,6 +914,12 @@ export function App() {
               } catch (error) {
                 showNotice((error as Error).message, true);
               }
+            }}
+            onGenerateNodePairing={async () => {
+              const result = await generateNodePairing();
+              await Promise.all([loadConfig(), loadSnapshot()]);
+              showNotice("已生成新的客户端配对码（旧配对码已失效）。");
+              return result;
             }}
           />
         ) : null}
