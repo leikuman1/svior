@@ -13,6 +13,8 @@ export function ModelPanel({ config, onSaveConfig }: ModelPanelProps) {
   const [llmBaseUrl, setLlmBaseUrl] = useState("");
   const [llmModel, setLlmModel] = useState("");
   const [llmKey, setLlmKey] = useState<SecretFieldState>(EMPTY_SECRET);
+  const [contextWindow, setContextWindow] = useState(128000);
+  const [compactTrigger, setCompactTrigger] = useState(100000);
 
   const [embedEnabled, setEmbedEnabled] = useState(false);
   const [embedBaseUrl, setEmbedBaseUrl] = useState("");
@@ -24,6 +26,8 @@ export function ModelPanel({ config, onSaveConfig }: ModelPanelProps) {
     setLlmBaseUrl(source.llm?.base_url ?? "");
     setLlmModel(source.llm?.model ?? "");
     setLlmKey(EMPTY_SECRET);
+    setContextWindow(source.llm?.context_window ?? 128000);
+    setCompactTrigger(source.llm?.compact_trigger_tokens ?? 100000);
     setEmbedEnabled(Boolean(source.embedding?.enabled));
     setEmbedBaseUrl(source.embedding?.base_url ?? "");
     setEmbedModel(source.embedding?.model ?? "");
@@ -38,6 +42,8 @@ export function ModelPanel({ config, onSaveConfig }: ModelPanelProps) {
     return (
       llmBaseUrl !== (config.llm?.base_url ?? "") ||
       llmModel !== (config.llm?.model ?? "") ||
+      contextWindow !== (config.llm?.context_window ?? 128000) ||
+      compactTrigger !== (config.llm?.compact_trigger_tokens ?? 100000) ||
       Boolean(llmKey.value) ||
       llmKey.clear ||
       embedEnabled !== Boolean(config.embedding?.enabled) ||
@@ -46,7 +52,18 @@ export function ModelPanel({ config, onSaveConfig }: ModelPanelProps) {
       Boolean(embedKey.value) ||
       embedKey.clear
     );
-  }, [config, llmBaseUrl, llmModel, llmKey, embedEnabled, embedBaseUrl, embedModel, embedKey]);
+  }, [
+    config,
+    llmBaseUrl,
+    llmModel,
+    contextWindow,
+    compactTrigger,
+    llmKey,
+    embedEnabled,
+    embedBaseUrl,
+    embedModel,
+    embedKey,
+  ]);
 
   async function handleSave() {
     setSaving(true);
@@ -54,6 +71,8 @@ export function ModelPanel({ config, onSaveConfig }: ModelPanelProps) {
       const llmPatch: Record<string, unknown> = {
         base_url: llmBaseUrl.trim(),
         model: llmModel.trim(),
+        context_window: Number(contextWindow),
+        compact_trigger_tokens: Number(compactTrigger),
       };
       if (llmKey.clear || llmKey.value) {
         llmPatch.api_key = llmKey.clear ? "" : llmKey.value;
@@ -114,6 +133,35 @@ export function ModelPanel({ config, onSaveConfig }: ModelPanelProps) {
           state={llmKey}
           onChange={setLlmKey}
         />
+        <div className="pref-grid">
+          <label className="field">
+            <span className="field-label">上下文窗口（tokens）</span>
+            <input
+              type="number"
+              min={2048}
+              max={2000000}
+              step={1000}
+              className="input"
+              value={contextWindow}
+              onChange={(event) => setContextWindow(Number(event.target.value))}
+            />
+          </label>
+          <label className="field">
+            <span className="field-label">自动压缩阈值（tokens）</span>
+            <input
+              type="number"
+              min={512}
+              max={1999000}
+              step={1000}
+              className="input"
+              value={compactTrigger}
+              onChange={(event) => setCompactTrigger(Number(event.target.value))}
+            />
+          </label>
+        </div>
+        <p className="muted-text" style={{ margin: 0, fontSize: 12 }}>
+          对话历史默认只追加、不滑窗截断以保护 KV-Cache；输入达到自动压缩阈值后，复用原前缀生成结构化摘要并落盘检查点。
+        </p>
       </section>
 
       <section className="pref-group">

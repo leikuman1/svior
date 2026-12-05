@@ -47,7 +47,9 @@ class LLMConfig:
     request_timeout: float = 120.0
     max_turns: int = 24                # agent loop bound
     temperature: float = 0.3
-    max_context_chars: int = 48_000
+    context_window: int = 128_000      # model context window in tokens (configurable up to 1M+)
+    compact_trigger_tokens: int = 100_000  # auto prefix-preserving compaction threshold in tokens
+    max_context_chars: int = 512_000   # safety char ceiling scaled with context_window
     stream_usage: bool = True          # request stream_options.include_usage for cache metrics
 
     def resolve_key(self) -> str:
@@ -73,10 +75,11 @@ class EmbeddingConfig:
 
 @dataclass
 class ContextConfig:
-    recent_turns: int = 12
-    history_chars: int = 12000
-    resident_chars: int = 4000
-    recall_chars: int = 6000
+    recent_turns: int = 10_000         # append-only default; compaction manages long windows
+    history_chars: int = 2_000_000     # append-only default; no destructive head-trimming
+    resident_chars: int = 8_000        # internal safety cap for resident preferences in system
+    recall_chars: int = 8_000          # internal safety cap for memory_search output
+    compact_keep_turns: int = 4        # recent raw turns retained alongside compaction summary
     consolidate: bool = False          # legacy regex extraction disabled; model manages memory via tools
     auto_recall: bool = False          # optional per-turn recall appended to user message (never system)
 
@@ -179,7 +182,7 @@ class PolicyRule:
     rate_per_minute: int = 12            # inbound msgs per chat
     allow_task_spawn: bool = True
     model: str = ""  # optional model override per identity
-    max_tokens: int = 32000
+    max_tokens: int = 500_000
     knowledge_scopes: list[str] = field(default_factory=list)  # explicit extra sources
 
 
@@ -269,6 +272,25 @@ class SviorConfig:
             if rule.match == "default" and frozenset(rule.allowed_tools) in _LEGACY_DEFAULT_TOOL_SETS:
                 denied = set(rule.denied_tools)
                 rule.allowed_tools = [t for t in stock if t not in denied]
+            if rule.match == "default" and rule.max_tokens == 32_000:
+                rule.max_tokens = 500_000
+        # Upgrade untouched pre-Phase-32 small-window defaults (48K chars / 12-turn trim)
+        # while honoring explicit custom user overrides.
+        raw_llm = raw.get("llm") if isinstance(raw.get("llm"), dict) else {}
+        if "context_window" not in raw_llm and cfg.llm.max_context_chars == 48_000:
+            cfg.llm.max_context_chars = 512_000
+        raw_ctx = raw.get("context") if isinstance(raw.get("context"), dict) else {}
+        if (
+            raw_ctx.get("recent_turns") == 12
+            and raw_ctx.get("history_chars") == 12_000
+            and "compact_keep_turns" not in raw_ctx
+        ):
+            cfg.context.recent_turns = 10_000
+            cfg.context.history_chars = 2_000_000
+            if raw_ctx.get("resident_chars") == 4_000:
+                cfg.context.resident_chars = 8_000
+            if raw_ctx.get("recall_chars") == 6_000:
+                cfg.context.recall_chars = 8_000
         return cfg
 
 

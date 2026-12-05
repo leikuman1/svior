@@ -33,8 +33,10 @@ interface MutableEntry {
   content: string;
   reasoning: string;
   reasoningDone: boolean;
-  reasoningStartTs: number | null;
+  reasoningSegStartTs: number | null;
+  reasoningAccumMs: number;
   reasoningMs: number;
+  reasoningWasPaused: boolean;
   tools: ToolStepRecord[];
 }
 
@@ -55,10 +57,28 @@ function createEntry(requestId: string): MutableEntry {
     content: "",
     reasoning: "",
     reasoningDone: false,
-    reasoningStartTs: null,
+    reasoningSegStartTs: null,
+    reasoningAccumMs: 0,
     reasoningMs: 0,
+    reasoningWasPaused: false,
     tools: [],
   };
+}
+
+function closeReasoningSegment(entry: MutableEntry, now: number): void {
+  if (entry.reasoningSegStartTs !== null) {
+    entry.reasoningAccumMs += Math.max(0, now - entry.reasoningSegStartTs);
+    entry.reasoningSegStartTs = null;
+    entry.reasoningMs = Math.round(entry.reasoningAccumMs);
+  }
+  if (entry.reasoning) {
+    entry.reasoningWasPaused = true;
+  }
+}
+
+function activeReasoningMs(entry: MutableEntry, now: number): number {
+  const open = entry.reasoningSegStartTs !== null ? Math.max(0, now - entry.reasoningSegStartTs) : 0;
+  return Math.round(entry.reasoningAccumMs + open);
 }
 
 function emitSession(sessionId: string): void {
@@ -148,22 +168,33 @@ export const streamStore = {
     const now = performance.now();
 
     if (channel === "reasoning") {
-      if (current.reasoningStartTs === null) {
-        current.reasoningStartTs = now;
+      if (current.reasoningSegStartTs === null) {
+        current.reasoningSegStartTs = now;
+        if (!payload.reset && current.reasoningWasPaused && current.reasoning && !current.reasoning.endsWith("\n")) {
+          current.reasoning = `${current.reasoning}\n\n`;
+        }
+        current.reasoningWasPaused = false;
       }
       current.reasoning = payload.reset ? delta : `${current.reasoning}${delta}`;
-      current.reasoningMs = Math.max(0, Math.round(now - current.reasoningStartTs));
+      current.reasoningMs = activeReasoningMs(current, now);
       current.reasoningDone = false;
     } else {
-      if (!current.reasoningDone && current.reasoningStartTs !== null) {
-        current.reasoningMs = Math.max(0, Math.round(now - current.reasoningStartTs));
-      }
+      closeReasoningSegment(current, now);
       current.content = payload.reset ? delta : `${current.content}${delta}`;
       if (current.content) {
         current.reasoningDone = true;
       }
     }
 
+    scheduleFlush(sessionId);
+  },
+
+  pauseReasoning(sessionId: string): void {
+    const entry = entries.get(sessionId);
+    if (!entry || entry.reasoningSegStartTs === null) {
+      return;
+    }
+    closeReasoningSegment(entry, performance.now());
     scheduleFlush(sessionId);
   },
 
@@ -178,6 +209,9 @@ export const streamStore = {
     }
     const displayName = String(payload.display_name || name);
     const current = ensureEntry(sessionId, String(payload.request_id ?? ""));
+    // Pause reasoning timer while tools execute so tool latency is never
+    // miscounted as model thinking duration.
+    closeReasoningSegment(current, performance.now());
     const existing = current.tools.find((t) => t.callId === callId);
     if (!existing) {
       current.tools.push({
@@ -237,13 +271,11 @@ export const streamStore = {
   clearSession(sessionId: string): void {
     const entry = entries.get(sessionId);
     if (entry && entry.requestId && (entry.reasoning || entry.tools.length > 0)) {
-      const finalMs =
-        entry.reasoningMs ||
-        (entry.reasoningStartTs !== null ? Math.max(0, Math.round(performance.now() - entry.reasoningStartTs)) : 0);
+      closeReasoningSegment(entry, performance.now());
       completedTraces.set(entry.requestId, {
         requestId: entry.requestId,
         reasoning: entry.reasoning,
-        reasoningMs: finalMs,
+        reasoningMs: entry.reasoningMs,
         tools: entry.tools.map((t) => ({ ...t })),
       });
       while (completedTraces.size > MAX_RETAINED_TRACES) {

@@ -27,8 +27,6 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from .bus import EventBus
 from .config import NodesConfig
-from .runtime.registry import ToolDescriptor, normalize_parameters_schema, sanitize_wire_name
-from .runtime.tools import bounded
 from .storage import Storage
 from .types import Artifact, Event, EventKind, new_id, now
 
@@ -56,6 +54,10 @@ class NodeOfflineError(RuntimeError):
         super().__init__(
             f"Edge node '{node_id}' is currently offline (tool {canonical_name})."
         )
+
+
+from .runtime.registry import ToolDescriptor, normalize_parameters_schema, sanitize_wire_name  # noqa: E402
+from .runtime.tools import bounded  # noqa: E402
 
 
 @dataclass
@@ -88,6 +90,7 @@ class NodeRegistry:
         self._manifests: dict[str, dict[str, Any]] = {}
         self._descriptors: dict[str, ToolDescriptor] = {}
         self._pending: dict[str, tuple[str, asyncio.Future]] = {}
+        self._pending_conn: dict[str, _NodeConnection] = {}
         self._on_online: list[NodeOnlineHook] = []
 
     def add_online_hook(self, hook: NodeOnlineHook) -> None:
@@ -126,7 +129,17 @@ class NodeRegistry:
                     self._manifests[node_id] = manifest
             self._rebuild_descriptors()
 
+    def _fail_pending_for_conn(self, dead: _NodeConnection, reason: str = "rpc") -> None:
+        """Immediately fail any in-flight RPCs sent over a closed or superseded WS."""
+        for action_id, target_conn in list(self._pending_conn.items()):
+            if target_conn is dead:
+                self._pending_conn.pop(action_id, None)
+                pair = self._pending.pop(action_id, None)
+                if pair is not None and not pair[1].done():
+                    pair[1].set_exception(NodeOfflineError(pair[0], reason, action_id))
+
     async def stop(self) -> None:
+        self._pending_conn.clear()
         for action_id in list(self._pending):
             node_id, fut = self._pending.pop(action_id)
             if not fut.done():
@@ -236,6 +249,9 @@ class NodeRegistry:
 
         previous = self._online.get(node_id)
         if previous is not None and previous.ws is not ws:
+            # Fail-fast any RPC already sent over the superseded WS instead of
+            # waiting for the 60s RPC timeout.
+            self._fail_pending_for_conn(previous, "session_replaced")
             try:
                 await previous.ws.close(code=1000, reason="Replaced by newer node session")
             except Exception:
@@ -295,6 +311,7 @@ class NodeRegistry:
                     conn = await self._register_hello(ws, frame)
                 elif msg_type == "rpc_result":
                     action_id = str(frame.get("action_id") or "")
+                    self._pending_conn.pop(action_id, None)
                     pair = self._pending.pop(action_id, None)
                     if pair is not None and not pair[1].done():
                         pair[1].set_result(frame)
@@ -307,13 +324,10 @@ class NodeRegistry:
             except Exception:
                 pass
         finally:
+            if conn is not None:
+                self._fail_pending_for_conn(conn, "disconnected")
             if conn is not None and self._online.get(conn.node_id) is conn:
                 del self._online[conn.node_id]
-                for action_id, (target_node, fut) in list(self._pending.items()):
-                    if target_node == conn.node_id:
-                        self._pending.pop(action_id, None)
-                        if not fut.done():
-                            fut.set_exception(NodeOfflineError(conn.node_id, "rpc", action_id))
                 if self.bus is not None:
                     await self.bus.publish(
                         Event(
@@ -326,6 +340,7 @@ class NodeRegistry:
         """Remove an offline node from persisted known manifests."""
         if node_id in self._online:
             conn = self._online.pop(node_id)
+            self._fail_pending_for_conn(conn, "node_removed")
             try:
                 await conn.ws.close(code=1000, reason="Node removed")
             except Exception:
@@ -345,15 +360,18 @@ class NodeRegistry:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future = loop.create_future()
         self._pending[action_id] = (node_id, fut)
+        self._pending_conn[action_id] = conn
         timeout = max(2.0, min(float(self.config.rpc_timeout or 60.0), 300.0))
         try:
             await conn.send_json(payload)
             return await asyncio.wait_for(fut, timeout=timeout)
         except TimeoutError:
             self._pending.pop(action_id, None)
+            self._pending_conn.pop(action_id, None)
             raise TimeoutError(f"Edge node '{node_id}' RPC timed out after {timeout:g}s.") from None
         except Exception:
             self._pending.pop(action_id, None)
+            self._pending_conn.pop(action_id, None)
             raise
 
     # ------------------------------------------------------------------

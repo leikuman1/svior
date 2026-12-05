@@ -31,6 +31,12 @@ function cacheStatusBadge(status: string): { label: string; variant: "ok" | "war
   if (status === "prefix_stable") {
     return { label: "前缀稳定", variant: "ok" };
   }
+  if (status === "compaction_cached") {
+    return { label: "前缀复用压缩", variant: "ok" };
+  }
+  if (status === "compaction") {
+    return { label: "摘要压缩", variant: "default" };
+  }
   if (status === "first_turn") {
     return { label: "首轮建缓存", variant: "default" };
   }
@@ -41,7 +47,7 @@ function cacheStatusBadge(status: string): { label: string; variant: "ok" | "war
     return { label: "工具集变化", variant: "warn" };
   }
   if (status === "history_trimmed") {
-    return { label: "历史已裁剪", variant: "warn" };
+    return { label: "历史已压缩", variant: "default" };
   }
   return { label: "前缀变更", variant: "warn" };
 }
@@ -152,10 +158,13 @@ export const ContextWindowPanel = memo(function ContextWindowPanel({
   const badge = cacheStatusBadge(active.cache_status);
   const turnPct = Math.round((active.usage.cache_hit_ratio ?? 0) * 100);
   const totalPct = stats && stats.calls > 0 ? Math.round((stats.cache_hit_ratio ?? 0) * 100) : turnPct;
-  const charPct =
-    active.budget.max_context_chars > 0
-      ? Math.min(100, Math.round((active.budget.total_chars / active.budget.max_context_chars) * 100))
-      : 0;
+  const contextWindow = active.budget.context_window && active.budget.context_window > 0
+    ? active.budget.context_window
+    : 128_000;
+  const compactTrigger = active.budget.compact_trigger_tokens && active.budget.compact_trigger_tokens > 0
+    ? active.budget.compact_trigger_tokens
+    : 100_000;
+  const windowPct = Math.min(100, Math.round(((active.usage.prompt_tokens ?? 0) / contextWindow) * 100));
   const recentRatios = stats?.recent_ratios ?? [];
 
   return (
@@ -192,12 +201,12 @@ export const ContextWindowPanel = memo(function ContextWindowPanel({
           </div>
           <div className="ctx-kpi">
             <span className="ctx-kpi-label">窗口占比</span>
-            <strong className="ctx-kpi-val">{charPct}%</strong>
+            <strong className="ctx-kpi-val">{windowPct}%</strong>
             <span
               className="ctx-kpi-sub"
-              title={`已用 ${active.budget.total_chars} / 上限 ${active.budget.max_context_chars} 字符`}
+              title={`输入 ${active.usage.prompt_tokens} / 上下文窗口 ${contextWindow} tokens（满 ${compactTrigger} 自动压缩）`}
             >
-              {fmtK(active.budget.total_chars)}/{fmtK(active.budget.max_context_chars)}
+              {fmtK(active.usage.prompt_tokens)}/{fmtK(contextWindow)}
             </span>
           </div>
         </div>
@@ -239,7 +248,8 @@ export const ContextWindowPanel = memo(function ContextWindowPanel({
               className={`ctx-step-btn${selectedIndex === idx ? " is-active" : ""}`}
               onClick={() => setSelectedIndex(idx)}
             >
-              {idx === 0 ? "最新" : `-${idx}`} · {Math.round((snap.usage.cache_hit_ratio ?? 0) * 100)}%
+              {snap.call_kind === "compaction" ? "压缩" : idx === 0 ? "最新" : `-${idx}`} ·{" "}
+              {Math.round((snap.usage.cache_hit_ratio ?? 0) * 100)}%
             </button>
           ))}
         </div>

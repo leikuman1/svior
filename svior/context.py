@@ -40,6 +40,7 @@ class ContextHub:
         self._uuid: str | None = None
         self._start_lock = asyncio.Lock()
         self._locks: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+        self._history_cache: dict[str, tuple[int, list[dict]]] = {}
 
     def _lock(self, scope: str) -> asyncio.Lock:
         lock = self._locks.get(scope)
@@ -70,8 +71,8 @@ class ContextHub:
 
     def _limits(self) -> dict:
         cfg = self.config.context
-        return {"recent_turns": _budget(cfg.recent_turns, 100),
-                "history_chars": _budget(cfg.history_chars, 100_000),
+        return {"recent_turns": _budget(cfg.recent_turns, 10_000),
+                "history_chars": _budget(cfg.history_chars, 4_000_000),
                 "resident_chars": _budget(cfg.resident_chars, 32_000),
                 "recall_chars": _budget(cfg.recall_chars, 32_000)}
 
@@ -123,9 +124,70 @@ class ContextHub:
             remaining -= size
         return list(reversed(selected))
 
+    @staticmethod
+    def _flatten_entries(entries: list[dict]) -> list[dict]:
+        turns: list[dict] = []
+        for entry in entries:
+            kind = entry.get("kind")
+            payload = entry.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            if kind == "compaction":
+                summary = str(payload.get("summary") or "").strip()
+                if summary:
+                    turns.append({
+                        "user": f"[Earlier conversation compacted]\n{summary}",
+                        "assistant": "Understood. I have the compacted context summary and will continue from here.",
+                        "id": str(payload.get("id") or ""),
+                        "ts": float(entry.get("ts") or 0.0),
+                        "is_compaction": True,
+                    })
+                for kept in payload.get("kept_turns") or []:
+                    if isinstance(kept, dict) and "user" in kept and "assistant" in kept:
+                        turns.append(dict(kept))
+            elif kind == "turn" and "user" in payload and "assistant" in payload:
+                turns.append(dict(payload))
+        return turns
+
+    def _put_cache(self, scope: str, version: int, turns: list[dict]) -> None:
+        self._history_cache.pop(scope, None)
+        self._history_cache[scope] = (version, list(turns))
+        while len(self._history_cache) > 128:
+            oldest = next(iter(self._history_cache))
+            self._history_cache.pop(oldest, None)
+
+    async def _load_turns_raw(self, scope: str) -> list[dict]:
+        # Fast path: in-memory cache hit verified by O(1) Storage version check (0 disk I/O).
+        cached = self._history_cache.get(scope)
+        if cached is not None and cached[0] == self.storage.context_version(scope):
+            return list(cached[1])
+
+        entries, ver = await self.storage.load_active_context_entries(scope)
+        if not entries:
+            legacy_raw = await self.storage.kv_get(self._history_key(scope))
+            if legacy_raw:
+                try:
+                    legacy_list = json.loads(legacy_raw)
+                except ValueError:
+                    legacy_list = []
+                if isinstance(legacy_list, list) and legacy_list:
+                    batch = [
+                        ("turn", dict(item), float(item.get("ts") or time.time()))
+                        for item in legacy_list
+                        if isinstance(item, dict) and "user" in item and "assistant" in item
+                    ]
+                    if batch:
+                        await self.storage.append_context_entries_batch(scope, batch)
+                        await self.storage.kv_set(self._history_key(scope), "")
+                        entries, ver = await self.storage.load_active_context_entries(scope)
+
+        turns = self._flatten_entries(entries)
+        self._put_cache(scope, ver, turns)
+        return list(turns)
+
     async def _history(self, scope: str) -> list[dict]:
-        raw = await self.storage.kv_get(self._history_key(scope))
-        return self._trim(json.loads(raw)) if raw else []
+        raw = await self._load_turns_raw(scope)
+        return self._trim(raw)
 
     @staticmethod
     def personal_scope(scope: str) -> str:
@@ -219,8 +281,9 @@ class ContextHub:
         model_reminder: str = "",
         env_state: dict | None = None,
     ) -> None:
-        """Record a successful chat pair to rolling history, atomically
-        committing any frozen model_reminder and session env_fingerprint.
+        """Write-through append of one completed turn into SQLite WAL
+        (``context_entries``) and the in-memory scope cache, atomically
+        committing any frozen ``model_reminder`` and ``env_fingerprint``.
 
         Long-term memory persistence (preferences, facts, summaries) is owned
         by model-driven memory tools rather than regex extraction.
@@ -229,28 +292,91 @@ class ContextHub:
         if not isinstance(user, str) or not isinstance(assistant, str) or not user.strip() or not assistant.strip():
             raise ValueError("a completed nonempty user/assistant pair is required")
         async with self._lock(scope):
-            turn_id = str(uuid.uuid4())
-            turn: dict = {"user": user, "assistant": assistant, "id": turn_id, "ts": time.time()}
-            if isinstance(model_reminder, str) and model_reminder:
-                turn["model_reminder"] = model_reminder
-            key = self._history_key(scope)
+            limits = self._limits()
             extras = (
                 {self._env_key(scope): json.dumps(env_state, ensure_ascii=False)}
                 if isinstance(env_state, dict) and isinstance(env_state.get("fingerprint"), str)
                 else None
             )
-            # CAS also protects pairs against another ContextHub/process writing,
-            # and commits history + env baseline in one atomic SQLite transaction.
-            while True:
-                previous = await self.storage.kv_get(key)
-                turns = self._trim((json.loads(previous) if previous else []) + [turn])
-                encoded = json.dumps(turns, ensure_ascii=False)
+            if limits["recent_turns"] == 0 or limits["history_chars"] < 2:
+                ver = await self.storage.clear_context_entries(scope)
                 if extras:
-                    committed = await self.storage.kv_compare_set(key, previous, encoded, extras=extras)
-                else:
-                    committed = await self.storage.kv_compare_set(key, previous, encoded)
-                if committed:
-                    break
+                    for ek, ev in extras.items():
+                        await self.storage.kv_set(ek, ev)
+                self._put_cache(scope, ver, [])
+                return
+
+            # Ensure one-time migration of any legacy kv history before appending.
+            base_turns = await self._load_turns_raw(scope)
+            cached = self._history_cache.get(scope)
+            base_ver = cached[0] if cached is not None else -1
+
+            turn_id = str(uuid.uuid4())
+            stamp = time.time()
+            turn: dict = {"user": user, "assistant": assistant, "id": turn_id, "ts": stamp}
+            if isinstance(model_reminder, str) and model_reminder:
+                turn["model_reminder"] = model_reminder
+
+            # 1. Commit sequentially into SQLite WAL first (crash-recoverable).
+            _, new_ver = await self.storage.append_context_entry(
+                scope, "turn", turn, extras_kv=extras, ts=stamp,
+            )
+            # 2. Update in-memory cache immediately if no concurrent writer raced us.
+            if new_ver == base_ver + 1:
+                self._put_cache(scope, new_ver, base_turns + [turn])
+            else:
+                self._history_cache.pop(scope, None)
+
+    async def record_compaction(
+        self,
+        scope: str,
+        summary: str,
+        *,
+        keep_turns: int | None = None,
+    ) -> dict:
+        """Persist a compaction checkpoint row into SQLite WAL ``context_entries``
+        and refresh the in-memory cache.
+
+        UI chat history in the ``messages`` table is never altered. Only model
+        working context moves forward to ``[compaction_summary] + recent_kept_turns``
+        so subsequent turns remain append-only and lock onto a fresh KV-Cache prefix.
+        """
+        scope = _scope(scope)
+        clean_summary = sanitize_system_reminders(str(summary or "").strip())
+        if not clean_summary:
+            raise ValueError("compaction summary must be nonempty")
+        async with self._lock(scope):
+            current = await self._load_turns_raw(scope)
+            keep_n = (
+                max(0, int(keep_turns))
+                if keep_turns is not None
+                else max(0, int(getattr(self.config.context, "compact_keep_turns", 4)))
+            )
+            raw_turns = [t for t in current if not t.get("is_compaction")]
+            kept = raw_turns[-keep_n:] if keep_n > 0 else []
+            compacted_count = max(0, len(current) - len(kept))
+            checkpoint_id = str(uuid.uuid4())
+            stamp = time.time()
+            payload = {
+                "id": checkpoint_id,
+                "summary": clean_summary,
+                "kept_turns": kept,
+                "compacted_turns": compacted_count,
+                "ts": stamp,
+            }
+            entry_id, new_ver = await self.storage.append_context_entry(
+                scope, "compaction", payload, ts=stamp,
+            )
+            new_turns = self._flatten_entries([
+                {"id": entry_id, "kind": "compaction", "payload": payload, "ts": stamp}
+            ])
+            self._put_cache(scope, new_ver, new_turns)
+            return {
+                "entry_id": entry_id,
+                "checkpoint_id": checkpoint_id,
+                "compacted_turns": compacted_count,
+                "kept_turns": len(kept),
+            }
 
     @staticmethod
     def _binding(channel: str, external_id: str) -> tuple[str, str]:

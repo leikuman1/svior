@@ -143,9 +143,10 @@ async def test_reasoning_streams_to_ui_redacted_and_never_enters_history(tmp_pat
             assert "[REDACTED]" in combined_reasoning
             assert "先思考一下" in combined_reasoning
 
-            # Reasoning MUST NEVER be stored in context:history:local or sent back on Turn 2.
-            raw_history = await app.storage.kv_get("context:history:local")
-            assert raw_history is not None
+            # Reasoning MUST NEVER be stored in WAL context_entries or sent back on Turn 2.
+            entries, _ = await app.storage.load_active_context_entries("local")
+            raw_history = json.dumps(entries, ensure_ascii=False)
+            assert entries
             assert "先思考一下" not in raw_history
             assert "太阳系有八大行星" in raw_history
 

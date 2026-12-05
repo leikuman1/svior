@@ -319,7 +319,8 @@ async def test_env_change_atomic_commit_frozen_replay_and_ui_isolation(tmp_path)
         assert captured[-2]["messages"][:4] == captured[-1]["messages"][:4]
 
         # Raw stored turn['user'] keeps clean user text, isolated from model_reminder.
-        raw_turns = json.loads(await app.storage.kv_get("context:history:local"))
+        entries, _ = await app.storage.load_active_context_entries("local")
+        raw_turns = [e["payload"] for e in entries if e["kind"] == "turn"]
         assert raw_turns[1]["user"] == "Retryable turn"
         assert "<system-reminder>" not in raw_turns[1]["user"]
         assert "<system-reminder>" in raw_turns[1]["model_reminder"]

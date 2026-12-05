@@ -50,7 +50,12 @@ def _diagnose_cache_status(
     tools_hash: str,
     history_count: int,
     history_prefix_hash: str,
+    call_kind: str = "chat",
 ) -> tuple[str, str]:
+    if call_kind == "compaction":
+        if previous is not None and previous.get("system_hash") == system_hash and previous.get("tools_hash") == tools_hash:
+            return "compaction_cached", "前缀复用摘要压缩（System 与工具缓存未中断）"
+        return "compaction", "上下文摘要压缩"
     if previous is None:
         return "first_turn", "首轮调用，建立缓存前缀"
     if previous.get("system_hash") != system_hash:
@@ -59,7 +64,7 @@ def _diagnose_cache_status(
         return "tools_changed", "绑定工具或 Schema 已变化，工具段之后缓存重建"
     prev_hist_count = int(previous.get("history_count", 0) or 0)
     if history_count < prev_hist_count:
-        return "history_trimmed", "历史窗口发生裁剪，旧前缀偏移"
+        return "history_trimmed", "历史已压缩或裁剪，System 与工具前缀保持稳定"
     if history_count == prev_hist_count and previous.get("history_prefix_hash") != history_prefix_hash:
         return "history_changed", "历史消息内容发生变化"
     return "prefix_stable", "System 与工具前缀逐字节一致"
@@ -80,6 +85,9 @@ def build_context_debug_snapshot(
     bound_descriptors: dict[str, Any],
     redact: Callable[[str], str],
     previous: dict[str, Any] | None = None,
+    call_kind: str = "chat",
+    context_window: int = 128_000,
+    compact_trigger_tokens: int = 100_000,
 ) -> dict[str, Any]:
     """Assemble a redacted, structured debug snapshot of one LLM invocation."""
     system_msgs = [m for m in wire_messages if m.get("role") == "system"]
@@ -108,6 +116,7 @@ def build_context_debug_snapshot(
         tools_hash=tools_hash,
         history_count=len(history_msgs),
         history_prefix_hash=history_prefix_hash,
+        call_kind=call_kind,
     )
 
     system_tokens_est = estimate_tokens(system_msgs) if system_msgs else 0
@@ -189,6 +198,7 @@ def build_context_debug_snapshot(
         "request_id": request_id or "",
         "model": model,
         "role": role,
+        "call_kind": call_kind,
         "env_fingerprint": env_fingerprint,
         "system_hash": system_hash,
         "tools_hash": tools_hash,
@@ -209,6 +219,8 @@ def build_context_debug_snapshot(
             "total_chars": total_wire_chars,
             "max_context_chars": int(budget_chars),
             "token_limit": int(token_limit),
+            "context_window": int(context_window),
+            "compact_trigger_tokens": int(compact_trigger_tokens),
         },
         "breakdown": {
             "system_tokens_est": system_tokens_est,

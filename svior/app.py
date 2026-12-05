@@ -794,6 +794,10 @@ class SviorApp:
         for value in [cfg.llm.max_turns, cfg.embedding.concurrency, cfg.embedding.max_input_chars]:
             if value <= 0:
                 raise ValueError("预算和循环上限必须大于零")
+        if not (2048 <= cfg.llm.context_window <= 2_000_000):
+            raise ValueError("模型上下文窗口须在 2,048 到 2,000,000 tokens 之间")
+        if not (512 <= cfg.llm.compact_trigger_tokens < cfg.llm.context_window):
+            raise ValueError("自动压缩阈值须大于等于 512 且小于上下文窗口上限")
         for value in asdict(cfg.context).values():
             if not isinstance(value, bool) and value < 0:
                 raise ValueError("上下文预算不能为负")

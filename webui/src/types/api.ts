@@ -193,6 +193,7 @@ export interface ContextDebugSnapshot {
   request_id: string;
   model: string;
   role: string;
+  call_kind?: string;
   env_fingerprint: string;
   system_hash: string;
   tools_hash: string;
@@ -213,6 +214,8 @@ export interface ContextDebugSnapshot {
     total_chars: number;
     max_context_chars: number;
     token_limit: number;
+    context_window?: number;
+    compact_trigger_tokens?: number;
   };
   breakdown: {
     system_tokens_est: number;
@@ -356,6 +359,8 @@ export interface PublicConfig {
     base_url?: string;
     model?: string;
     api_key_configured?: boolean;
+    context_window?: number;
+    compact_trigger_tokens?: number;
   };
   embedding?: {
     enabled?: boolean;

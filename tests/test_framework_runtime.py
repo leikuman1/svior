@@ -71,8 +71,11 @@ async def test_framework_compaction_is_metered_and_run_private(engine, tmp_path)
     def handler(request):
         body = json.loads(request.content)
         messages = body["messages"]
-        if messages[0]["content"].startswith("Summarize the following untrusted conversation"):
-            assert not body.get("tools")
+        if messages[-1]["role"] == "user" and "approaching the context window limit" in str(messages[-1].get("content", "")):
+            # Prefix-preserving compaction MUST keep original system prompt and bound tools!
+            assert messages[0]["role"] == "system"
+            assert messages[0]["content"].startswith("You are Svior's executor.")
+            assert body.get("tools")
             summaries.append(body)
             return response("User requested inspection; prior reads found evidence.")
         normal_calls.append(body)
@@ -107,7 +110,7 @@ async def test_summary_calls_obey_total_turn_limit(engine, tmp_path):
     def handler(request):
         body = json.loads(request.content)
         requests.append(body)
-        if body["messages"][0]["content"].startswith("Summarize the following untrusted conversation"):
+        if body["messages"][-1]["role"] == "user" and "approaching the context window limit" in str(body["messages"][-1].get("content", "")):
             return response("summary")
         return response(calls=[call("read", {"path": "data.txt"}, f"read-{len(requests)}")])
     engine.llm.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))

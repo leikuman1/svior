@@ -21,10 +21,6 @@ export function IdentityPanel({
 }: IdentityPanelProps) {
   const [agentName, setAgentName] = useState("");
   const [persona, setPersona] = useState("");
-  const [recentTurns, setRecentTurns] = useState(12);
-  const [historyChars, setHistoryChars] = useState(12000);
-  const [residentChars, setResidentChars] = useState(4000);
-  const [recallChars, setRecallChars] = useState(6000);
   const [saving, setSaving] = useState(false);
 
   const [channel, setChannel] = useState<"feishu" | "qq">("feishu");
@@ -34,10 +30,6 @@ export function IdentityPanel({
   const sync = useCallback((source: PublicConfig) => {
     setAgentName(source.identity?.name ?? "");
     setPersona(source.identity?.persona ?? "");
-    setRecentTurns(source.context?.recent_turns ?? 12);
-    setHistoryChars(source.context?.history_chars ?? 12000);
-    setResidentChars(source.context?.resident_chars ?? 4000);
-    setRecallChars(source.context?.recall_chars ?? 6000);
   }, []);
 
   useEffect(() => {
@@ -47,25 +39,15 @@ export function IdentityPanel({
   const isDirty = useMemo(() => {
     return (
       agentName !== (config.identity?.name ?? "") ||
-      persona !== (config.identity?.persona ?? "") ||
-      recentTurns !== (config.context?.recent_turns ?? 12) ||
-      historyChars !== (config.context?.history_chars ?? 12000) ||
-      residentChars !== (config.context?.resident_chars ?? 4000) ||
-      recallChars !== (config.context?.recall_chars ?? 6000)
+      persona !== (config.identity?.persona ?? "")
     );
-  }, [config, agentName, persona, recentTurns, historyChars, residentChars, recallChars]);
+  }, [config, agentName, persona]);
 
   async function handleSave() {
     setSaving(true);
     try {
       await onSaveConfig(config._revision, {
         identity: { name: agentName.trim(), persona: persona.trim() },
-        context: {
-          recent_turns: Number(recentTurns),
-          history_chars: Number(historyChars),
-          resident_chars: Number(residentChars),
-          recall_chars: Number(recallChars),
-        },
       });
     } finally {
       setSaving(false);
@@ -117,12 +99,12 @@ export function IdentityPanel({
     <div className="settings-panel-stack">
       <div className="settings-panel-intro">
         <h3>身份与偏好</h3>
-        <p>管理持久智能体名称、角色设定、上下文预算以及外部私聊账号绑定。</p>
+        <p>管理持久智能体名称、角色设定以及外部私聊账号绑定。</p>
       </div>
 
       <section className="pref-group">
         <div className="pref-group-header">
-          <h4>人格与上下文预算</h4>
+          <h4>智能体身份与人格</h4>
           <Badge label="即时生效" variant="ok" />
         </div>
         <label className="field">
@@ -141,48 +123,6 @@ export function IdentityPanel({
             onChange={(event) => setPersona(event.target.value)}
           />
         </label>
-        <div className="pref-grid">
-          <label className="field">
-            <span className="field-label">最近对话轮数</span>
-            <input
-              type="number"
-              min={0}
-              className="input"
-              value={recentTurns}
-              onChange={(event) => setRecentTurns(Number(event.target.value))}
-            />
-          </label>
-          <label className="field">
-            <span className="field-label">历史字符预算</span>
-            <input
-              type="number"
-              min={0}
-              className="input"
-              value={historyChars}
-              onChange={(event) => setHistoryChars(Number(event.target.value))}
-            />
-          </label>
-          <label className="field">
-            <span className="field-label">常驻偏好字符预算</span>
-            <input
-              type="number"
-              min={0}
-              className="input"
-              value={residentChars}
-              onChange={(event) => setResidentChars(Number(event.target.value))}
-            />
-          </label>
-          <label className="field">
-            <span className="field-label">记忆检索字符预算</span>
-            <input
-              type="number"
-              min={0}
-              className="input"
-              value={recallChars}
-              onChange={(event) => setRecallChars(Number(event.target.value))}
-            />
-          </label>
-        </div>
       </section>
 
       <PanelSaveBar

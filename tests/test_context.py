@@ -126,7 +126,8 @@ async def test_exact_context_budgets_and_complete_pairs(hub):
     result = await hub.build("coconut", "local")
     assert result["messages"] == [] and result["metadata"]["sources"] == []
     await hub.record("local", "still", "valid")
-    assert json.loads(await hub.storage.kv_get(hub._history_key("local"))) == []
+    entries, _ = await hub.storage.load_active_context_entries("local")
+    assert entries == []
 
 
 @pytest.mark.asyncio

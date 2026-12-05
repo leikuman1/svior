@@ -115,6 +115,7 @@ export function useEventSync(options: {
           (event.payload ?? {}) as Record<string, unknown>,
         );
       } else if (event.kind === "llm_result" && targetSessionId) {
+        streamStore.pauseReasoning(targetSessionId);
         cacheMetricsStore.recordLlmResult(
           targetSessionId,
           (event.payload ?? {}) as Record<string, unknown>,
