@@ -26,6 +26,10 @@ def test_tailscale_serve_loopback_identity_authorizes_without_token():
     ws_ts_v6 = _FakeWs("::1", {"Tailscale-User-Login": "owner@example.com"})
     assert reg.verify_websocket(ws_ts_v6) is True
 
+    # Uvicorn proxy_headers rewrites client.host to the Tailscale CGNAT peer IP.
+    ws_ts_cgnat = _FakeWs("100.94.12.97", {"Tailscale-User-Login": "owner@example.com"})
+    assert reg.verify_websocket(ws_ts_cgnat) is True
+
     # Loopback without Tailscale-User-Login and without Bearer token is rejected.
     ws_anon = _FakeWs("127.0.0.1", {})
     assert reg.verify_websocket(ws_anon) is False

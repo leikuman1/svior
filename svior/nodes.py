@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 import hmac
+import ipaddress
 import json
 import logging
 import re
@@ -37,6 +38,22 @@ _MANIFESTS_KV_KEY = "nodes:known_manifests"
 _OUTBOX_PREFIX = "nodes:outbox:"
 
 NodeOnlineHook = Callable[[str], Awaitable[None]]
+
+
+_TAILSCALE_NETS = (
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fd7a:115c:a1e0::/48"),
+)
+
+
+def _is_trusted_tailscale_peer(host: str) -> bool:
+    if not host:
+        return False
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return addr.is_loopback or any(addr in net for net in _TAILSCALE_NETS)
 
 
 def is_valid_node_id(node_id: str) -> bool:
@@ -125,7 +142,7 @@ class NodeRegistry:
         if getattr(self.config, "trust_tailscale_serve", True):
             client_host = getattr(getattr(ws, "client", None), "host", "") or ""
             ts_user = (ws.headers.get("tailscale-user-login") or "").strip()
-            if client_host in {"127.0.0.1", "::1"} and ts_user:
+            if _is_trusted_tailscale_peer(client_host) and ts_user:
                 return True
         return False
 
