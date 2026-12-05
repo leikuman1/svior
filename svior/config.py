@@ -153,6 +153,7 @@ class McpConfig:
 class NodesConfig:
     enabled: bool = True
     token: str = ""                 # Bearer token for /api/nodes/ws (env SVIOR_NODE_TOKEN overrides)
+    trust_tailscale_serve: bool = True  # trust Tailscale-User-Login from loopback `tailscale serve`
     rpc_timeout: float = 60.0
     heartbeat_timeout: float = 90.0
 

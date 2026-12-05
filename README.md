@@ -174,7 +174,7 @@ uv run svior --headless --config path/to/svior.json
 ## 阶段演进与验收文档
 
 <details>
-<summary>展开查看 Phase 01 – Phase 32 完整设计与验收记录</summary>
+<summary>展开查看 Phase 01 – Phase 33 完整设计与验收记录</summary>
 
 - [Phase 01 工程地基](docs/phases/phase-01-foundation.md)
 - [Phase 02 模型与工具运行时](docs/backend/phase-02-runtime.md)
@@ -208,6 +208,7 @@ uv run svior --headless --config path/to/svior.json
 - [Phase 30 前端架构重构、原生桌面侧边栏与主从式设置工作台](docs/front/phase-30-frontend-refactor-desktop-ux.md)
 - [Phase 31 实时思考链与工具步骤胶囊、Context Window 调试侧边栏及实时缓存命中率](docs/front/phase-31-reasoning-stream-context-inspector.md)
 - [Phase 32 SQLite WAL 写穿上下文日志、128K/100K Prefix-Preserving 压缩与桌面端单实例止血](docs/backend/phase-32-wal-compaction-128k-single-instance.md)
+- [Phase 33 Tailscale 私网 HTTPS / WSS 免 Token 直连与桌面端保活修复](docs/deployment/phase-33-tailscale-https-wss.md)
 
 </details>
 

@@ -113,6 +113,22 @@ class NodeRegistry:
             return False
         return hmac.compare_digest(supplied, expected)
 
+    def verify_websocket(self, ws: WebSocket) -> bool:
+        """Authorize an edge-node WebSocket via Bearer token OR trusted loopback
+        Tailscale Serve identity header (``Tailscale-User-Login`` injected only
+        by local ``tailscaled`` over 127.0.0.1 / ::1).
+        """
+        if not self.config.enabled:
+            return False
+        if self.verify_token(ws.headers.get("authorization")):
+            return True
+        if getattr(self.config, "trust_tailscale_serve", True):
+            client_host = getattr(getattr(ws, "client", None), "host", "") or ""
+            ts_user = (ws.headers.get("tailscale-user-login") or "").strip()
+            if client_host in {"127.0.0.1", "::1"} and ts_user:
+                return True
+        return False
+
     async def start(self) -> None:
         if self.storage is None:
             return
@@ -284,7 +300,7 @@ class NodeRegistry:
         return conn
 
     async def handle_websocket(self, ws: WebSocket) -> None:
-        if not self.verify_token(ws.headers.get("authorization")):
+        if not self.verify_websocket(ws):
             await ws.close(code=1008, reason="Unauthorized")
             return
         await ws.accept()

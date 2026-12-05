@@ -393,7 +393,8 @@ async def serve(app, *, host: str = "127.0.0.1", port: int = 8000) -> None:
 
     web = create_server(app, manage_lifecycle=True)
     config = uvicorn.Config(web, host=host, port=port, log_level="warning",
-                            timeout_graceful_shutdown=5)
+                            timeout_graceful_shutdown=5, timeout_keep_alive=30,
+                            proxy_headers=True, forwarded_allow_ips="127.0.0.1")
     # Await directly: a bind failure raises SystemExit in this coroutine,
     # after lifespan shutdown, rather than escaping from a detached task.
     await uvicorn.Server(config).serve()
