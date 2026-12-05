@@ -1,9 +1,10 @@
-"""Phase 28 regression suite: standalone svior-node client, fail-closed WSS
-reverse gateway, local idempotency ledger, cross-machine SHA-256 FileProbe,
-and waiting_node offline suspend + reconnect auto-resume."""
+"""Phase 28 regression suite: fail-closed WSS reverse gateway, remote RPC &
+SHA-256 artifact probe, waiting_node offline suspend + reconnect auto-resume,
+pairing token minting, and KV-Cache-safe edge node system prompt."""
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import socket
 import time
@@ -11,15 +12,16 @@ import time
 import httpx
 import pytest
 import uvicorn
+import websockets
+from fastapi.testclient import TestClient
 
+from _edge_stub import StubNodeExecutor
 from svior.app import SviorApp
 from svior.bus import EventBus
 from svior.config import NodesConfig, SviorConfig
 from svior.governance import Governance
-from svior.node_agent import IdempotencyLedger, NodeAgentClient, NodeExecutor
 from svior.nodes import NodeRegistry
 from svior.orchestration import Orchestrator
-from svior.orchestration.artifacts import NodeFileProbe
 from svior.runtime import RuntimeEngine
 from svior.storage import Storage
 from svior.types import TaskState, sha256_text
@@ -51,65 +53,21 @@ def _json_completion(content: str = "", *, tool_calls: list[dict] | None = None)
     )
 
 
-@pytest.mark.asyncio
-async def test_node_executor_whitelist_confinement_idempotency_and_sha256_probe(tmp_path):
-    ws = tmp_path / "antilog"
-    ws.mkdir()
-    outside = tmp_path / "secret.txt"
-    outside.write_text("top-secret-outside", encoding="utf-8")
-
-    ledger_path = tmp_path / "ledger.json"
-    executor = NodeExecutor({"antilog": ws}, allow_exec=False, ledger=IdempotencyLedger(ledger_path))
-
-    # 1. Path traversal & unlisted workspace alias blocked.
-    bad_alias = await executor.handle_frame({
-        "type": "tool_call", "action_id": "a1", "tool": "read",
-        "arguments": {"workspace": "other", "path": "a.txt"},
-    })
-    assert bad_alias is not None and bad_alias["ok"] is False
-
-    traversal = await executor.handle_frame({
-        "type": "tool_call", "action_id": "a2", "tool": "read",
-        "arguments": {"workspace": "antilog", "path": "../secret.txt"},
-    })
-    assert traversal is not None and traversal["ok"] is False
-    assert "top-secret-outside" not in traversal["output"]
-
-    # 2. exec rejected when allow_exec=False.
-    no_exec = await executor.handle_frame({
-        "type": "tool_call", "action_id": "a3", "tool": "exec",
-        "arguments": {"workspace": "antilog", "command": "echo hi"},
-    })
-    assert no_exec is not None and no_exec["ok"] is False
-
-    # 3. Write + edit + idempotency replay across ledger reload.
-    started_at = time.time() - 0.2
-    w_res = await executor.handle_frame({
-        "type": "tool_call", "action_id": "act-write-1", "tool": "write",
-        "arguments": {"workspace": "antilog", "path": "note.md", "content": "hello edge"},
-    })
-    assert w_res is not None and w_res["ok"] is True
-    assert (ws / "note.md").read_text("utf-8") == "hello edge"
-
-    # Mutate file externally, then replay same action_id -> ledger returns cached receipt without overwriting!
-    (ws / "note.md").write_text("externally-updated", encoding="utf-8")
-    reloaded_exec = NodeExecutor({"antilog": ws}, allow_exec=False, ledger=IdempotencyLedger(ledger_path))
-    replay = await reloaded_exec.handle_frame({
-        "type": "tool_call", "action_id": "act-write-1", "tool": "write",
-        "arguments": {"workspace": "antilog", "path": "note.md", "content": "should-not-overwrite"},
-    })
-    assert replay is not None and replay["ok"] is True and replay.get("deduped") is True
-    assert (ws / "note.md").read_text("utf-8") == "externally-updated"
-
-    # 4. probe_artifact returns exact SHA-256 + size without sending file body.
-    probe = await reloaded_exec.handle_frame({
-        "type": "probe_artifact", "action_id": "probe-1",
-        "workspace": "antilog", "rel_path": "note.md", "started_at": started_at,
-    })
-    assert probe is not None and probe["ok"] is True
-    assert probe["data"]["exists"] is True
-    assert probe["data"]["sha256"] == sha256_text("externally-updated")
-    assert "externally-updated" not in json.dumps(probe)
+async def _run_stub_ws_client(url: str, token: str, node_id: str, executor: StubNodeExecutor, stop: asyncio.Event):
+    async with websockets.connect(url, additional_headers={"Authorization": f"Bearer {token}"}) as ws:
+        await ws.send(json.dumps(executor.hello_manifest(node_id)))
+        while not stop.is_set():
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=0.1)
+            except asyncio.TimeoutError:
+                continue
+            except websockets.ConnectionClosed:
+                break
+            frame = json.loads(raw)
+            if frame.get("type") in {"tool_call", "probe_artifact"}:
+                reply = await executor.handle_frame(frame)
+                if reply is not None:
+                    await ws.send(json.dumps(reply))
 
 
 @pytest.mark.asyncio
@@ -137,17 +95,10 @@ async def test_live_websocket_node_auth_rpc_and_artifact_probe(tmp_path):
         await asyncio.sleep(0.02)
     assert server.started
 
-    node_client = NodeAgentClient(
-        f"ws://127.0.0.1:{port}/api/nodes/ws",
-        "test-p28-pair-secret-token",
-        "win_pc",
-        NodeExecutor({"docs": edge_ws}, allow_exec=False),
-        heartbeat_interval=10.0,
-    )
+    stop_client = asyncio.Event()
     node_task = None
     try:
         # 1. Fail-closed auth: wrong token must be rejected.
-        import websockets
         with pytest.raises(Exception):
             async with websockets.connect(
                 f"ws://127.0.0.1:{port}/api/nodes/ws",
@@ -156,7 +107,16 @@ async def test_live_websocket_node_auth_rpc_and_artifact_probe(tmp_path):
                 await bad_ws.recv()
 
         # 2. Valid token connects and registers node:win_pc.* tools.
-        node_task = asyncio.create_task(node_client.run_once())
+        executor = StubNodeExecutor({"docs": edge_ws}, allow_exec=False)
+        node_task = asyncio.create_task(
+            _run_stub_ws_client(
+                f"ws://127.0.0.1:{port}/api/nodes/ws",
+                "test-p28-pair-secret-token",
+                "win_pc",
+                executor,
+                stop_client,
+            )
+        )
         for _ in range(100):
             if app.nodes.is_online("win_pc"):
                 break
@@ -181,9 +141,8 @@ async def test_live_websocket_node_auth_rpc_and_artifact_probe(tmp_path):
         )
         assert ok_w is True
 
-        # 4. Cross-machine NodeFileProbe verifies remote SHA-256 without transferring file contents.
-        probe = NodeFileProbe(app.nodes, "win_pc", "docs")
-        art = await probe.stat_and_hash("report.md", started)
+        # 4. Cross-machine probe_artifact verifies remote SHA-256 without transferring file contents.
+        art = await app.nodes.probe_artifact("win_pc", "docs", "report.md", started)
         assert art.exists is True
         assert art.sha256 == sha256_text("synced-from-cloud")
 
@@ -199,7 +158,7 @@ async def test_live_websocket_node_auth_rpc_and_artifact_probe(tmp_path):
             assert "test-p28-pair-secret-token" not in snap_r.text
             assert snap_r.json()["nodes_status"]["online_nodes"] == 1
     finally:
-        node_client.stop()
+        stop_client.set()
         if node_task is not None:
             node_task.cancel()
             await asyncio.gather(node_task, return_exceptions=True)
@@ -225,8 +184,8 @@ async def test_waiting_node_suspend_and_auto_resume_when_device_reconnects(tmp_p
     await nodes.start()
     gov = Governance(cfg.governance, bus)
 
-    # Seed persisted manifest for win_pc while it is OFFLINE (simulating laptop lid closed).
-    edge_exec = NodeExecutor({"local": edge_ws}, allow_exec=False)
+    # Seed persisted manifest for win_pc while it is OFFLINE.
+    edge_exec = StubNodeExecutor({"local": edge_ws}, allow_exec=False)
     manifest = edge_exec.hello_manifest("win_pc")
     nodes._manifests["win_pc"] = {
         "node_id": "win_pc",
@@ -245,7 +204,6 @@ async def test_waiting_node_suspend_and_auto_resume_when_device_reconnects(tmp_p
     def llm_handler(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content)
         llm_calls["n"] += 1
-        # Turn 1 (offline attempt) and Turn 2 (resumed after node online): call node__win_pc__read.
         last_msg = body["messages"][-1]
         if last_msg["role"] == "tool":
             return _json_completion("Read from Windows node: " + last_msg["content"])
@@ -269,8 +227,8 @@ async def test_waiting_node_suspend_and_auto_resume_when_device_reconnects(tmp_p
     nodes.add_online_hook(orch.wake_waiting_node)
     await orch.start()
     try:
-        # 1. Submit direct background task while win_pc is offline -> suspends into waiting_node!
-        task = await orch.submit("Read todo.txt from win_pc", session_id="local", mode="direct")
+        # 1. Submit background task while win_pc is offline -> suspends into waiting_node.
+        task = await orch.submit("Read todo.txt from win_pc", session_id="local")
         for _ in range(120):
             cur = await storage.get_task(task.id)
             if cur and cur.state == TaskState.waiting_node:
@@ -300,7 +258,7 @@ async def test_waiting_node_suspend_and_auto_resume_when_device_reconnects(tmp_p
         await nodes._register_hello(_LoopbackWs(), manifest)
         assert nodes.is_online("win_pc")
 
-        # 3. Orchestrator automatically woke the suspended task and completed it!
+        # 3. Orchestrator automatically woke the suspended task and completed it.
         for _ in range(150):
             cur = await storage.get_task(task.id)
             if cur and cur.state == TaskState.accepted:
@@ -341,9 +299,6 @@ def test_phase27_legacy_default_migrates_to_include_node_wildcard(tmp_path):
 
 @pytest.mark.asyncio
 async def test_node_pair_endpoint_mints_token_and_keeps_config_redacted(tmp_path):
-    import base64
-    from fastapi.testclient import TestClient
-
     cfg_path = tmp_path / "svior.json"
     cfg = SviorConfig(data_dir=str(tmp_path))
     cfg.llm.api_key = "test-p28-pair-api-key"
@@ -363,17 +318,14 @@ async def test_node_pair_endpoint_mints_token_and_keeps_config_redacted(tmp_path
             assert token.startswith("svnode_")
             assert pair_code.startswith("svior-pair:")
 
-            # Decode pair_code payload and verify structure.
             raw_b64 = pair_code[len("svior-pair:"):]
             padded = raw_b64 + "=" * (-len(raw_b64) % 4)
             decoded = json.loads(base64.urlsafe_b64decode(padded))
             assert decoded["token"] == token
             assert decoded["ssh_host"] == "svior-agent"
 
-            # Verify live NodeRegistry accepts minted token immediately.
             assert app.nodes.verify_token(f"Bearer {token}") is True
 
-            # GET /api/config must NEVER leak the raw minted token.
             cfg_res = client.get("/api/config")
             assert cfg_res.status_code == 200
             assert token not in cfg_res.text
@@ -397,7 +349,7 @@ async def test_edge_node_system_prompt_is_static_and_explains_paired_device(tmp_
     await nodes.start()
     gov = Governance(cfg.governance, bus)
 
-    edge_exec = NodeExecutor({"antilog": edge_ws}, allow_exec=False)
+    edge_exec = StubNodeExecutor({"antilog": edge_ws}, allow_exec=False)
     manifest = edge_exec.hello_manifest("laptop-win")
     manifest["os"] = "windows-x86_64"
     nodes._manifests["laptop-win"] = {
@@ -420,11 +372,9 @@ async def test_edge_node_system_prompt_is_static_and_explains_paired_device(tmp_
     engine = RuntimeEngine(cfg, bus, storage, governance=gov, nodes=nodes)
     engine.llm.client = httpx.AsyncClient(transport=httpx.MockTransport(llm_handler))
     try:
-        # Run 1: node is offline.
         res1 = await engine.run("Can you connect to my Windows PC?", session_id="local")
         assert res1["ok"] is True
 
-        # Run 2: node comes online with a newer last_seen timestamp.
         class _DummyWs:
             async def send_text(self, _text: str) -> None:
                 return None
@@ -441,7 +391,6 @@ async def test_edge_node_system_prompt_is_static_and_explains_paired_device(tmp_
         assert len(captured) == 2
         sys1 = captured[0]["messages"][0]["content"]
         sys2 = captured[1]["messages"][0]["content"]
-        # KV-Cache invariant: system prompt must be byte-identical across offline/online flaps.
         assert sys1 == sys2
         assert "laptop-win" in sys1
         assert "windows-x86_64" in sys1
@@ -459,5 +408,3 @@ async def test_edge_node_system_prompt_is_static_and_explains_paired_device(tmp_
         await nodes.stop()
         await bus.close()
         await storage.close()
-
-

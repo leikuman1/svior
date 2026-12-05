@@ -205,12 +205,13 @@ async def test_runtime_memory_tool_loop_and_role_restrictions(tmp_path):
         facts = await memory.list(MemoryLayer.semantic_fact, "local")
         assert len(facts) == 1 and "Telegram Bot" in facts[0].content
 
-        # Non-executor roles (planner/reviewer) may search memory but never mutate it.
-        engine.clients["planner"].client = httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda req: (seen_tools.append({t["function"]["name"] for t in json.loads(req.content).get("tools") or []}), _json_completion("plan ok"))[1])
+        # Read-only policy rules may search memory but never mutate it.
+        ro_rule = PolicyRule(
+            allowed_tools=["read", "glob", "grep", "memory_search"],
+            denied_tools=["memory_save", "memory_revoke"],
         )
-        plan_res = await engine.run("规划一下", session_id="local", workspace=str(tmp_path), role="planner")
-        assert plan_res["ok"] is True
+        ro_res = await engine.run("查看记忆", session_id="local", workspace=str(tmp_path), rule=ro_rule)
+        assert ro_res["ok"] is True
         assert "memory_search" in seen_tools[-1]
         assert "memory_save" not in seen_tools[-1]
         assert "memory_revoke" not in seen_tools[-1]

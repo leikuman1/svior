@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from svior.app import SviorApp
 from svior.config import NodesConfig, SviorConfig
-from svior.node_agent import NodeExecutor
+from _edge_stub import StubNodeExecutor as NodeExecutor
 from svior.web import create_server
 
 

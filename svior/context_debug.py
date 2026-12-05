@@ -13,7 +13,6 @@ import re
 import time
 from typing import Any, Callable
 
-from .runtime.llm import estimate_tokens
 from .types import sha256_text
 
 _DEBUG_KV_PREFIX = "debug:context:"
@@ -90,6 +89,8 @@ def build_context_debug_snapshot(
     compact_trigger_tokens: int = 100_000,
 ) -> dict[str, Any]:
     """Assemble a redacted, structured debug snapshot of one LLM invocation."""
+    from .runtime.llm import estimate_tokens
+
     system_msgs = [m for m in wire_messages if m.get("role") == "system"]
     non_system = [m for m in wire_messages if m.get("role") != "system"]
     system_text_raw = "\n\n".join(_message_text(m) for m in system_msgs)
@@ -315,16 +316,65 @@ class ContextDebugStore:
                 pass
         return dict(stats)
 
+    @staticmethod
+    def _compact_wire_payload(scope: str, items_newest_first: list[dict[str, Any]], stats: dict[str, Any]) -> dict[str, Any]:
+        """Deduplicate identical System Prompt & Tool Schema blocks across
+        recent multi-step snapshots so wire payloads stay small and fast.
+        ``latest`` keeps full fields for backward compatibility; older entries
+        omit duplicate ``system_prompt.preview`` / ``tools`` when present in
+        ``shared_systems`` / ``shared_tools``.
+        """
+        if not items_newest_first:
+            return {
+                "scope": scope,
+                "latest": None,
+                "recent": [],
+                "shared_systems": {},
+                "shared_tools": {},
+                "cache_stats": stats,
+            }
+        shared_systems: dict[str, dict[str, Any]] = {}
+        shared_tools: dict[str, list[dict[str, Any]]] = {}
+        wire_recent: list[dict[str, Any]] = []
+        for idx, snap in enumerate(items_newest_first):
+            sys_hash = str(snap.get("system_hash") or "")
+            tools_hash = str(snap.get("tools_hash") or "")
+            if sys_hash and sys_hash not in shared_systems and isinstance(snap.get("system_prompt"), dict):
+                shared_systems[sys_hash] = snap["system_prompt"]
+            if tools_hash and tools_hash not in shared_tools and isinstance(snap.get("tools"), list):
+                shared_tools[tools_hash] = snap["tools"]
+            if idx == 0:
+                wire_recent.append(snap)
+            else:
+                slim = dict(snap)
+                if sys_hash in shared_systems:
+                    sp = snap.get("system_prompt") or {}
+                    slim["system_prompt"] = {
+                        "chars": sp.get("chars", 0),
+                        "tokens_est": sp.get("tokens_est", 0),
+                        "preview": "",
+                        "shared": True,
+                    }
+                if tools_hash in shared_tools:
+                    slim["tools"] = []
+                    slim["tools_shared"] = True
+                wire_recent.append(slim)
+        return {
+            "scope": scope,
+            "latest": items_newest_first[0],
+            "recent": wire_recent,
+            "shared_systems": shared_systems,
+            "shared_tools": shared_tools,
+            "cache_stats": stats,
+        }
+
     async def get(self, scope: str) -> dict[str, Any]:
         buf = self._recent.get(scope)
         if buf:
-            items = list(buf)
-            return {
-                "scope": scope,
-                "latest": items[-1],
-                "recent": list(reversed(items)),
-                "cache_stats": dict(self._stats.get(scope) or _empty_stats()),
-            }
+            items = list(reversed(buf))
+            return self._compact_wire_payload(
+                scope, items, dict(self._stats.get(scope) or _empty_stats()),
+            )
         if self.storage is not None:
             try:
                 raw = await self.storage.kv_get(_DEBUG_KV_PREFIX + scope)
@@ -333,17 +383,11 @@ class ContextDebugStore:
                     if isinstance(parsed, dict) and isinstance(parsed.get("latest"), dict):
                         latest = parsed["latest"]
                         stats = parsed.get("cache_stats") if isinstance(parsed.get("cache_stats"), dict) else _empty_stats()
-                        return {
-                            "scope": scope,
-                            "latest": latest,
-                            "recent": [latest],
-                            "cache_stats": stats,
-                        }
+                        # Hydrate RAM cache on first cold read so subsequent tab switches do 0 disk I/O.
+                        hydrated: deque[dict[str, Any]] = deque([latest], maxlen=self.max_per_scope)
+                        self._recent[scope] = hydrated
+                        self._stats[scope] = dict(stats)
+                        return self._compact_wire_payload(scope, [latest], dict(stats))
             except Exception:
                 pass
-        return {
-            "scope": scope,
-            "latest": None,
-            "recent": [],
-            "cache_stats": _empty_stats(),
-        }
+        return self._compact_wire_payload(scope, [], _empty_stats())

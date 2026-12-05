@@ -13,6 +13,6 @@ async def test_diagnose_reports_frameworks_with_isolated_storage(tmp_path, capsy
     result = json.loads(capsys.readouterr().out)
     assert result["storage"] == "ok"
     assert result["frameworks"]["deepagents"] == "0.7.34"
-    assert result["frameworks"]["langgraph"] == "1.2.20"
-    assert result["frameworks"]["langgraph-checkpoint-sqlite"] == "3.1.3"
+    assert "langchain" in result["frameworks"]
+    assert "langchain-openai" in result["frameworks"]
     assert (tmp_path / "state" / "svior.db").is_file()

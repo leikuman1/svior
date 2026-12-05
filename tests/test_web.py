@@ -25,8 +25,9 @@ class FakeApp:
         self.config = SviorConfig()
         self.config.llm.api_key = "private-existing-key"
         self.config.embedding.api_key = "private-embedding-key"
-        self.config.planner.api_key = "private-planner-key"
-        self.config.napcat.token = "private-napcat-token"
+        self.config.executor.api_key = "private-executor-key"
+        self.config.feishu.app_secret = "private-feishu-secret"
+        self.config.nodes.token = "private-node-token"
         self.running = True
         self.calls: list[tuple] = []
         self.tasks: list[dict] = []
@@ -50,12 +51,12 @@ class FakeApp:
             "context": {"history_turns": 4, "preferences": [{"content": "中文", "meta": {"source": "local"}}]},
             "embedding": {"state": "ready", "model": "test-embed"},
             "exploration": {"enabled": False, "proposals": list(self.proposals), "budget": {}},
-            "agents": {"reviewer": {"model": "check-model", "max_turns": 8}},
+            "agents": {"executor": {"model": "exec-model", "max_turns": 8}},
             "tasks": list(self.tasks), "events": [
                 {"id": i, "ts": i, "kind": "log", "payload": {"text": "private-existing-key"}}
                 for i in range(300)],
             "approvals": [], "memories": list(self.memories),
-            "messages": list(self.messages), "napcat_status": "disabled",
+            "messages": list(self.messages), "feishu_status": {"status": "disabled"},
         }
 
     async def create_task(self, goal, title="", acceptance=None):
@@ -69,8 +70,8 @@ class FakeApp:
 
     async def task_details(self, task_id):
         self.calls.append(("task_details", task_id))
-        return {"phase": "reviewer", "status": "running", "stages": [
-            {"role": "planner", "status": "completed", "result": "规划证据 private-embedding-key"}],
+        return {"phase": "executor", "status": "running", "stages": [
+            {"role": "executor", "status": "completed", "result": "执行证据 private-embedding-key"}],
             "task": {"id": task_id}}
 
     async def cancel_task(self, task_id):
@@ -148,16 +149,16 @@ async def test_snapshot_and_config_redact_all_credentials(client):
         assert r.status_code == 200
         body = r.text
         for secret in ("private-existing-key", "private-embedding-key",
-                       "private-planner-key", "private-napcat-token"):
+                       "private-executor-key", "private-feishu-secret", "private-node-token"):
             assert secret not in body
         assert body.count("[已隐藏]") >= 1
         r = await http.get("/api/config")
         config = r.json()
         assert config["_revision"] == 0
         assert config["_effective"]["restart_required"] == []
-        assert "api_key" not in config["llm"] and "token" not in config["napcat"]
-        assert config["llm"]["api_key_configured"] and config["napcat"]["token_configured"]
-        assert config["embedding"]["api_key_configured"] and config["planner"]["api_key_configured"]
+        assert "api_key" not in config["llm"] and "app_secret" not in config["feishu"] and "token" not in config["nodes"]
+        assert config["llm"]["api_key_configured"] and config["feishu"]["app_secret_configured"] and config["nodes"]["token_configured"]
+        assert config["embedding"]["api_key_configured"] and config["executor"]["api_key_configured"]
 
 
 async def test_task_creation_chat_and_validation_errors(client):
@@ -177,7 +178,7 @@ async def test_task_creation_chat_and_validation_errors(client):
         r = await http.post("/api/chat", json={"text": "x" * 24001})
         assert r.status_code == 400 and "24000" in r.json()["detail"]
         r = await http.get("/api/tasks/task-test")
-        assert r.json()["phase"] == "reviewer"
+        assert r.json()["phase"] == "executor"
         assert "private-embedding-key" not in r.text
 
 
@@ -201,10 +202,10 @@ async def test_identity_binding_lifecycle(client):
     fake, web, http = client
     async with http:
         r = await http.post("/api/identity/bindings",
-                            json={"channel": "qq", "external_id": "123456789", "principal": "owner"})
+                            json={"channel": "feishu", "external_id": "ou_123456", "principal": "owner"})
         assert r.status_code == 200
-        assert fake.calls[-1] == ("bind_identity", "qq", "123456789", "owner")
-        r = await http.delete("/api/identity/bindings/qq/123456789")
+        assert fake.calls[-1] == ("bind_identity", "feishu", "ou_123456", "owner")
+        r = await http.delete("/api/identity/bindings/feishu/ou_123456")
         assert r.status_code == 200 and fake.bindings == []
 
 

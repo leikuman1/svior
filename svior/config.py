@@ -1,7 +1,7 @@
 """Configuration: JSON file + environment overrides.
 
-Single source of truth for LLM endpoints, napcat connection, governance
-defaults and storage paths. Loaded once at startup, hot-reloadable via
+Single source of truth for LLM endpoints, Feishu/MCP/edge-node configuration,
+governance defaults and storage paths. Loaded once at startup, hot-reloadable via
 ``SviorConfig.save`` + bus event.
 """
 from __future__ import annotations
@@ -115,19 +115,6 @@ class FeishuConfig:
 
 
 @dataclass
-class NapcatConfig:
-    enabled: bool = False
-    ws_url: str = "ws://127.0.0.1:3001"   # napcat forward-ws server
-    token: str = ""
-    reconnect_min: float = 1.0
-    reconnect_max: float = 60.0
-    heartbeat_tolerance: float = 90.0     # seconds without heartbeat -> reconnect
-    allowed_groups: list[str] = field(default_factory=list)   # empty = deny all groups
-    allow_private: bool = True
-    admin_users: list[str] = field(default_factory=list)      # can approve via QQ
-
-
-@dataclass
 class McpServerConfig:
     name: str = ""
     enabled: bool = True
@@ -223,11 +210,8 @@ class SviorConfig:
     embedding: EmbeddingConfig = field(default_factory=EmbeddingConfig)
     context: ContextConfig = field(default_factory=ContextConfig)
     identity: IdentityConfig = field(default_factory=IdentityConfig)
-    planner: AgentProfile = field(default_factory=AgentProfile)
     executor: AgentProfile = field(default_factory=AgentProfile)
-    reviewer: AgentProfile = field(default_factory=AgentProfile)
     feishu: FeishuConfig = field(default_factory=FeishuConfig)
-    napcat: NapcatConfig = field(default_factory=NapcatConfig)
     mcp: McpConfig = field(default_factory=McpConfig)
     nodes: NodesConfig = field(default_factory=NodesConfig)
     governance: GovernanceConfig = field(default_factory=GovernanceConfig)

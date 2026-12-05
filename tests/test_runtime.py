@@ -146,22 +146,10 @@ async def test_shell_denial_and_ttl_never_execute(runtime, tmp_path, monkeypatch
     assert runtime.bus.history(kind=EventKind.approval_resolved)[0].payload["decision"] == "deny"
 
 
-@pytest.mark.parametrize("role", ["planner", "reviewer"])
-async def test_roles_readonly_even_malicious_model(runtime, tmp_path, role):
-    requests = 0
-    def handler(request):
-        nonlocal requests
-        requests += 1
-        body = json.loads(request.content)
-        assert {t["function"]["name"] for t in body["tools"]} == {"read", "glob", "grep"}
-        if requests == 1:
-            return httpx.Response(200, json=completion(None, [tool("write", {"path": "bad", "content": "bad"}), tool("bash", {"command": "bad"}, "call-2")]))
-        assert all('"ok": false' in m["content"] for m in body["messages"] if m["role"] == "tool")
-        return httpx.Response(200, json=completion())
-    mock_http(runtime, handler)
+@pytest.mark.parametrize("role", ["planner", "reviewer", "unknown"])
+async def test_unsupported_roles_are_rejected(runtime, tmp_path, role):
     result = await runtime.run("plan", workspace=str(tmp_path), role=role)
-    assert result["ok"] and not (tmp_path / "bad").exists()
-    assert not runtime.approvals.pending()
+    assert not result["ok"] and "executor" in result["error"]
 
 
 async def test_explicit_deny_precedes_approval(runtime, tmp_path):
@@ -417,8 +405,7 @@ async def test_context_history_and_record_only_success(runtime, tmp_path):
     assert runtime.bus.history(kind=EventKind.llm_result)[0].payload["context"]["sources"]
 
 
-@pytest.mark.parametrize("role,task_id,record", [("planner", None, True), ("reviewer", None, True),
-                                                ("executor", "task-test", True), ("executor", None, False)])
+@pytest.mark.parametrize("role,task_id,record", [("executor", "task-test", True), ("executor", None, False)])
 async def test_task_roles_never_record_personal_conversation(runtime, tmp_path, role, task_id, record):
     runtime.context = FakeContext()
     def handler(request):
@@ -444,26 +431,26 @@ async def test_incomplete_completion_fails_without_context_record(runtime, tmp_p
     assert not runtime.context.records and not (tmp_path / "bad").exists()
 
 
-async def test_independent_role_http_clients_and_profiles(runtime, tmp_path):
+async def test_executor_profile_and_secret_redaction(runtime, tmp_path):
+    profile = runtime.config.executor
+    profile.model = "executor-model"
+    profile.base_url = "https://executor.example.test/v1"
+    profile.api_key = "executor-key"
     requests = []
-    for index, role in enumerate(("planner", "executor", "reviewer")):
-        profile = getattr(runtime.config, role)
-        profile.model = role + "-model"
-        profile.base_url = f"https://{role}.example.test/v1"
-        profile.api_key = role + "-key"
-        def handler(request, expected_role=role):
-            payload = json.loads(request.content)
-            assert request.url.host == expected_role + ".example.test"
-            assert payload["model"] == expected_role + "-model"
-            assert request.headers["authorization"] == "Bearer " + expected_role + "-key"
-            requests.append(expected_role)
-            return httpx.Response(200, json=completion(expected_role + "-key"))
-        runtime.clients[role].client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        result = await runtime.run("go", workspace=str(tmp_path), role=role)
-        assert result["ok"] and result["output"] == "[REDACTED]"
-    assert len({id(c) for c in runtime.clients.values()}) == 3
+
+    def handler(request):
+        payload = json.loads(request.content)
+        assert request.url.host == "executor.example.test"
+        assert payload["model"] == "executor-model"
+        assert request.headers["authorization"] == "Bearer executor-key"
+        requests.append("executor")
+        return httpx.Response(200, json=completion("executor-key"))
+
+    runtime.clients["executor"].client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    result = await runtime.run("go", workspace=str(tmp_path), role="executor")
+    assert result["ok"] and result["output"] == "[REDACTED]"
     assert runtime.llm is runtime.clients["executor"]
-    assert requests == ["planner", "executor", "reviewer"]
+    assert requests == ["executor"]
 
 
 async def test_rule_model_override_reuses_primary_client(runtime, tmp_path):
@@ -480,9 +467,9 @@ async def test_rule_model_override_reuses_primary_client(runtime, tmp_path):
 
 
 async def test_role_turn_limit(runtime, tmp_path):
-    runtime.config.planner.max_turns = 1
+    runtime.config.executor.max_turns = 1
     mock_http(runtime, lambda request: httpx.Response(200, json=completion(None, [tool("read", {"path": "missing"})])))
-    result = await runtime.run("go", workspace=str(tmp_path), role="planner")
+    result = await runtime.run("go", workspace=str(tmp_path), role="executor")
     assert not result["ok"] and "maximum of 1 turns" in result["error"]
     assert result["usage"]["calls"] == 1
 

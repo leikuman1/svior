@@ -9,7 +9,7 @@ from svior.bus import EventBus
 from svior.config import GovernanceConfig, PolicyRule, SviorConfig
 from svior.storage import Storage, fts_query, pack_floats, unpack_floats
 from svior.types import (
-    CHANNEL_QQ,
+    CHANNEL_FEISHU,
     Event,
     EventKind,
     MemoryLayer,
@@ -27,7 +27,8 @@ class TestConfig:
     def test_defaults(self):
         cfg = SviorConfig()
         assert cfg.llm.model
-        assert cfg.napcat.ws_url.startswith("ws://")
+        assert cfg.feishu.debounce_seconds >= 0
+        assert cfg.nodes.trust_tailscale_serve is True
         assert cfg.governance.rules
 
     def test_rule_specificity(self):
@@ -43,20 +44,21 @@ class TestConfig:
 
     def test_load_merge(self, tmp_path):
         p = tmp_path / "svior.json"
-        p.write_text('{"llm": {"model": "glm-4-test"}, "napcat": {"enabled": true}}', "utf-8")
+        # Unknown legacy keys (e.g. napcat, planner, reviewer) are silently ignored.
+        p.write_text('{"llm": {"model": "glm-4-test"}, "feishu": {"enabled": true}, "napcat": {"enabled": true}}', "utf-8")
         cfg = SviorConfig.load(p)
         assert cfg.llm.model == "glm-4-test"
-        assert cfg.napcat.enabled is True
+        assert cfg.feishu.enabled is True
         # untouched defaults survive
         assert cfg.llm.request_timeout == 120.0
 
     def test_save_roundtrip(self, tmp_path):
         cfg = SviorConfig()
-        cfg.napcat.allowed_groups = ["123"]
+        cfg.feishu.allowed_groups = ["oc_123"]
         p = tmp_path / "out.json"
         cfg.save(p)
         cfg2 = SviorConfig.load(p)
-        assert cfg2.napcat.allowed_groups == ["123"]
+        assert cfg2.feishu.allowed_groups == ["oc_123"]
         assert isinstance(cfg2.governance.rules[0], PolicyRule)
         assert cfg2.governance.rule_for("desktop", "local-user").max_turns == 24
 
@@ -141,10 +143,10 @@ class TestStorage:
     async def test_message_dedup(self, tmp_path):
         s = Storage(tmp_path / "c.db")
         await s.init()
-        assert await s.add_message(CHANNEL_QQ, "g:1", "u1", "in", "hi", msg_key="m1")
-        assert not await s.add_message(CHANNEL_QQ, "g:1", "u1", "in", "hi", msg_key="m1")
-        assert await s.add_message(CHANNEL_QQ, "g:1", "u1", "in", "hi", msg_key="m2")
-        msgs = await s.recent_messages(CHANNEL_QQ, "g:1")
+        assert await s.add_message(CHANNEL_FEISHU, "oc_1", "ou_1", "in", "hi", msg_key="m1")
+        assert not await s.add_message(CHANNEL_FEISHU, "oc_1", "ou_1", "in", "hi", msg_key="m1")
+        assert await s.add_message(CHANNEL_FEISHU, "oc_1", "ou_1", "in", "hi", msg_key="m2")
+        msgs = await s.recent_messages(CHANNEL_FEISHU, "oc_1")
         assert len(msgs) == 2
         await s.close()
 

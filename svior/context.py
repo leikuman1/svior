@@ -380,16 +380,11 @@ class ContextHub:
 
     @staticmethod
     def _binding(channel: str, external_id: str) -> tuple[str, str]:
-        # Support QQ numeric private IDs and Feishu open_id (ou_...) private IDs.
-        if channel == "qq":
-            if not isinstance(external_id, str) or not re.fullmatch(r"[0-9]{1,32}", external_id):
-                raise ValueError("identity binding requires channel qq and a numeric private user id")
-            return channel, external_id
         if channel == "feishu":
             if not isinstance(external_id, str) or not re.fullmatch(r"ou_[A-Za-z0-9_-]{4,128}", external_id):
                 raise ValueError("feishu identity binding requires a valid open_id starting with ou_")
             return channel, external_id
-        raise ValueError("identity binding supports channel qq or feishu")
+        raise ValueError("identity binding supports channel feishu")
 
     async def list_bindings(self) -> list[dict]:
         raw = await self.storage.kv_get(_BINDINGS_KEY)
@@ -441,20 +436,7 @@ class ContextHub:
                             and binding.get("principal") == "owner" and binding.get("verified_local") is True):
                         return "local"
             return _scope("feishu:u:" + (sender or chat))
-        if message.channel != "qq":
-            raise ValueError("unsupported identity channel")
-        chat = str(message.chat_id)
-        if message.is_group or chat.startswith("g:"):
-            return _scope("qq:g:" + chat.removeprefix("g:"))
-        private_id = chat.removeprefix("u:")
-        # A sender mismatch cannot establish ownership even if a caller supplied
-        # an owner's chat_id or forged raw metadata.
-        if private_id == str(message.sender_id):
-            for binding in await self.list_bindings():
-                if (binding.get("channel") == "qq" and binding.get("external_id") == private_id
-                        and binding.get("principal") == "owner" and binding.get("verified_local") is True):
-                    return "local"
-        return _scope("qq:u:" + private_id)
+        raise ValueError(f"unsupported identity channel: {message.channel}")
 
     async def snapshot(self, scope: str = "local") -> dict:
         scope = _scope(scope)

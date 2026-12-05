@@ -184,21 +184,21 @@ class Run:
 # ---------------------------------------------------------------------------
 
 CHANNEL_LOCAL = "local"
-CHANNEL_QQ = "qq"
+CHANNEL_FEISHU = "feishu"
 
 
 @dataclass
 class ChannelMessage:
     """Normalized inbound message from any channel."""
 
-    channel: str                       # "qq" | "local"
+    channel: str                       # "feishu" | "local"
     chat_id: str                       # group id / user id / "desktop"
     sender_id: str                     # user id / "local-user"
     sender_name: str = ""
     text: str = ""
     ts: float = field(default_factory=now)
     is_group: bool = False
-    msg_key: str = ""                  # dedup key (e.g. onebot message_id)
+    msg_key: str = ""                  # dedup key (e.g. feishu message_id)
     raw: dict[str, Any] = field(default_factory=dict)
 
 

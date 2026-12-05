@@ -1,7 +1,7 @@
 [project]
 name = "svior"
 version = "0.1.0"
-description = "svior - Personal Agent Hub: high-reliability, evolvable agent runtime with layered memory, multi-agent orchestration, QQ (napcat) channel, FastAPI web service and TypeScript web UI"
+description = "svior - Personal Agent Hub: lightweight high-reliability agent runtime with layered memory, Feishu & Tailscale HTTPS/WSS edge-node connectivity, FastAPI web service and TypeScript web UI"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -25,7 +25,6 @@ dev = [
 
 [project.scripts]
 svior = "svior.__main__:main"
-svior-node = "svior.node_agent:main"
 
 [build-system]
 requires = ["hatchling"]

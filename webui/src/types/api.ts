@@ -64,7 +64,6 @@ export interface TaskOrigin {
   channel?: string;
   chat_id?: string;
   sender_id?: string;
-  mode?: "direct" | "verified";
 }
 
 export interface TaskRecord {
@@ -229,8 +228,10 @@ export interface ContextDebugSnapshot {
     chars: number;
     tokens_est: number;
     preview: string;
+    shared?: boolean;
   };
   tools: ContextDebugToolItem[];
+  tools_shared?: boolean;
   messages: ContextDebugMessageItem[];
 }
 
@@ -239,6 +240,8 @@ export interface SessionContextDebugResponse {
   scope: string;
   latest: ContextDebugSnapshot | null;
   recent: ContextDebugSnapshot[];
+  shared_systems?: Record<string, { chars: number; tokens_est: number; preview: string }>;
+  shared_tools?: Record<string, ContextDebugToolItem[]>;
   cache_stats: SessionCacheStats;
 }
 
@@ -280,7 +283,6 @@ export interface AppSnapshot {
   };
   mcp_status?: McpStatusSummary;
   nodes_status?: NodesStatusSummary;
-  napcat_status?: string;
 }
 
 export interface NodeStatusItem {
@@ -378,9 +380,7 @@ export interface PublicConfig {
     resident_chars?: number;
     recall_chars?: number;
   };
-  planner?: { model?: string };
   executor?: { model?: string };
-  reviewer?: { model?: string };
   feishu?: {
     enabled?: boolean;
     app_id?: string;
@@ -391,12 +391,6 @@ export interface PublicConfig {
     debounce_seconds?: number;
     quiet_mode?: boolean;
   };
-  napcat?: {
-    enabled?: boolean;
-    ws_url?: string;
-    token_configured?: boolean;
-    allowed_groups?: string[];
-  };
   mcp?: {
     enabled?: boolean;
     lazy_schema_threshold?: number;
@@ -405,6 +399,7 @@ export interface PublicConfig {
   nodes?: {
     enabled?: boolean;
     token_configured?: boolean;
+    trust_tailscale_serve?: boolean;
     rpc_timeout?: number;
     heartbeat_timeout?: number;
   };

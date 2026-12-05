@@ -18,7 +18,7 @@ from svior.governance import Governance
 from svior.memory import MemoryStore
 from svior.runtime import RuntimeEngine
 from svior.runtime.memory_tools import memory_tool_specs
-from svior.node_agent import NodeExecutor
+from _edge_stub import StubNodeExecutor as NodeExecutor
 from svior.nodes import NodeRegistry
 from svior.storage import Storage
 from svior.types import MemoryLayer

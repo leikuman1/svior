@@ -147,7 +147,7 @@ async def test_direct_mode_skips_planner_and_reviewer(tmp_path):
     orch = Orchestrator(storage, bus, fake_executor, workspace_root=tmp_path / "ws")
     await orch.start()
     try:
-        task = await orch.submit("Add docstrings", session_id="local", mode="direct")
+        task = await orch.submit("Add docstrings", session_id="local")
         for _ in range(100):
             latest = await storage.get_task(task.id)
             if latest and latest.state == TaskState.accepted:
@@ -156,10 +156,9 @@ async def test_direct_mode_skips_planner_and_reviewer(tmp_path):
         latest = await storage.get_task(task.id)
         assert latest is not None and latest.state == TaskState.accepted
         assert roles_called == ["executor"]
-        assert latest.result["mode"] == "direct"
         assert latest.result["output"] == "direct answer"
         details = await orch.task_details(task.id)
-        assert details["mode"] == "direct"
+        assert details["status"] == "terminal"
     finally:
         await orch.stop()
         await bus.close()

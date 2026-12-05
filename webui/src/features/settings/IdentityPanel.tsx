@@ -23,7 +23,6 @@ export function IdentityPanel({
   const [persona, setPersona] = useState("");
   const [saving, setSaving] = useState(false);
 
-  const [channel, setChannel] = useState<"feishu" | "qq">("feishu");
   const [externalInput, setExternalInput] = useState("");
   const [bindBusy, setBindBusy] = useState(false);
 
@@ -56,19 +55,15 @@ export function IdentityPanel({
 
   async function handleBind() {
     const externalId = externalInput.trim();
-    if (channel === "feishu" && !/^ou_[A-Za-z0-9_-]{4,128}$/.test(externalId)) {
+    if (!/^ou_[A-Za-z0-9_-]{4,128}$/.test(externalId)) {
       onNotice("请输入飞书个人 Open ID（以 ou_ 开头）。", true);
-      return;
-    }
-    if (channel === "qq" && !/^[0-9]{5,20}$/.test(externalId)) {
-      onNotice("请输入个人 QQ 号（5 至 20 位数字），不支持群聊绑定。", true);
       return;
     }
     setBindBusy(true);
     try {
-      await bindIdentity(channel, externalId, "owner");
+      await bindIdentity("feishu", externalId, "owner");
       setExternalInput("");
-      onNotice("已绑定个人账号。");
+      onNotice("已绑定飞书个人账号。");
       onRefresh();
     } catch (error) {
       onNotice((error as Error).message, true);
@@ -135,25 +130,16 @@ export function IdentityPanel({
 
       <section className="pref-group">
         <div className="pref-group-header">
-          <h4>外部私聊账号绑定（可选）</h4>
+          <h4>飞书私聊账号绑定（可选）</h4>
         </div>
         <p className="muted-text" style={{ margin: 0, fontSize: 12.5 }}>
           外部绑定仅共享个人记忆作用域，不提升工具权限。
         </p>
         <div className="action-row" style={{ flexWrap: "wrap" }}>
-          <select
-            className="select"
-            style={{ width: "auto", minWidth: 100 }}
-            value={channel}
-            onChange={(event) => setChannel(event.target.value as "feishu" | "qq")}
-          >
-            <option value="feishu">飞书</option>
-            <option value="qq">QQ</option>
-          </select>
           <input
             className="input"
-            style={{ maxWidth: 260 }}
-            placeholder={channel === "feishu" ? "飞书 Open ID（ou_...）" : "所有者个人 QQ 号"}
+            style={{ maxWidth: 280 }}
+            placeholder="飞书个人 Open ID（ou_...）"
             value={externalInput}
             onChange={(event) => setExternalInput(event.target.value)}
           />

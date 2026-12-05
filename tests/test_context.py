@@ -155,31 +155,30 @@ async def test_record_persists_history_only_without_regex_memory_mutations(hub):
 
 @pytest.mark.asyncio
 async def test_explicit_private_binding_restart_unbind_and_group_isolation(hub):
-    private = ChannelMessage("qq", "u:123", "123")
+    private = ChannelMessage("feishu", "oc_p2p_123", "ou_owner123")
     assert await hub.resolve_scope(ChannelMessage("local", "desktop", "local-user")) == "local"
-    assert await hub.resolve_scope(private) == "qq:u:123"
-    await hub.bind_identity("qq", "123")
+    assert await hub.resolve_scope(private) == "feishu:u:ou_owner123"
+    await hub.bind_identity("feishu", "ou_owner123")
     await hub.memory.add("以后用中文回答", MemoryLayer.preference, "local")
     restarted = ContextHub(hub.config, hub.storage, hub.memory)
     assert await restarted.resolve_scope(private) == "local"
     assert "以后用中文回答" in (await restarted.build("unrelated", await restarted.resolve_scope(private)))["system"]
-    assert await restarted.resolve_scope(ChannelMessage("qq", "g:123", "123", is_group=True)) == "qq:g:123"
-    assert await restarted.resolve_scope(ChannelMessage("qq", "g:123", "123")) == "qq:g:123"
-    assert await restarted.resolve_scope(ChannelMessage("qq", "u:123", "456")) == "qq:u:123"
-    assert await restarted.resolve_scope(ChannelMessage("qq", "u:456", "456", raw={"principal": "owner"})) == "qq:u:456"
+    assert await restarted.resolve_scope(ChannelMessage("feishu", "oc_grp_123", "ou_owner123", is_group=True)) == "feishu:g:oc_grp_123"
+    assert await restarted.resolve_scope(ChannelMessage("feishu", "oc_p2p_456", "ou_other456")) == "feishu:u:ou_other456"
+    assert await restarted.resolve_scope(ChannelMessage("feishu", "oc_p2p_456", "ou_other456", raw={"principal": "owner"})) == "feishu:u:ou_other456"
     assert (await restarted.snapshot())["bindings"] == [{
-        "channel": "qq", "external_id": "123", "principal": "owner", "verified_local": True,
+        "channel": "feishu", "external_id": "ou_owner123", "principal": "owner", "verified_local": True,
     }]
-    assert await restarted.unbind_identity("qq", "123")
-    assert not await restarted.unbind_identity("qq", "123")
-    assert await hub.resolve_scope(private) == "qq:u:123"
-    assert (await hub.build("", "qq:u:123"))["messages"] == []
+    assert await restarted.unbind_identity("feishu", "ou_owner123")
+    assert not await restarted.unbind_identity("feishu", "ou_owner123")
+    assert await hub.resolve_scope(private) == "feishu:u:ou_owner123"
+    assert (await hub.build("", "feishu:u:ou_owner123"))["messages"] == []
     assert await hub.list_bindings() == []
-    for channel, external in (("local", "123"), ("qq", "g:123"), ("qq", " 123"), ("qq", "123:owner")):
+    for channel, external in (("local", "123"), ("qq", "123"), ("feishu", " 123"), ("feishu", "ou_owner123:owner")):
         with pytest.raises(ValueError):
             await hub.bind_identity(channel, external)
     with pytest.raises(ValueError):
-        await hub.bind_identity("qq", "123", "someone-else")
+        await hub.bind_identity("feishu", "ou_owner123", "someone-else")
 
 
 @pytest.mark.asyncio

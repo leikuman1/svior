@@ -186,10 +186,10 @@ async def test_web_context_isolation_shared_profile_and_qq_unchanged(app):
     await app.memory.add("A private task", MemoryLayer.task_summary, a["runtime_session_id"])
     built = await app.context.build("A private task", b["runtime_session_id"])
     assert "A private task" not in built["system"]
-    await app.bind_identity("qq", "42")
+    await app.bind_identity("feishu", "ou_owner42")
     from svior.types import ChannelMessage
-    assert await app.context.resolve_scope(ChannelMessage(channel="qq", chat_id="42", sender_id="42")) == "local"
-    assert await app.context.resolve_scope(ChannelMessage(channel="qq", chat_id="g:42", sender_id="42", is_group=True)) == "qq:g:42"
+    assert await app.context.resolve_scope(ChannelMessage(channel="feishu", chat_id="oc_p2p_42", sender_id="ou_owner42")) == "local"
+    assert await app.context.resolve_scope(ChannelMessage(channel="feishu", chat_id="oc_grp_42", sender_id="ou_owner42", is_group=True)) == "feishu:g:oc_grp_42"
     assert (await app.context.snapshot("local"))["history_turns"] == 1
 
 

@@ -5,10 +5,10 @@
  * redacted views of System Prompt, bound tools, messages, and <system-reminder>.
  */
 
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
-import type { ContextDebugSnapshot, SessionContextDebugResponse } from "../../types/api";
-import { fetchSessionContextDebug } from "../../api/endpoints";
-import { cacheMetricsStore, useSessionCacheMetrics } from "../../state/cacheMetricsStore";
+import { memo, useEffect, useMemo, useState } from "react";
+import type { ContextDebugSnapshot } from "../../types/api";
+import { useSessionCacheMetrics } from "../../state/cacheMetricsStore";
+import { contextDebugStore, useSessionContextDebug } from "../../state/contextDebugStore";
 import { Badge } from "../../components/Badge";
 import { CopyIcon } from "../../components/Icons";
 import { copyToClipboard } from "../../components/MarkdownView";
@@ -66,33 +66,27 @@ export const ContextWindowPanel = memo(function ContextWindowPanel({
 }: ContextWindowPanelProps) {
   const liveMetrics = useSessionCacheMetrics(sessionId);
   const debugRevision = liveMetrics?.debugRevision ?? 0;
+  const cached = useSessionContextDebug(sessionId);
 
-  const [data, setData] = useState<SessionContextDebugResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [copiedSys, setCopiedSys] = useState(false);
 
-  const loadDebug = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await fetchSessionContextDebug(sessionId);
-      setData(res);
-      setError("");
-      setSelectedIndex(0);
-      if (res.cache_stats) {
-        cacheMetricsStore.hydrate(sessionId, res.cache_stats);
-      }
-    } catch (err) {
-      setError((err as Error).message);
-    } finally {
-      setLoading(false);
-    }
+  useEffect(() => {
+    setSelectedIndex(0);
+    contextDebugStore.refresh(sessionId, true);
   }, [sessionId]);
 
   useEffect(() => {
-    void loadDebug();
-  }, [loadDebug, debugRevision]);
+    if (debugRevision > 0) {
+      setSelectedIndex(0);
+      contextDebugStore.refresh(sessionId, false);
+    }
+  }, [sessionId, debugRevision]);
+
+  const data = cached?.data ?? null;
+  const loading = cached?.loading ?? !data;
+  const error = cached?.error ?? "";
+  const loadDebug = () => contextDebugStore.refresh(sessionId, true);
 
   const recent: ContextDebugSnapshot[] = data?.recent ?? [];
   const active: ContextDebugSnapshot | null = recent[selectedIndex] ?? data?.latest ?? null;

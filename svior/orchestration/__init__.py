@@ -1,5 +1,12 @@
-"""LangGraph workflow stages, bounded workers and artifact evidence."""
-from .graph import GraphState, build_graph
+"""Lightweight background task orchestration with optional git worktree isolation."""
 from .orchestrator import Orchestrator
+from .worktree import create_worktree, find_repo_root, is_git_repo, remove_worktree, worktree_dest
 
-__all__ = ["Orchestrator", "GraphState", "build_graph"]
+__all__ = [
+    "Orchestrator",
+    "create_worktree",
+    "find_repo_root",
+    "is_git_repo",
+    "remove_worktree",
+    "worktree_dest",
+]

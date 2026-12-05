@@ -29,14 +29,12 @@ _REDACT_HINTS = ("authorization", "api_key", "bearer", "token=")
 def _collect_secrets(config) -> list[str]:
     from ..runtime.mcp_client import is_sensitive_key
     secrets = []
-    for section in ("llm", "embedding", "planner", "executor", "reviewer"):
+    for section in ("llm", "embedding", "executor"):
         value = getattr(config, section, None)
         if value is not None and getattr(value, "api_key", None):
             secrets.append(value.api_key)
     if getattr(config, "feishu", None) and config.feishu.resolve_secret():
         secrets.append(config.feishu.resolve_secret())
-    if getattr(config, "napcat", None) and config.napcat.token:
-        secrets.append(config.napcat.token)
     if getattr(config, "nodes", None) and config.nodes.resolve_token():
         secrets.append(config.nodes.resolve_token())
     mcp_cfg = getattr(config, "mcp", None)
@@ -154,7 +152,7 @@ def create_server(app, *, static_dir: Path | None = None, manage_lifecycle: bool
         # by *_configured booleans before leaving the runtime.
         saved, revision, pending = (app.settings_view() if hasattr(app, "settings_view") else (app.config, 0, []))
         public = dataclasses.asdict(saved)
-        for section in ("llm", "feishu", "napcat", "nodes", "embedding", "planner", "executor", "reviewer"):
+        for section in ("llm", "feishu", "nodes", "embedding", "executor"):
             values = public.get(section, {})
             for key in ("api_key", "token", "app_secret"):
                 secret = values.pop(key, None)
@@ -266,8 +264,6 @@ def create_server(app, *, static_dir: Path | None = None, manage_lifecycle: bool
             kwargs["dedupe_key"] = string_field(body, "dedupe_key", maximum=128)
         if "session_id" in body:
             kwargs["session_id"] = string_field(body, "session_id", maximum=100)
-        if "mode" in body and body.get("mode") is not None:
-            kwargs["mode"] = string_field(body, "mode", maximum=32)
         return wire(await facade("create_task")(**kwargs))
 
     @web.get("/api/tasks/{task_id}")
@@ -306,7 +302,7 @@ def create_server(app, *, static_dir: Path | None = None, manage_lifecycle: bool
     @web.post("/api/identity/bindings")
     async def bind_identity(request: Request):
         body = await request.json()
-        return await facade("bind_identity")(channel=body.get("channel", "qq"),
+        return await facade("bind_identity")(channel=body.get("channel", "feishu"),
             external_id=body.get("external_id", ""), principal=body.get("principal", "owner"))
 
     @web.delete("/api/identity/bindings/{channel}/{external_id}")

@@ -50,7 +50,7 @@ async def test_empty_start_and_no_key_chat(app):
     snapshot = await app.snapshot()
     assert snapshot["messages"][-1]["direction"] == "out"
     assert "API" in snapshot["messages"][-1]["text"]
-    assert snapshot["napcat_status"] == "disabled"
+    assert snapshot["status"]["components"]["feishu"] == "disabled"
 
 
 async def test_local_memory_and_settings_restart(app):
@@ -110,12 +110,12 @@ async def test_mock_provider_chat_scoped_memory(app):
     assert await app.memory.context("你好", scope="qq:u:1") == ""
 
 
-async def test_qq_default_cannot_spawn(app):
+async def test_feishu_group_default_cannot_spawn(app):
     replies = []
-    async def send(chat_id, text):
+    async def send(chat_id, text, **_kw):
         replies.append(text)
-    app.napcat.send = send
-    await app._on_message(ChannelMessage(channel="qq", chat_id="g:123", sender_id="42", text="/task change files", is_group=True))
+    app.feishu.send = send
+    await app._on_message(ChannelMessage(channel="feishu", chat_id="oc_123", sender_id="ou_42", text="/task change files", is_group=True))
     async def replied():
         return bool(replies)
     await wait_for(replied)
@@ -139,12 +139,7 @@ async def test_full_task_provider_tools_verification_and_receipt(app):
     async def handler(request):
         payload = json.loads(request.content)
         messages = payload["messages"]
-        role = messages[0]["content"]
-        if "Svior's planner" in role:
-            message = {"role": "assistant", "content": json.dumps({"steps": ["Write report.txt"], "artifacts": ["report.txt"]})}
-        elif "Svior's reviewer" in role:
-            message = {"role": "assistant", "content": '{"verdict":"accept","reason":"Report hash and content verified"}'}
-        elif any(m["role"] == "tool" for m in messages):
+        if any(m["role"] == "tool" for m in messages):
             message = {"role": "assistant", "content": "Created report.txt with the requested content."}
         else:
             message = {"role": "assistant", "content": None, "tool_calls": [{"id": "write-1", "type": "function", "function": {
@@ -168,8 +163,9 @@ async def test_full_task_provider_tools_verification_and_receipt(app):
     record = await app.storage.get_task(task["id"])
     assert record.state == TaskState.accepted, json.dumps(record.result, ensure_ascii=False)
     assert (app.data_dir / "workspaces" / task["id"] / "report.txt").read_text("utf-8") == "svior integration evidence"
+    assert "report.txt" in record.result.get("artifacts", [])
     runs = await app.storage.list_runs(task["id"])
-    assert runs[0].artifacts[0].sha256
+    assert len(runs) == 1 and runs[0].state.value == "done"
     assert any(r["status"] == "delivered" for r in await app.storage.recent_receipts())
 
 
@@ -231,7 +227,8 @@ async def test_history_preferences_and_identity_survive_app_restart(app):
 
 async def test_owner_binding_shares_context_without_tool_or_group_grants(app):
     await app.add_memory("owner-private-preference")
-    await app.bind_identity("qq", "42")
+    await app.bind_identity("feishu", "ou_owner42")
+    app.config.feishu.debounce_seconds = 0.0
     seen = []
     async def provider(request):
         if request.url.path.endswith("/embeddings"):
@@ -239,53 +236,53 @@ async def test_owner_binding_shares_context_without_tool_or_group_grants(app):
         seen.append(json.loads(request.content))
         return completion("received")
     await install_provider(app, provider)
-    async def send(chat_id, text):
+    async def send(chat_id, text, **_kw):
         return None
-    app.napcat.send = send
-    private = ChannelMessage(channel="qq", chat_id="42", sender_id="42", text="hello")
+    app.feishu.send = send
+    private = ChannelMessage(channel="feishu", chat_id="oc_p2p_42", sender_id="ou_owner42", text="hello")
     await app._on_message(private)
     async def first_done():
         return app._chat_count == 0
     await wait_for(first_done)
     assert "owner-private-preference" in seen[-1]["messages"][0]["content"]
     assert {t["function"]["name"] for t in seen[-1]["tools"]} <= {"read", "glob", "grep"}
-    await app._on_message(ChannelMessage(channel="qq", chat_id="g:123", sender_id="42", text="hello", is_group=True))
+    await app._on_message(ChannelMessage(channel="feishu", chat_id="oc_grp_123", sender_id="ou_owner42", text="hello", is_group=True))
     await wait_for(first_done)
     assert "owner-private-preference" not in seen[-1]["messages"][0]["content"]
-    assert (await app.context.snapshot("qq:g:123"))["history_turns"] == 1
+    assert (await app.context.snapshot("feishu:g:oc_grp_123"))["history_turns"] == 1
 
 
-async def test_qq_approval_bypasses_busy_session_lock_and_slots(app):
+async def test_feishu_approval_bypasses_busy_session_lock_and_slots(app):
     from svior.types import ApprovalRequest
-    app.config.napcat.admin_users = ["42"]
-    request = ApprovalRequest(session_id="qq:u:42", kind="bash", summary="approved command")
+    app.config.feishu.admin_users = ["ou_42"]
+    request = ApprovalRequest(session_id="feishu:u:ou_42", kind="bash", summary="approved command")
     waiting = asyncio.create_task(app.engine.approvals.request(request, lambda: asyncio.sleep(0)))
     await asyncio.sleep(0)
-    lock = app._session_locks.setdefault("qq:u:42", asyncio.Lock())
+    lock = app._router.session_locks.setdefault("feishu:u:ou_42", asyncio.Lock())
     await lock.acquire()
     for _ in range(4):
-        await app._chat_slots.acquire()
-    async def send(chat_id, text):
+        await app._router.chat_slots.acquire()
+    async def send(chat_id, text, **_kw):
         return None
-    app.napcat.send = send
+    app.feishu.send = send
     try:
-        await app._on_message(ChannelMessage(channel="qq", chat_id="42", sender_id="42", text=f"/approve {request.id}"))
+        await app._on_message(ChannelMessage(channel="feishu", chat_id="oc_p2p_42", sender_id="ou_42", text=f"/approve {request.id}"))
         assert await asyncio.wait_for(waiting, 1)
     finally:
         lock.release()
         for _ in range(4):
-            app._chat_slots.release()
+            app._router.chat_slots.release()
 
 
 async def test_separate_settings_saves_preserve_previous_changes(app):
-    result = await app.save_settings({"embedding": {"model": "embed-custom"}, "planner": {"model": "plan-custom"}})
+    result = await app.save_settings({"embedding": {"model": "embed-custom"}, "executor": {"model": "exec-custom"}})
     assert result["restart_required"] == ["embedding.model"]
-    assert result["applied"] == ["planner"]
+    assert result["applied"] == ["executor"]
     result = await app.save_settings({"governance": {"mode": "full_auto"}})
     assert result["restart_required"] == ["embedding.model"]
     saved = SviorConfig.load(app.config_path)
     assert saved.embedding.model == "embed-custom"
-    assert saved.planner.model == "plan-custom"
+    assert saved.executor.model == "exec-custom"
     assert saved.governance.mode == "full_auto"
     assert app.config.embedding.model != "embed-custom"
     assert app.settings_view()[0].embedding.model == "embed-custom"

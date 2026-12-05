@@ -24,10 +24,56 @@ from svior.context import ContextHub
 from svior.governance import Governance
 from svior.memory import MemoryStore
 from svior.runtime import RuntimeEngine
-from svior.node_agent import NodeExecutor
 from svior.nodes import NodeRegistry
 from svior.storage import Storage
 from svior.types import EventKind, MemoryLayer
+
+
+class _EvalNodeExecutor:
+    """Minimal in-memory edge-node stub for offline behavioral evaluations."""
+
+    def __init__(self, workspaces: dict[str, Path], *, allow_exec: bool = False):
+        self.workspaces = {alias: Path(p).resolve() for alias, p in workspaces.items()}
+        self.allow_exec = allow_exec
+
+    def hello_manifest(self, node_id: str) -> dict[str, Any]:
+        return {
+            "type": "hello",
+            "node_id": node_id,
+            "os": "windows-x86_64",
+            "hostname": node_id,
+            "workspaces": sorted(self.workspaces.keys()),
+            "tools": [
+                {"name": "list_workspaces", "description": "List whitelisted folders.", "parameters": {"type": "object", "properties": {}}, "read_only": True, "high_risk": False},
+                {"name": "read", "description": "Read a file in workspace.", "parameters": {"type": "object", "properties": {"workspace": {"type": "string"}, "path": {"type": "string"}}, "required": ["workspace", "path"]}, "read_only": True, "high_risk": False},
+                {"name": "glob", "description": "Glob files in workspace.", "parameters": {"type": "object", "properties": {"workspace": {"type": "string"}, "pattern": {"type": "string"}}, "required": ["workspace", "pattern"]}, "read_only": True, "high_risk": False},
+            ],
+        }
+
+    async def handle_frame(self, frame: dict[str, Any]) -> dict[str, Any] | None:
+        if frame.get("type") != "tool_call":
+            return None
+        action_id = str(frame.get("action_id") or "")
+        name = str(frame.get("tool") or frame.get("name") or "")
+        args = frame.get("arguments") if isinstance(frame.get("arguments"), dict) else {}
+        try:
+            if name == "list_workspaces":
+                out = json.dumps({"workspaces": sorted(self.workspaces.keys())}, ensure_ascii=False)
+            elif name == "read":
+                root = self.workspaces[str(args["workspace"])]
+                target = (root / str(args["path"])).resolve()
+                if target != root and root not in target.parents:
+                    raise PermissionError("path outside workspace")
+                out = target.read_text(encoding="utf-8")
+            elif name == "glob":
+                root = self.workspaces[str(args["workspace"])]
+                matches = sorted(str(m.relative_to(root)).replace("\\", "/") for m in root.glob(str(args["pattern"])))
+                out = json.dumps({"matches": matches}, ensure_ascii=False)
+            else:
+                raise ValueError(f"unsupported tool: {name}")
+            return {"type": "rpc_result", "action_id": action_id, "ok": True, "output": out}
+        except Exception as exc:
+            return {"type": "rpc_result", "action_id": action_id, "ok": False, "output": str(exc)}
 
 
 @dataclass
@@ -288,7 +334,7 @@ async def run_case(
                             target.parent.mkdir(parents=True, exist_ok=True)
                             target.write_text(str(content), encoding="utf-8")
                     ws_map[str(alias)] = ws_dir
-                edge_exec = NodeExecutor(ws_map, allow_exec=False)
+                edge_exec = _EvalNodeExecutor(ws_map, allow_exec=False)
                 manifest = edge_exec.hello_manifest(node_id)
                 if spec.get("os"):
                     manifest["os"] = str(spec["os"])
@@ -296,7 +342,7 @@ async def run_case(
                     manifest["hostname"] = str(spec["hostname"])
 
                 class _EvalLoopbackWs:
-                    def __init__(self, executor: NodeExecutor, registry: NodeRegistry):
+                    def __init__(self, executor: _EvalNodeExecutor, registry: NodeRegistry):
                         self._executor = executor
                         self._registry = registry
 

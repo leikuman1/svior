@@ -21,27 +21,47 @@ async def framework_smoke() -> int:
     from .types import TaskState
 
     calls = []
+
     async def provider(request):
         payload = json.loads(request.content)
         calls.append(payload)
         messages = payload["messages"]
-        system = str(messages[0]["content"])
-        if "Svior's planner" in system:
-            message = {"role": "assistant", "content": json.dumps({
-                "steps": ["Write evidence.txt"], "artifacts": ["evidence.txt"]})}
-        elif "Svior's reviewer" in system:
-            message = {"role": "assistant", "content": '{"verdict":"accept","reason":"Evidence verified"}'}
-        elif any(m["role"] == "tool" for m in messages):
+        if any(m["role"] == "tool" for m in messages):
             message = {"role": "assistant", "content": "Created evidence.txt"}
         else:
-            message = {"role": "assistant", "content": None, "tool_calls": [{
-                "id": "diagnostic-write", "type": "function", "function": {
-                    "name": "write", "arguments": json.dumps({"path": "evidence.txt",
-                    "content": "framework execution verified"})}}]}
-        return httpx.Response(200, json={"id": "chatcmpl-diagnostic", "object": "chat.completion",
-            "created": 1, "model": payload["model"], "choices": [{"index": 0,
-            "finish_reason": "tool_calls" if message.get("tool_calls") else "stop", "message": message}],
-            "usage": {"prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130}})
+            message = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "diagnostic-write",
+                        "type": "function",
+                        "function": {
+                            "name": "write",
+                            "arguments": json.dumps(
+                                {"path": "evidence.txt", "content": "framework execution verified"}
+                            ),
+                        },
+                    }
+                ],
+            }
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-diagnostic",
+                "object": "chat.completion",
+                "created": 1,
+                "model": payload["model"],
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls" if message.get("tool_calls") else "stop",
+                        "message": message,
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130},
+            },
+        )
 
     with tempfile.TemporaryDirectory(prefix="svior-framework-smoke-") as temporary:
         root = Path(temporary)
@@ -59,11 +79,13 @@ async def framework_smoke() -> int:
             for client in app.engine.clients.values():
                 await client.client.aclose()
                 client.client = httpx.AsyncClient(transport=httpx.MockTransport(provider))
-            task = await app.create_task("Write evidence.txt with framework execution verified",
-                                         acceptance=["evidence.txt contains framework execution verified"])
+            task = await app.create_task(
+                "Write evidence.txt with framework execution verified",
+                acceptance=["evidence.txt contains framework execution verified"],
+            )
             async with asyncio.timeout(30):
                 while not await app.storage.kv_get(f"task-delivered:{task['id']}"):
-                    await asyncio.sleep(.02)
+                    await asyncio.sleep(0.02)
             result = await app.storage.get_task(task["id"])
             details = await app.task_details(task["id"])
             evidence = Path(result.workspace) / "evidence.txt"
@@ -71,11 +93,21 @@ async def framework_smoke() -> int:
                 raise RuntimeError("offline task was not accepted: " + str(result.result.get("error", "")))
             if evidence.read_text("utf-8") != "framework execution verified":
                 raise RuntimeError("offline artifact content did not match")
-            if len(calls) < 4 or not details.get("stages"):
-                raise RuntimeError("offline role progression was incomplete")
-            print(json.dumps({"ok": True, "framework_task": "accepted", "provider": "httpx.MockTransport",
-                              "model_calls": len(calls), "artifact_verified": True,
-                              "stages": len(details["stages"]), "delivery_receipt": True}))
+            if len(calls) < 2 or not details.get("stages"):
+                raise RuntimeError("offline execution progression was incomplete")
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "framework_task": "accepted",
+                        "provider": "httpx.MockTransport",
+                        "model_calls": len(calls),
+                        "artifact_verified": True,
+                        "stages": len(details["stages"]),
+                        "delivery_receipt": True,
+                    }
+                )
+            )
             return 0
         finally:
             await app.stop()

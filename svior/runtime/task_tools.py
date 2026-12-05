@@ -1,4 +1,4 @@
-"""Background durable task delegation tools for the sparse main chat agent."""
+"""Background durable task delegation tools for the main chat agent."""
 from __future__ import annotations
 
 import json
@@ -10,25 +10,14 @@ def task_tool_specs(names: set[str]) -> list[dict]:
     specs = {
         "spawn_task": (
             "Delegate a long-running, multi-step, or parallel job to a durable background worker "
-            "so the main conversation stays responsive. Defaults to lightweight 'direct' mode; "
-            "use 'verified' only when strict artifact hashing and independent review are required.",
+            "so the main conversation stays responsive.",
             {
                 "goal": {"type": "string", "description": "Clear objective for the background worker."},
                 "title": {"type": "string", "description": "Optional short title (max 120 chars)."},
-                "mode": {
-                    "type": "string",
-                    "enum": ["direct", "verified"],
-                    "description": "Execution mode: 'direct' (default, fast) or 'verified' (plan+verify+review).",
-                },
                 "acceptance": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Optional acceptance criteria.",
-                },
-                "expected_artifacts": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional relative file paths expected inside the task workspace.",
                 },
             },
             ["goal"],
@@ -79,7 +68,6 @@ class TaskToolRunner:
     def _visible(self, task_session_id: str) -> bool:
         if task_session_id == self.session_id:
             return True
-        # Local web sessions belong to the same local owner namespace.
         if self.session_id.startswith("local") and task_session_id.startswith("local"):
             return True
         return False
@@ -103,29 +91,17 @@ class TaskToolRunner:
         acceptance = args.get("acceptance") or []
         if not isinstance(acceptance, list) or any(not isinstance(x, str) for x in acceptance):
             raise ValueError("acceptance must be a list of strings.")
-        expected = args.get("expected_artifacts") or []
-        if not isinstance(expected, list) or any(not isinstance(x, str) for x in expected):
-            raise ValueError("expected_artifacts must be a list of strings.")
-        raw_mode = args.get("mode")
-        if raw_mode is not None and raw_mode not in {"direct", "verified"}:
-            raise ValueError("mode must be 'direct' or 'verified'.")
-        mode = raw_mode or ("verified" if expected else "direct")
-        origin = {**self.origin, "mode": mode}
-        if expected:
-            origin["expected_artifacts"] = [p.strip() for p in expected if p.strip()]
         task = await self.orchestrator.submit(
             goal.strip(),
             title=title.strip(),
             acceptance=[a.strip() for a in acceptance if a.strip()],
-            origin=origin,
+            origin=dict(self.origin),
             session_id=self.session_id,
-            mode=mode,
         )
         return json.dumps(
             {
                 "task_id": task.id,
                 "title": task.title,
-                "mode": mode,
                 "state": task.state.value,
             },
             ensure_ascii=False,
@@ -147,7 +123,6 @@ class TaskToolRunner:
                 "task_id": task["id"],
                 "title": task.get("title", ""),
                 "state": task.get("state", ""),
-                "mode": details.get("mode", "verified"),
                 "phase": details.get("phase", ""),
                 "output": str(result.get("output", ""))[:1500],
                 "error": str(result.get("error", ""))[:500],
