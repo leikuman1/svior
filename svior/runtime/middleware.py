@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import asdict
 import json
+import time
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import AIMessage, ToolMessage, convert_to_openai_messages
@@ -11,6 +12,7 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from openai import APIError
 
 from ..autoperm import safe_query
+from ..context_debug import ContextDebugStore, build_context_debug_snapshot
 from ..context_guard import ErrorStreakTracker, classify_tool_error, sanitize_system_reminders
 from ..governance import decide_tool
 from ..nodes import NodeOfflineError
@@ -27,7 +29,8 @@ class RuntimeMiddleware(AgentMiddleware):
                  allowed, rule, runner, approvals, governance, session_id,
                  task_id, run_id, emit, redact, auto_local=False, rules_revision=0,
                  streaming=False, bound_descriptors=None, deferred_descriptors=None,
-                 context_scope="", env_fingerprint="", error_tracker: ErrorStreakTracker | None = None):
+                 context_scope="", env_fingerprint="", error_tracker: ErrorStreakTracker | None = None,
+                 request_id: str | None = None, context_debug: ContextDebugStore | None = None):
         self.client = client
         self.model_name = model
         self.usage = usage
@@ -57,6 +60,9 @@ class RuntimeMiddleware(AgentMiddleware):
         self.context_scope = context_scope or session_id
         self.env_fingerprint = env_fingerprint
         self.error_tracker = error_tracker
+        self.request_id = request_id or ""
+        self.context_debug = context_debug
+        self.web_sid = web_session_id(session_id)
 
     def _check_context(self, messages, tools):
         size = len(json.dumps({"messages": messages, "tools": tools}, ensure_ascii=False))
@@ -136,7 +142,33 @@ class RuntimeMiddleware(AgentMiddleware):
             )
             self.usage["estimated"] |= turn_usage["estimated"]
             self.usage["budget_tokens"] += max(prompt + turn_usage["completion_tokens"], turn_usage["total_tokens"])
-            await self.emit("llm_result", {"model": name, "usage": turn_usage, "degraded": index > 0})
+            cache_stats = None
+            if self.context_debug is not None and self.task_id is None:
+                prev_snap = self.context_debug.latest_for(self.context_scope)
+                snap = build_context_debug_snapshot(
+                    wire_messages=wire,
+                    tool_schemas=schemas,
+                    turn_usage=turn_usage,
+                    model=name,
+                    role="executor",
+                    run_id=self.run_id,
+                    request_id=self.request_id,
+                    budget_chars=self.budget,
+                    token_limit=self.token_limit,
+                    env_fingerprint=self.env_fingerprint,
+                    bound_descriptors=self.bound_descriptors,
+                    redact=self.redact,
+                    previous=prev_snap,
+                )
+                cache_stats = await self.context_debug.record(self.context_scope, snap)
+            result_payload: dict = {"model": name, "usage": turn_usage, "degraded": index > 0}
+            if self.request_id:
+                result_payload["request_id"] = self.request_id
+            if self.web_sid:
+                result_payload["web_session_id"] = self.web_sid
+            if cache_stats is not None:
+                result_payload["cache_stats"] = cache_stats
+            await self.emit("llm_result", result_payload)
             if self.usage["budget_tokens"] > self.token_limit:
                 raise RuntimeError("Token budget exhausted by provider completion.")
             finish = message.response_metadata.get("finish_reason")
@@ -191,9 +223,24 @@ class RuntimeMiddleware(AgentMiddleware):
         async with self.tool_lock:
             call = request.tool_call
             name, args, call_id = call["name"], call["args"], call["id"]
-            await self.emit("tool_call", {"name": name, "call_id": call_id})
-            desc = None
-            display_name = name
+            desc = self.bound_descriptors.get(name)
+            display_name = (
+                name
+                if (desc is None or desc.namespace in {"cloud", "memory", "task", "meta"})
+                else desc.canonical_name
+            )
+            if name == "call_tool" and isinstance(args, dict):
+                target_key = str(args.get("tool_name") or "").strip()
+                deferred = self.deferred_descriptors.get(target_key)
+                if deferred is not None:
+                    display_name = deferred.canonical_name
+            call_meta: dict = {"name": name, "display_name": display_name, "call_id": call_id}
+            if self.request_id:
+                call_meta["request_id"] = self.request_id
+            if self.web_sid:
+                call_meta["web_session_id"] = self.web_sid
+            await self.emit("tool_call", call_meta)
+            t0 = time.perf_counter()
             caught_exc: BaseException | None = None
             try:
                 if name not in self.allowed:
@@ -341,7 +388,19 @@ class RuntimeMiddleware(AgentMiddleware):
                         output,
                     )
             output = sanitize_system_reminders(output)
-            await self.emit("tool_result", {"name": name, "call_id": call_id, "ok": ok})
+            duration_ms = int((time.perf_counter() - t0) * 1000)
+            res_meta: dict = {
+                "name": name,
+                "display_name": display_name,
+                "call_id": call_id,
+                "ok": ok,
+                "duration_ms": duration_ms,
+            }
+            if self.request_id:
+                res_meta["request_id"] = self.request_id
+            if self.web_sid:
+                res_meta["web_session_id"] = self.web_sid
+            await self.emit("tool_result", res_meta)
             return ToolMessage(content=self.redact(bounded(json.dumps({"ok": ok, "output": output}, ensure_ascii=False),
                                                           max(128, self.budget // 8))),
                                tool_call_id=call_id, name=name, status="success" if ok else "error")

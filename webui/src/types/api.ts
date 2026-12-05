@@ -137,10 +137,106 @@ export interface BusEventRecord {
 export interface StreamDeltaPayload {
   delta: string;
   reset?: boolean;
+  channel?: "content" | "reasoning" | string;
   request_id?: string;
   web_session_id?: string;
   role?: string;
   configured_model?: string;
+}
+
+export interface ToolStepRecord {
+  callId: string;
+  name: string;
+  displayName: string;
+  status: "running" | "ok" | "error";
+  durationMs?: number;
+}
+
+export interface SessionCacheStats {
+  calls: number;
+  prompt_tokens: number;
+  cached_tokens: number;
+  cache_creation_tokens: number;
+  completion_tokens: number;
+  cache_hit_ratio: number;
+  last_hit_ratio: number;
+  last_prompt_tokens: number;
+  last_cached_tokens: number;
+  recent_ratios: number[];
+}
+
+export interface ContextDebugToolItem {
+  wire_name: string;
+  canonical_name: string;
+  namespace: string;
+  read_only: boolean;
+  availability: string;
+  schema_chars: number;
+}
+
+export interface ContextDebugMessageItem {
+  index: number;
+  role: string;
+  name: string;
+  chars: number;
+  tokens_est: number;
+  preview: string;
+  has_reminder: boolean;
+  reminder: string;
+  tool_calls: string[];
+  is_current_turn: boolean;
+}
+
+export interface ContextDebugSnapshot {
+  ts: number;
+  run_id: string;
+  request_id: string;
+  model: string;
+  role: string;
+  env_fingerprint: string;
+  system_hash: string;
+  tools_hash: string;
+  history_prefix_hash: string;
+  history_count: number;
+  cache_status: string;
+  cache_reason: string;
+  usage: {
+    prompt_tokens: number;
+    cached_tokens: number;
+    cache_creation_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+    cache_hit_ratio: number;
+    estimated: boolean;
+  };
+  budget: {
+    total_chars: number;
+    max_context_chars: number;
+    token_limit: number;
+  };
+  breakdown: {
+    system_tokens_est: number;
+    tools_tokens_est: number;
+    history_tokens_est: number;
+    current_user_tokens_est: number;
+    reminder_tokens_est: number;
+    tool_messages_tokens_est: number;
+  };
+  system_prompt: {
+    chars: number;
+    tokens_est: number;
+    preview: string;
+  };
+  tools: ContextDebugToolItem[];
+  messages: ContextDebugMessageItem[];
+}
+
+export interface SessionContextDebugResponse {
+  session_id: string;
+  scope: string;
+  latest: ContextDebugSnapshot | null;
+  recent: ContextDebugSnapshot[];
+  cache_stats: SessionCacheStats;
 }
 
 export interface AppSnapshot {

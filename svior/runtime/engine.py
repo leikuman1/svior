@@ -19,6 +19,7 @@ from langsmith import tracing_context
 
 from ..bus import EventBus
 from ..config import PolicyRule, SviorConfig
+from ..context_debug import ContextDebugStore
 from ..context_guard import (
     ErrorStreakTracker,
     build_env_snapshot,
@@ -45,7 +46,11 @@ READ_TOOLS = {"read", "glob", "grep", "memory_search", "check_task"}
 
 
 class StreamDeltaCallback(AsyncCallbackHandler):
-    """Forwards live model text tokens onto the ephemeral bus with redaction."""
+    """Forwards live model text & reasoning tokens onto the ephemeral bus with redaction.
+
+    Reasoning chunks are strictly UI-only (channel="reasoning") and are never
+    stored in model conversation history.
+    """
 
     def __init__(self, *, publish_delta, redact):
         self._publish_delta = publish_delta
@@ -54,14 +59,43 @@ class StreamDeltaCallback(AsyncCallbackHandler):
         self._turn_emitted = ""
         self._has_emitted_any_turn = False
         self._needs_reset = False
+        self._reason_raw = ""
+        self._reason_emitted = ""
+        self._has_emitted_reasoning = False
+        self._reason_step_sep = False
 
     async def on_chat_model_start(self, serialized, messages, **kwargs):
         if self._has_emitted_any_turn:
             self._needs_reset = True
         self._turn_raw = ""
         self._turn_emitted = ""
+        if self._has_emitted_reasoning:
+            self._reason_step_sep = True
 
     async def on_llm_new_token(self, token: str, **kwargs):
+        reasoning = kwargs.get("reasoning")
+        if not reasoning:
+            chunk = kwargs.get("chunk")
+            gen_info = getattr(chunk, "generation_info", None) if chunk is not None else None
+            if isinstance(gen_info, dict):
+                reasoning = gen_info.get("reasoning_content")
+        if isinstance(reasoning, str) and reasoning:
+            if self._reason_step_sep and self._reason_raw:
+                self._reason_raw += "\n\n"
+                self._reason_step_sep = False
+            self._reason_raw += reasoning
+            safe_reason = self._redact(self._reason_raw)
+            if safe_reason.startswith(self._reason_emitted):
+                delta = safe_reason[len(self._reason_emitted):]
+                if delta:
+                    self._reason_emitted = safe_reason
+                    self._has_emitted_reasoning = True
+                    self._publish_delta(delta, reset=False, channel="reasoning")
+            else:
+                self._reason_emitted = safe_reason
+                self._has_emitted_reasoning = True
+                self._publish_delta(safe_reason, reset=True, channel="reasoning")
+
         if not isinstance(token, str) or not token:
             return
         self._turn_raw += token
@@ -72,13 +106,13 @@ class StreamDeltaCallback(AsyncCallbackHandler):
                 return
             self._turn_emitted = safe_total
             self._has_emitted_any_turn = True
-            self._publish_delta(delta, reset=False)
+            self._publish_delta(delta, reset=False, channel="content")
             return
         # Either a new assistant turn started or redaction altered earlier text.
         self._needs_reset = False
         self._turn_emitted = safe_total
         self._has_emitted_any_turn = True
-        self._publish_delta(safe_total, reset=True)
+        self._publish_delta(safe_total, reset=True, channel="content")
 
 
 class RuntimeEngine:
@@ -102,6 +136,7 @@ class RuntimeEngine:
         self._closed = False
         self._active: set[asyncio.Task] = set()
         self._error_tracker = ErrorStreakTracker()
+        self.context_debug = ContextDebugStore(storage)
 
     @property
     def llm(self):
@@ -347,7 +382,8 @@ class RuntimeEngine:
                 auto_local=auto_local and role == "executor", rules_revision=active_revision,
                 streaming=stream_output, bound_descriptors=bound_map,
                 deferred_descriptors=deferred_map, context_scope=context_scope,
-                env_fingerprint=env_fingerprint, error_tracker=self._error_tracker)
+                env_fingerprint=env_fingerprint, error_tracker=self._error_tracker,
+                request_id=request_id, context_debug=self.context_debug)
             model = client.model(configured_model, streaming=True) if stream_output else client.model(configured_model)
             backend = StateBackend()
             # Deep Agents owns compaction and offloads evicted history to this
@@ -365,9 +401,9 @@ class RuntimeEngine:
             invoke_config: dict = {"recursion_limit": turns * 8 + 16}
             if stream_output:
                 sid = web_session_id(session_id)
-                def publish_delta(delta: str, *, reset: bool) -> None:
-                    payload = {"delta": delta, "reset": reset, "role": role,
-                               "configured_model": configured_model}
+                def publish_delta(delta: str, *, reset: bool, channel: str = "content") -> None:
+                    payload = {"delta": delta, "reset": reset, "channel": channel,
+                               "role": role, "configured_model": configured_model}
                     if request_id:
                         payload["request_id"] = request_id
                     if sid:

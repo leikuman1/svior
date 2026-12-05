@@ -7,11 +7,15 @@ import type {
 } from "../../types/api";
 import { formatPrettyValue, formatShortTime, TERMINAL_TASK_STATES } from "../../utils/format";
 import { ApprovalCard } from "./ApprovalCard";
+import { ContextWindowPanel } from "./ContextWindowPanel";
 import { TaskCard } from "./TaskCard";
 
-type InspectorTab = "overview" | "tasks" | "audit";
+export type InspectorTab = "context" | "overview" | "tasks" | "audit";
 
 interface SplitInspectorProps {
+  sessionId: string;
+  activeTab: InspectorTab;
+  onSelectTab: (tab: InspectorTab) => void;
   approvals: ApprovalRecord[];
   tasks: TaskRecord[];
   autoDecisions: BusEventRecord[];
@@ -26,6 +30,9 @@ interface SplitInspectorProps {
 }
 
 export function SplitInspector({
+  sessionId,
+  activeTab,
+  onSelectTab,
   approvals,
   tasks,
   autoDecisions,
@@ -38,7 +45,6 @@ export function SplitInspector({
   onResolveApproval,
   onLoadMoreTasks,
 }: SplitInspectorProps) {
-  const [activeTab, setActiveTab] = useState<InspectorTab>("overview");
   const [onlyActiveTasks, setOnlyActiveTasks] = useState(false);
 
   const visibleTasks = useMemo(() => {
@@ -54,17 +60,28 @@ export function SplitInspector({
   );
 
   return (
-    <aside className="split-inspector" aria-label="任务与审批检视栏">
+    <aside className="split-inspector" aria-label="上下文与任务检视栏">
       <div className="inspector-header">
-        <h2>检视栏</h2>
-        <div className="segmented-control" role="tablist" aria-label="检视栏视图">
+        <div className="segmented-control" role="tablist" aria-label="检视栏视图" style={{ width: "100%" }}>
           <button
             type="button"
             role="tab"
             className="segmented-btn"
+            style={{ flex: 1 }}
+            aria-selected={activeTab === "context"}
+            aria-pressed={activeTab === "context"}
+            onClick={() => onSelectTab("context")}
+          >
+            上下文
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="segmented-btn"
+            style={{ flex: 1 }}
             aria-selected={activeTab === "overview"}
             aria-pressed={activeTab === "overview"}
-            onClick={() => setActiveTab("overview")}
+            onClick={() => onSelectTab("overview")}
           >
             总览{approvals.length > 0 ? ` (${approvals.length})` : ""}
           </button>
@@ -72,9 +89,10 @@ export function SplitInspector({
             type="button"
             role="tab"
             className="segmented-btn"
+            style={{ flex: 1 }}
             aria-selected={activeTab === "tasks"}
             aria-pressed={activeTab === "tasks"}
-            onClick={() => setActiveTab("tasks")}
+            onClick={() => onSelectTab("tasks")}
           >
             任务{tasks.length > 0 ? ` (${tasks.length})` : ""}
           </button>
@@ -82,9 +100,10 @@ export function SplitInspector({
             type="button"
             role="tab"
             className="segmented-btn"
+            style={{ flex: 1 }}
             aria-selected={activeTab === "audit"}
             aria-pressed={activeTab === "audit"}
-            onClick={() => setActiveTab("audit")}
+            onClick={() => onSelectTab("audit")}
           >
             审计{autoDecisions.length > 0 ? ` (${autoDecisions.length})` : ""}
           </button>
@@ -92,7 +111,9 @@ export function SplitInspector({
       </div>
 
       <div className="inspector-scroll">
-        {activeTab === "overview" ? (
+        {activeTab === "context" ? (
+          <ContextWindowPanel sessionId={sessionId} />
+        ) : activeTab === "overview" ? (
           <>
             <div className="inspector-section-row">
               <span className="inspector-section-title">待审批</span>
@@ -142,18 +163,14 @@ export function SplitInspector({
 
             {hasMoreTasks ? (
               <button type="button" className="btn btn-sm" onClick={onLoadMoreTasks}>
-                加载更多会话任务
+                加载更多任务
               </button>
             ) : null}
           </>
-        ) : null}
-
-        {activeTab === "tasks" ? (
+        ) : activeTab === "tasks" ? (
           <>
             <div className="inspector-section-row">
-              <span className="inspector-section-title">
-                会话任务（{visibleTasks.length}）
-              </span>
+              <span className="inspector-section-title">会话任务</span>
               <label className="checkbox-row" style={{ fontSize: 12 }}>
                 <input
                   type="checkbox"
@@ -166,7 +183,7 @@ export function SplitInspector({
 
             {visibleTasks.length === 0 ? (
               <p className="muted-text" style={{ margin: 0 }}>
-                {onlyActiveTasks ? "当前没有进行中的任务。" : "暂无后台任务。"}
+                {onlyActiveTasks ? "当前没有进行中的任务。" : "该会话尚未创建后台任务。"}
               </p>
             ) : (
               visibleTasks.map((task) => (
@@ -184,16 +201,14 @@ export function SplitInspector({
 
             {hasMoreTasks ? (
               <button type="button" className="btn btn-sm" onClick={onLoadMoreTasks}>
-                加载更多会话任务
+                加载更多任务
               </button>
             ) : null}
           </>
-        ) : null}
-
-        {activeTab === "audit" ? (
+        ) : (
           <>
             <div className="inspector-section-row">
-              <span className="inspector-section-title">Auto 自动放行审计</span>
+              <span className="inspector-section-title">Auto 自动决策审计</span>
               <span className="muted-text" style={{ fontSize: 11.5 }}>
                 {autoDecisions.length} 条
               </span>
@@ -204,12 +219,16 @@ export function SplitInspector({
                 当前会话暂无 Auto 自动放行记录。
               </p>
             ) : (
-              autoDecisions.map((event) => (
-                <details key={`audit-${event.id ?? event.ts}`} className="disclosure">
+              autoDecisions.map((event, index) => (
+                <details
+                  key={String(event.id ?? `audit-${index}`)}
+                  className="disclosure"
+                >
                   <summary>
                     <span>
-                      {String(event.payload?.reason ?? "只读查询")} ·{" "}
-                      {formatShortTime(event.ts)}
+                      Auto · {String(event.payload?.tool_name ?? "tool")}
+                      {event.payload?.reason ? `（${String(event.payload.reason)}）` : ""}
+                      {event.ts ? ` · ${formatShortTime(event.ts)}` : ""}
                     </span>
                   </summary>
                   <div className="disclosure-body">
@@ -219,7 +238,7 @@ export function SplitInspector({
               ))
             )}
           </>
-        ) : null}
+        )}
       </div>
     </aside>
   );

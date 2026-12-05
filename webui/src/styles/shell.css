@@ -516,3 +516,26 @@
     padding: 0;
   }
 }
+
+/* Phase 31: TopBar Live Cache Hit Pill */
+.cache-hit-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.cache-hit-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+.cache-hit-dot.is-ok {
+  background: var(--status-ok);
+}
+
+.cache-hit-dot.is-warn {
+  background: var(--status-warn);
+}

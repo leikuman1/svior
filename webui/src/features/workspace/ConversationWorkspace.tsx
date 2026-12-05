@@ -21,7 +21,7 @@ import { ApprovalCard } from "./ApprovalCard";
 import { Composer } from "./Composer";
 import { LiveStreamBubble } from "./LiveStreamBubble";
 import { MessageItem } from "./MessageItem";
-import { SplitInspector } from "./SplitInspector";
+import { SplitInspector, type InspectorTab } from "./SplitInspector";
 import { TaskCard } from "./TaskCard";
 
 const EXAMPLE_PROMPTS = [
@@ -46,6 +46,8 @@ interface ConversationWorkspaceProps {
   draft: SessionDraft;
   sendingTask: boolean;
   splitEnabled: boolean;
+  inspectorTab: InspectorTab;
+  onSelectInspectorTab: (tab: InspectorTab) => void;
   taskDetails: Record<string, TaskDetailsRecord>;
   loadingTaskIds: ReadonlySet<string>;
   onChangeDraft: (next: SessionDraft) => void;
@@ -91,6 +93,8 @@ export function ConversationWorkspace({
   draft,
   sendingTask,
   splitEnabled,
+  inspectorTab,
+  onSelectInspectorTab,
   taskDetails,
   loadingTaskIds,
   onChangeDraft,
@@ -379,6 +383,7 @@ export function ConversationWorkspace({
                     isUser={isUser}
                     text={message.text}
                     ts={message.ts}
+                    requestId={message.request_id}
                   />
                 );
               }
@@ -487,6 +492,9 @@ export function ConversationWorkspace({
 
       {splitEnabled ? (
         <SplitInspector
+          sessionId={sessionId}
+          activeTab={inspectorTab}
+          onSelectTab={onSelectInspectorTab}
           approvals={approvals}
           tasks={sortedTasksForInspector}
           autoDecisions={autoDecisions}

@@ -236,6 +236,10 @@ def create_server(app, *, static_dir: Path | None = None, manage_lifecycle: bool
     async def session_requests(session_id: str):
         return wire(await facade("session_requests")(session_id=session_id))
 
+    @web.get("/api/sessions/{session_id}/context-debug")
+    async def session_context_debug(session_id: str):
+        return wire(await facade("session_context_debug")(session_id=session_id))
+
     @web.get("/api/sessions/{session_id}/tasks")
     async def session_tasks(session_id: str, cursor: str = Query("", max_length=200),
                             limit: int = Query(30, ge=1, le=100)):

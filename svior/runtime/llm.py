@@ -141,13 +141,34 @@ class SviorChatOpenAI(ChatOpenAI):
                         chunk = chunk.model_dump()
                     if isinstance(chunk.get("usage"), dict):
                         chunk = {**chunk, "usage": _normalize_provider_usage(chunk["usage"])}
+                    # Extract reasoning deltas (e.g. DeepSeek reasoning_content) for
+                    # live UI display ONLY — never appended to AIMessage.content or history.
+                    reasoning_piece = ""
+                    raw_choices = chunk.get("choices") or []
+                    if raw_choices and isinstance(raw_choices[0], dict):
+                        raw_delta = raw_choices[0].get("delta")
+                        if isinstance(raw_delta, dict):
+                            candidate = raw_delta.get("reasoning_content")
+                            if not isinstance(candidate, str):
+                                candidate = raw_delta.get("reasoning")
+                            if isinstance(candidate, str):
+                                reasoning_piece = candidate
                     generation_chunk = self._convert_chunk_to_generation_chunk(
                         chunk,
                         default_chunk_class,
                         {},
                     )
                     if generation_chunk is None:
-                        continue
+                        if not reasoning_piece:
+                            continue
+                        generation_chunk = ChatGenerationChunk(
+                            message=default_chunk_class(content=""),
+                            generation_info={"reasoning_content": reasoning_piece},
+                        )
+                    elif reasoning_piece:
+                        gen_info = dict(generation_chunk.generation_info or {})
+                        gen_info["reasoning_content"] = reasoning_piece
+                        generation_chunk.generation_info = gen_info
                     default_chunk_class = generation_chunk.message.__class__
                     logprobs = (generation_chunk.generation_info or {}).get("logprobs")
                     if run_manager:

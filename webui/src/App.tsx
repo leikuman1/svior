@@ -16,6 +16,7 @@ import { Toast } from "./components/Toast";
 import { Sidebar } from "./features/shell/Sidebar";
 import { TopBar } from "./features/shell/TopBar";
 import { ConversationWorkspace } from "./features/workspace/ConversationWorkspace";
+import type { InspectorTab } from "./features/workspace/SplitInspector";
 import { GlobalTasksView } from "./features/secondary/GlobalTasksView";
 import { MemoryView } from "./features/secondary/MemoryView";
 import { SettingsShell } from "./features/settings/SettingsShell";
@@ -34,6 +35,7 @@ export function App() {
   const [splitEnabled, setSplitEnabled] = useState<boolean>(() =>
     readStorage("svior.desktop.split-enabled", true),
   );
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("context");
   const [renameTargetId, setRenameTargetId] = useState<string | null>(null);
   const [renameBusy, setRenameBusy] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -170,6 +172,16 @@ export function App() {
       return next;
     });
   }, []);
+
+  const handleOpenContextInspector = useCallback(() => {
+    setInspectorTab("context");
+    if (isCompactViewport) {
+      showNotice("窄屏下分屏检视栏已自动收起，拉宽窗口即可查看完整上下文窗口详情。");
+      return;
+    }
+    setSplitEnabled(true);
+    writeStorage("svior.desktop.split-enabled", true);
+  }, [isCompactViewport, showNotice]);
 
   const handleRenameSubmit = useCallback(
     async (nextTitle: string) => {
@@ -391,6 +403,7 @@ export function App() {
         <TopBar
           title={topbarTitle}
           subtitle={topbarSubtitle}
+          activeSessionId={route.kind === "session" ? activeSessionId : null}
           canRename={route.kind === "session" && Boolean(activeSessionId)}
           showSidebarToggle
           sidebarOpen={isMobileViewport ? mobileDrawerOpen : sidebarOpen}
@@ -408,6 +421,7 @@ export function App() {
             }
           }}
           onToggleSplit={handleToggleSplit}
+          onOpenContextInspector={handleOpenContextInspector}
           onOpenPalette={() => setPaletteOpen(true)}
           onOpenGovernance={() => navigateTo(settingsRouteHash("governance"))}
           onCycleTheme={cycleTheme}
@@ -430,6 +444,8 @@ export function App() {
             draft={activeView.draft}
             sendingTask={activeView.sendingTask}
             splitEnabled={effectiveSplit}
+            inspectorTab={inspectorTab}
+            onSelectInspectorTab={setInspectorTab}
             taskDetails={appData.taskDetails}
             loadingTaskIds={appData.loadingTaskIds}
             onChangeDraft={(next) => workspace.setDraft(activeSessionId, next)}

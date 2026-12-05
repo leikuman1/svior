@@ -1,12 +1,15 @@
 import { memo, useState } from "react";
 import { formatShortTime } from "../../utils/format";
+import { useCompletedTurnTrace } from "../../state/streamStore";
 import { CopyIcon } from "../../components/Icons";
 import { copyToClipboard, MarkdownView } from "../../components/MarkdownView";
+import { TurnTraceBar } from "./TurnTraceBar";
 
 interface MessageItemProps {
   isUser: boolean;
   text: string;
   ts?: number | string;
+  requestId?: string;
   streaming?: boolean;
   statusNote?: string;
   canRetry?: boolean;
@@ -17,12 +20,14 @@ export const MessageItem = memo(function MessageItem({
   isUser,
   text,
   ts,
+  requestId,
   streaming = false,
   statusNote,
   canRetry = false,
   onRetry,
 }: MessageItemProps) {
   const [copied, setCopied] = useState(false);
+  const completedTrace = useCompletedTurnTrace(!isUser && !streaming ? requestId : undefined);
 
   async function handleCopy() {
     const ok = await copyToClipboard(text);
@@ -39,6 +44,16 @@ export const MessageItem = memo(function MessageItem({
         {ts ? <time>{formatShortTime(ts)}</time> : null}
         {streaming ? <span>正在流式回复</span> : null}
       </div>
+
+      {!isUser && completedTrace ? (
+        <TurnTraceBar
+          reasoning={completedTrace.reasoning}
+          reasoningDone
+          reasoningMs={completedTrace.reasoningMs}
+          tools={completedTrace.tools}
+          live={false}
+        />
+      ) : null}
 
       {isUser ? (
         <div className="user-bubble">{text}</div>

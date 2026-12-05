@@ -7,6 +7,7 @@ import type {
   McpStatusSummary,
   PageResponse,
   PublicConfig,
+  SessionContextDebugResponse,
   SessionRecord,
   TaskDetailsRecord,
   TaskRecord,
@@ -88,6 +89,15 @@ export function listSessionRequests(sessionId: string): Promise<PageResponse<Cha
   return apiRequest<PageResponse<ChatRequestRecord>>(
     "GET",
     `/api/sessions/${encodeURIComponent(sessionId)}/requests`,
+  );
+}
+
+export function fetchSessionContextDebug(
+  sessionId: string,
+): Promise<SessionContextDebugResponse> {
+  return apiRequest<SessionContextDebugResponse>(
+    "GET",
+    `/api/sessions/${encodeURIComponent(sessionId)}/context-debug`,
   );
 }
 

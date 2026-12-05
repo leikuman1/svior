@@ -87,8 +87,8 @@ class SviorApp:
     async def _start_services(self):
         from .memory import MemoryStore
         from .governance import Governance
-        from .nodes import NodeRegistry
         from .runtime import McpManager, RuntimeEngine
+        from .nodes import NodeRegistry
         from .orchestration import Orchestrator
         from .channels import FeishuChannel, LocalChannel, NapcatChannel
         from .context import ContextHub
@@ -457,6 +457,12 @@ class SviorApp:
     async def session_requests(self, session_id: str):
         await self.storage.get_session(session_id)
         return {"items": await self.storage.chat_requests(session_id)}
+
+    async def session_context_debug(self, session_id: str):
+        session = await self.storage.get_session(session_id)
+        scope = session["runtime_session_id"]
+        data = await self.engine.context_debug.get(scope)
+        return {"session_id": session_id, **data}
 
     @staticmethod
     def _task_output(task):

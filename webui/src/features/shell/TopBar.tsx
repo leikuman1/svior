@@ -1,5 +1,6 @@
 import type { PermissionMode } from "../../types/api";
 import type { ResolvedTheme, ThemePreference } from "../../state/useTheme";
+import { CacheHitPill } from "../../components/CacheHitPill";
 import {
   MoonIcon,
   PencilIcon,
@@ -18,6 +19,7 @@ const MODE_LABELS: Record<PermissionMode, string> = {
 interface TopBarProps {
   title: string;
   subtitle: string;
+  activeSessionId: string | null;
   canRename: boolean;
   showSidebarToggle: boolean;
   sidebarOpen: boolean;
@@ -31,6 +33,7 @@ interface TopBarProps {
   onToggleSidebar: () => void;
   onRename: () => void;
   onToggleSplit: () => void;
+  onOpenContextInspector: () => void;
   onOpenPalette: () => void;
   onOpenGovernance: () => void;
   onCycleTheme: () => void;
@@ -39,6 +42,7 @@ interface TopBarProps {
 export function TopBar({
   title,
   subtitle,
+  activeSessionId,
   canRename,
   showSidebarToggle,
   sidebarOpen,
@@ -52,6 +56,7 @@ export function TopBar({
   onToggleSidebar,
   onRename,
   onToggleSplit,
+  onOpenContextInspector,
   onOpenPalette,
   onOpenGovernance,
   onCycleTheme,
@@ -110,6 +115,13 @@ export function TopBar({
           <span>命令</span>
           <kbd className="kbd-chip">⌘K</kbd>
         </button>
+
+        {activeSessionId ? (
+          <CacheHitPill
+            sessionId={activeSessionId}
+            onOpenContextInspector={onOpenContextInspector}
+          />
+        ) : null}
 
         {modelName ? (
           <span className="topbar-meta-chip" title="当前主模型">

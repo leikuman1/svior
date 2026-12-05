@@ -9,6 +9,7 @@ import type { MutableRefObject } from "react";
 import type { AppRoute, BusEventRecord, SessionRecord, StreamDeltaPayload } from "../types/api";
 import { connectEventStream } from "../api/events";
 import { resolveWebSessionId } from "../utils/sessionMatching";
+import { cacheMetricsStore } from "./cacheMetricsStore";
 import { streamStore } from "./streamStore";
 
 export function useEventSync(options: {
@@ -92,17 +93,32 @@ export function useEventSync(options: {
     };
 
     const disconnect = connectEventStream((event: BusEventRecord) => {
+      const targetSessionId =
+        resolveWebSessionId(event, new Set(Object.keys(sessionsRef.current))) ??
+        activeSessionRef.current;
+
       if (event.kind === "llm_delta") {
-        const payload = (event.payload ?? {}) as unknown as StreamDeltaPayload & {
-          channel?: string;
-        };
-        const targetSessionId =
-          resolveWebSessionId(event, new Set(Object.keys(sessionsRef.current))) ??
-          activeSessionRef.current;
+        const payload = (event.payload ?? {}) as unknown as StreamDeltaPayload;
         if (targetSessionId) {
           streamStore.appendDelta(targetSessionId, payload);
         }
         return;
+      }
+      if (event.kind === "tool_call" && targetSessionId) {
+        streamStore.recordToolCall(
+          targetSessionId,
+          (event.payload ?? {}) as Record<string, unknown>,
+        );
+      } else if (event.kind === "tool_result" && targetSessionId) {
+        streamStore.recordToolResult(
+          targetSessionId,
+          (event.payload ?? {}) as Record<string, unknown>,
+        );
+      } else if (event.kind === "llm_result" && targetSessionId) {
+        cacheMetricsStore.recordLlmResult(
+          targetSessionId,
+          (event.payload ?? {}) as Record<string, unknown>,
+        );
       }
       if (event.kind === "config_updated") {
         void loadConfig();
