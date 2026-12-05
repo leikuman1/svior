@@ -6,13 +6,17 @@ import {
   CheckSquare,
   Columns2,
   Copy,
+  Cpu,
+  Laptop,
   Layers,
   MessageSquare,
   Moon,
   PanelLeft,
   Pencil,
+  Plug,
   Plus,
   Search,
+  Send,
   Settings,
   Shield,
   ShieldAlert,
@@ -101,4 +105,20 @@ export function CopyIcon({ size = 16, strokeWidth = DEFAULT_STROKE, ...props }: 
 
 export function SearchIcon({ size = 16, strokeWidth = DEFAULT_STROKE, ...props }: IconProps) {
   return <Search size={size} strokeWidth={strokeWidth} aria-hidden="true" {...props} />;
+}
+
+export function CpuIcon({ size = 16, strokeWidth = DEFAULT_STROKE, ...props }: IconProps) {
+  return <Cpu size={size} strokeWidth={strokeWidth} aria-hidden="true" {...props} />;
+}
+
+export function PlugIcon({ size = 16, strokeWidth = DEFAULT_STROKE, ...props }: IconProps) {
+  return <Plug size={size} strokeWidth={strokeWidth} aria-hidden="true" {...props} />;
+}
+
+export function LaptopIcon({ size = 16, strokeWidth = DEFAULT_STROKE, ...props }: IconProps) {
+  return <Laptop size={size} strokeWidth={strokeWidth} aria-hidden="true" {...props} />;
+}
+
+export function SendIcon({ size = 16, strokeWidth = DEFAULT_STROKE, ...props }: IconProps) {
+  return <Send size={size} strokeWidth={strokeWidth} aria-hidden="true" {...props} />;
 }

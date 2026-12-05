@@ -19,6 +19,7 @@ import {
 import { Badge } from "../../components/Badge";
 import { ApprovalCard } from "./ApprovalCard";
 import { Composer } from "./Composer";
+import { LiveStreamBubble } from "./LiveStreamBubble";
 import { MessageItem } from "./MessageItem";
 import { SplitInspector } from "./SplitInspector";
 import { TaskCard } from "./TaskCard";
@@ -39,7 +40,6 @@ interface ConversationWorkspaceProps {
   approvals: ApprovalRecord[];
   autoDecisions: BusEventRecord[];
   pendingMessages: PendingOutgoingMessage[];
-  streamingText: string;
   hasOlderMessages: boolean;
   loadingOlder: boolean;
   hasMoreTasks: boolean;
@@ -85,7 +85,6 @@ export function ConversationWorkspace({
   approvals,
   autoDecisions,
   pendingMessages,
-  streamingText,
   hasOlderMessages,
   loadingOlder,
   hasMoreTasks,
@@ -143,7 +142,7 @@ export function ConversationWorkspace({
     return () => window.cancelAnimationFrame(frame);
   }, [sessionId, loaded]);
 
-  // Keep pinned to bottom as new messages or streamed tokens arrive.
+  // Keep pinned to bottom as new timeline items arrive.
   useEffect(() => {
     const el = scrollerRef.current;
     if (!el) {
@@ -155,7 +154,17 @@ export function ConversationWorkspace({
     } else {
       setShowJumpLatest(true);
     }
-  }, [messages.length, pendingMessages.length, tasks.length, approvals.length, streamingText]);
+  }, [messages.length, pendingMessages.length, tasks.length, approvals.length]);
+
+  const handleStreamGrow = useCallback(() => {
+    if (!pinnedToBottomRef.current) {
+      return;
+    }
+    const el = scrollerRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, []);
 
   const handleScroll = useCallback(() => {
     const near = isNearBottom();
@@ -288,7 +297,6 @@ export function ConversationWorkspace({
     loaded &&
     !loadError &&
     timelineItems.length === 0 &&
-    !streamingText &&
     activeRequests.length === 0;
 
   return (
@@ -437,10 +445,12 @@ export function ConversationWorkspace({
               </div>
             ) : null}
 
-            {/* Live streaming assistant reply */}
-            {streamingText ? (
-              <MessageItem isUser={false} text={streamingText} streaming />
-            ) : null}
+            {/* Isolated rAF-batched live streaming bubble + pending request status */}
+            <LiveStreamBubble
+              sessionId={sessionId}
+              activeRequests={activeRequests}
+              onStreamGrow={handleStreamGrow}
+            />
 
             {/* In-session approvals in Focus mode (or when inspector is hidden) */}
             {!splitEnabled && approvals.length > 0 ? (
@@ -451,21 +461,6 @@ export function ConversationWorkspace({
                     approval={approval}
                     onResolve={onResolveApproval}
                   />
-                ))}
-              </div>
-            ) : null}
-
-            {/* Active request status row when waiting before first streamed token */}
-            {activeRequests.length > 0 && !streamingText ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }} role="status" aria-live="polite">
-                {activeRequests.map((req, index) => (
-                  <div
-                    key={req.id ?? req.request_id ?? `req-${index}`}
-                    className="request-status-row"
-                  >
-                    <Badge state={req.state} />
-                    <span>{req.error || req.error_message || failureFallbackMessage(req.state)}</span>
-                  </div>
                 ))}
               </div>
             ) : null}

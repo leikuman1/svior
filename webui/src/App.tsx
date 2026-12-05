@@ -1,84 +1,30 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type {
-  AppSnapshot,
-  BusEventRecord,
-  PublicConfig,
-  SecondaryPageId,
-  SessionRecord,
-  StreamDeltaPayload,
-  TaskDetailsRecord,
-  TaskRecord,
-} from "./types/api";
-import {
-  cancelTask,
-  createSession,
-  fetchConfig,
-  fetchSnapshot,
-  fetchTaskDetails,
-  forgetNode,
-  generateNodePairing,
-  getSession,
-  listAllTasks,
-  listSessions,
-  reloadMcp,
-  renameSession,
-  resolveApproval,
-  saveSettings,
-  takeoverTask,
-} from "./api/endpoints";
-import { connectEventStream } from "./api/events";
-import { useRouter, sessionRouteHash } from "./state/useRouter";
+import { useRouter, sessionRouteHash, settingsRouteHash } from "./state/useRouter";
 import { useMediaQuery } from "./state/useMediaQuery";
-import { useSessionWorkspace } from "./state/useSessionWorkspace";
 import { useTheme } from "./state/useTheme";
-import {
-  ACTIVE_CHAT_STATES,
-  humanApprovalOutcome,
-  humanStateLabel,
-  TERMINAL_TASK_STATES,
-  toEpochMs,
-} from "./utils/format";
-import { itemBelongsToSession, resolveWebSessionId } from "./utils/sessionMatching";
+import { useToast } from "./state/useToast";
+import { useAppBootstrap } from "./state/useAppBootstrap";
+import { useSessionList } from "./state/useSessionList";
+import { useSessionWorkspace } from "./state/useSessionWorkspace";
+import { useEventSync } from "./state/useEventSync";
+import { ACTIVE_CHAT_STATES, humanStateLabel } from "./utils/format";
+import { itemBelongsToSession } from "./utils/sessionMatching";
 import { readStorage, writeStorage } from "./utils/storage";
 import { CommandPalette, type CommandItem } from "./components/CommandPalette";
 import { RenameDialog } from "./components/RenameDialog";
-import { Toast, type ToastMessage } from "./components/Toast";
-import { IconRail } from "./features/shell/IconRail";
+import { Toast } from "./components/Toast";
+import { Sidebar } from "./features/shell/Sidebar";
 import { TopBar } from "./features/shell/TopBar";
-import { SessionListPanel } from "./features/sessions/SessionListPanel";
 import { ConversationWorkspace } from "./features/workspace/ConversationWorkspace";
 import { GlobalTasksView } from "./features/secondary/GlobalTasksView";
 import { MemoryView } from "./features/secondary/MemoryView";
-import { SettingsView } from "./features/secondary/SettingsView";
-import { IdentityView } from "./features/secondary/IdentityView";
-import { GovernanceView } from "./features/secondary/GovernanceView";
-
-const SECONDARY_TITLES: Record<SecondaryPageId, { title: string; subtitle: string }> = {
-  memory: { title: "记忆", subtitle: "常驻偏好与语义召回管理" },
-  settings: { title: "设置", subtitle: "主模型与个人身份设定" },
-  identity: { title: "身份与上下文", subtitle: "持久智能体身份与外部绑定" },
-  governance: { title: "权限模式", subtitle: "Ask / Auto / Full Auto 三档执行自主度" },
-};
+import { SettingsShell } from "./features/settings/SettingsShell";
 
 export function App() {
   const { route, navigateTo, replaceHash } = useRouter();
   const { preference: themePreference, resolved: resolvedTheme, cycleTheme } = useTheme();
+  const { toast, showNotice } = useToast();
 
-  // Toast feedback
-  const [toast, setToast] = useState<ToastMessage | null>(null);
-  const toastTimerRef = useRef<number | null>(null);
-  const showNotice = useCallback((text: string, isError = false) => {
-    setToast({ id: Date.now(), text, isError });
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current);
-    }
-    toastTimerRef.current = window.setTimeout(
-      () => setToast(null),
-      isError ? 7500 : 4200,
-    );
-  }, []);
-
-  // Desktop chrome layout preferences & responsive breakpoints
   const isCompactViewport = useMediaQuery("(max-width: 1024px)");
   const isMobileViewport = useMediaQuery("(max-width: 767px)");
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
@@ -88,179 +34,43 @@ export function App() {
   const [splitEnabled, setSplitEnabled] = useState<boolean>(() =>
     readStorage("svior.desktop.split-enabled", true),
   );
-
-  useEffect(() => {
-    if (!isMobileViewport) {
-      setMobileDrawerOpen(false);
-    }
-  }, [isMobileViewport]);
-
-  useEffect(() => {
-    if (!mobileDrawerOpen) {
-      return;
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setMobileDrawerOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [mobileDrawerOpen]);
-
-  // Global snapshot & config
-  const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
-  const [connectionState, setConnectionState] = useState<"connected" | "booting" | "offline">(
-    "booting",
-  );
-  const [config, setConfig] = useState<PublicConfig | null>(null);
-
-  // Sessions list
-  const [sessionsMap, setSessionsMap] = useState<Record<string, SessionRecord>>({});
-  const [sessionCursor, setSessionCursor] = useState<string | null>(null);
-  const [sessionsLoaded, setSessionsLoaded] = useState(false);
-  const [sessionsError, setSessionsError] = useState("");
-  const [creatingSession, setCreatingSession] = useState(false);
-  const [loadingMoreSessions, setLoadingMoreSessions] = useState(false);
-  const [readTimes, setReadTimes] = useState<Record<string, number>>(() =>
-    readStorage<Record<string, number>>("svior.read-times", {}),
-  );
-
-  // Rename dialog & command palette
   const [renameTargetId, setRenameTargetId] = useState<string | null>(null);
   const [renameBusy, setRenameBusy] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
 
-  // Task details & global tasks
-  const [taskDetails, setTaskDetails] = useState<Record<string, TaskDetailsRecord>>({});
-  const [loadingTaskIds, setLoadingTaskIds] = useState<Set<string>>(() => new Set());
-  const [globalTasks, setGlobalTasks] = useState<Record<string, TaskRecord>>({});
-  const [globalCursor, setGlobalCursor] = useState<string | null>(null);
-  const [loadingGlobalMore, setLoadingGlobalMore] = useState(false);
-
   const activeSessionId = route.kind === "session" ? route.sessionId : null;
-  const sessionsRef = useRef(sessionsMap);
-  sessionsRef.current = sessionsMap;
-  const sessionCursorRef = useRef(sessionCursor);
-  sessionCursorRef.current = sessionCursor;
-  const sessionsLoadedRef = useRef(sessionsLoaded);
-  sessionsLoadedRef.current = sessionsLoaded;
-  const globalCursorRef = useRef(globalCursor);
-  globalCursorRef.current = globalCursor;
   const activeSessionRef = useRef(activeSessionId);
   activeSessionRef.current = activeSessionId;
-  const routeRef = useRef(route);
-  routeRef.current = route;
+  const loadSessionViewRef = useRef<(sid: string) => Promise<void>>(async () => {});
 
-  const snapshotBusyRef = useRef(false);
-  const sessionsBusyRef = useRef(false);
-  const globalBusyRef = useRef(false);
-
-  const knownSessionIds = useMemo(() => new Set(Object.keys(sessionsMap)), [sessionsMap]);
-
-  const orderedSessions = useMemo(() => {
-    return Object.values(sessionsMap).sort(
-      (left, right) =>
-        toEpochMs(right.updated_at) - toEpochMs(left.updated_at) ||
-        right.id.localeCompare(left.id),
-    );
-  }, [sessionsMap]);
-
-  const markSessionRead = useCallback((sessionId: string) => {
-    setReadTimes((prev) => {
-      const next = { ...prev, [sessionId]: Date.now() };
-      writeStorage("svior.read-times", next);
-      return next;
-    });
-  }, []);
-
-  const loadSessionsPage = useCallback(async (more = false) => {
-    if (sessionsBusyRef.current) {
-      return;
-    }
-    sessionsBusyRef.current = true;
-    if (more) {
-      setLoadingMoreSessions(true);
-    }
-    try {
-      const cursor = more && sessionCursorRef.current ? sessionCursorRef.current : "";
-      const page = await listSessions(cursor, 40);
-      setSessionsMap((prev) => {
-        const next = { ...prev };
-        for (const item of page.items) {
-          next[item.id] = item;
-        }
-        return next;
-      });
-      setReadTimes((prev) => {
-        let changed = false;
-        const next = { ...prev };
-        for (const item of page.items) {
-          if (next[item.id] === undefined) {
-            next[item.id] = Date.now();
-            changed = true;
-          }
-        }
-        if (changed) {
-          writeStorage("svior.read-times", next);
-        }
-        return changed ? next : prev;
-      });
-      if (more || !sessionsLoadedRef.current) {
-        setSessionCursor(page.next_cursor ? String(page.next_cursor) : null);
-      }
-      setSessionsLoaded(true);
-      setSessionsError("");
-    } catch (error) {
-      setSessionsError(`会话列表暂不可用：${(error as Error).message}`);
-    } finally {
-      sessionsBusyRef.current = false;
-      if (more) {
-        setLoadingMoreSessions(false);
-      }
+  const handleRefreshActiveSession = useCallback(() => {
+    if (activeSessionRef.current) {
+      void loadSessionViewRef.current(activeSessionRef.current);
     }
   }, []);
 
-  const ensureTaskDetails = useCallback(async (taskId: string) => {
-    setLoadingTaskIds((prev) => {
-      if (prev.has(taskId)) {
-        return prev;
-      }
-      const next = new Set(prev);
-      next.add(taskId);
-      return next;
-    });
-    try {
-      const detail = await fetchTaskDetails(taskId);
-      setTaskDetails((prev) => ({ ...prev, [taskId]: detail }));
-      if (detail.task?.id) {
-        setGlobalTasks((prev) =>
-          prev[taskId] ? { ...prev, [taskId]: detail.task! } : prev,
-        );
-      }
-    } catch (error) {
-      showNotice((error as Error).message, true);
-    } finally {
-      setLoadingTaskIds((prev) => {
-        if (!prev.has(taskId)) {
-          return prev;
-        }
-        const next = new Set(prev);
-        next.delete(taskId);
-        return next;
-      });
-    }
-  }, [showNotice]);
+  const appData = useAppBootstrap({
+    onNotice: showNotice,
+    onRefreshActiveSession: handleRefreshActiveSession,
+  });
+
+  const sessionList = useSessionList({
+    onNotice: showNotice,
+    onSessionCreated: (createdId) => {
+      setMobileDrawerOpen(false);
+      navigateTo(sessionRouteHash(createdId));
+    },
+  });
 
   const handleRefreshSessions = useCallback(() => {
-    void loadSessionsPage(false);
-  }, [loadSessionsPage]);
+    void sessionList.loadSessionsPage(false);
+  }, [sessionList.loadSessionsPage]);
 
   const handleEnsureTaskDetails = useCallback(
     (taskId: string) => {
-      void ensureTaskDetails(taskId);
+      void appData.ensureTaskDetails(taskId);
     },
-    [ensureTaskDetails],
+    [appData.ensureTaskDetails],
   );
 
   const workspace = useSessionWorkspace({
@@ -269,313 +79,77 @@ export function App() {
     onRefreshSessions: handleRefreshSessions,
     onEnsureTaskDetails: handleEnsureTaskDetails,
   });
+  loadSessionViewRef.current = workspace.loadSessionView;
 
-  const loadSnapshot = useCallback(async () => {
-    if (document.hidden || snapshotBusyRef.current) {
-      return;
-    }
-    snapshotBusyRef.current = true;
-    try {
-      const next = await fetchSnapshot();
-      setSnapshot(next);
-      setConnectionState(next.status?.running ? "connected" : "booting");
-    } catch {
-      setConnectionState("offline");
-    } finally {
-      snapshotBusyRef.current = false;
-    }
-  }, []);
+  useEventSync({
+    route,
+    activeSessionId,
+    sessionsRef: sessionList.sessionsRef,
+    loadSnapshot: appData.loadSnapshot,
+    loadConfig: appData.loadConfig,
+    loadSessionsPage: sessionList.loadSessionsPage,
+    loadSessionView: workspace.loadSessionView,
+    loadGlobalTasksPage: appData.loadGlobalTasksPage,
+  });
 
-  const loadConfig = useCallback(async () => {
-    try {
-      const next = await fetchConfig();
-      setConfig(next);
-    } catch (error) {
-      showNotice((error as Error).message, true);
-    }
-  }, [showNotice]);
-
-  const loadGlobalTasksPage = useCallback(async (more = false) => {
-    if (globalBusyRef.current) {
-      return;
-    }
-    globalBusyRef.current = true;
-    if (more) {
-      setLoadingGlobalMore(true);
-    }
-    try {
-      const cursor = more && globalCursorRef.current ? globalCursorRef.current : "";
-      const page = await listAllTasks(cursor, 30);
-      setGlobalTasks((prev) => {
-        const next = { ...prev };
-        for (const task of page.items) {
-          next[task.id] = task;
-        }
-        return next;
-      });
-      if (more || globalCursorRef.current === null) {
-        setGlobalCursor(page.next_cursor ? String(page.next_cursor) : null);
-      }
-      for (const task of page.items) {
-        if (!TERMINAL_TASK_STATES.has(task.state)) {
-          void ensureTaskDetails(task.id);
-        }
-      }
-    } catch (error) {
-      showNotice(`任务列表读取失败：${(error as Error).message}`, true);
-    } finally {
-      globalBusyRef.current = false;
-      if (more) {
-        setLoadingGlobalMore(false);
-      }
-    }
-  }, [ensureTaskDetails, showNotice]);
-
-  const handleCreateSession = useCallback(async () => {
-    if (creatingSession) {
-      return;
-    }
-    setCreatingSession(true);
-    try {
-      const created = await createSession();
-      setSessionsMap((prev) => ({ ...prev, [created.id]: created }));
-      setMobileDrawerOpen(false);
-      navigateTo(sessionRouteHash(created.id));
-    } catch (error) {
-      showNotice((error as Error).message, true);
-    } finally {
-      setCreatingSession(false);
-    }
-  }, [creatingSession, navigateTo, showNotice]);
-
-  // Ensure a default session is selected when visiting root `#/`.
   useEffect(() => {
-    if (route.kind !== "session" || route.sessionId !== null || !sessionsLoaded) {
+    if (!isMobileViewport) {
+      setMobileDrawerOpen(false);
+    }
+  }, [isMobileViewport]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && mobileDrawerOpen) {
+        setMobileDrawerOpen(false);
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mobileDrawerOpen]);
+
+  // Select default session when visiting root `#/`.
+  useEffect(() => {
+    if (route.kind !== "session" || route.sessionId !== null || !sessionList.sessionsLoaded) {
       return;
     }
     const storedLast = readStorage<string | null>("svior.selected-session", null);
-    if (storedLast && sessionsMap[storedLast]) {
+    if (storedLast && sessionList.sessionsMap[storedLast]) {
       replaceHash(sessionRouteHash(storedLast));
       return;
     }
-    if (orderedSessions.length > 0) {
-      replaceHash(sessionRouteHash(orderedSessions[0].id));
+    if (sessionList.orderedSessions.length > 0) {
+      replaceHash(sessionRouteHash(sessionList.orderedSessions[0].id));
       return;
     }
-    void handleCreateSession();
-  }, [route, sessionsLoaded, sessionsMap, orderedSessions, replaceHash, handleCreateSession]);
+    void sessionList.handleCreateSession();
+  }, [
+    route,
+    sessionList.sessionsLoaded,
+    sessionList.sessionsMap,
+    sessionList.orderedSessions,
+    sessionList.handleCreateSession,
+    replaceHash,
+  ]);
 
-  // Persist selected session & fetch metadata if linked from an older page.
   useEffect(() => {
     if (route.kind !== "session" || !route.sessionId) {
       return;
     }
-    const sid = route.sessionId;
-    writeStorage("svior.selected-session", sid);
-    markSessionRead(sid);
-    if (!sessionsRef.current[sid]) {
-      void getSession(sid)
-        .then((session) => {
-          if (session.id) {
-            setSessionsMap((prev) => ({ ...prev, [session.id]: session }));
-          }
-        })
-        .catch(() => {
-          // Session message fetch will surface any missing-session error.
-        });
-    }
-  }, [route, markSessionRead]);
+    writeStorage("svior.selected-session", route.sessionId);
+    sessionList.markSessionRead(route.sessionId);
+    sessionList.ensureSessionLoaded(route.sessionId);
+  }, [route, sessionList.markSessionRead, sessionList.ensureSessionLoaded]);
 
-  // Load global tasks when entering the Tasks route.
   useEffect(() => {
     if (route.kind === "tasks") {
-      void loadGlobalTasksPage(false);
+      void appData.loadGlobalTasksPage(false);
     }
-  }, [route.kind, loadGlobalTasksPage]);
-
-  // Initial bootstrap + periodic fallback polling.
-  useEffect(() => {
-    void loadSnapshot();
-    void loadConfig();
-    void loadSessionsPage(false);
-
-    const interval = window.setInterval(() => {
-      if (document.hidden) {
-        return;
-      }
-      void loadSnapshot();
-      void loadSessionsPage(false);
-      if (routeRef.current.kind === "session" && activeSessionRef.current) {
-        void workspace.loadSessionView(activeSessionRef.current);
-      } else if (routeRef.current.kind === "tasks") {
-        void loadGlobalTasksPage(false);
-      }
-    }, 2200);
-
-    const onVisibilityChange = () => {
-      if (!document.hidden) {
-        void loadSnapshot();
-        void loadSessionsPage(false);
-        if (routeRef.current.kind === "session" && activeSessionRef.current) {
-          void workspace.loadSessionView(activeSessionRef.current);
-        }
-      }
-    };
-    document.addEventListener("visibilitychange", onVisibilityChange);
-
-    return () => {
-      window.clearInterval(interval);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-    };
-  }, [loadConfig, loadGlobalTasksPage, loadSessionsPage, loadSnapshot, workspace.loadSessionView]);
-
-  // Real-time WebSocket stream: route llm_delta immediately, debounce state wakeups.
-  useEffect(() => {
-    let wakeTimer: number | null = null;
-    const scheduleWakeup = () => {
-      if (wakeTimer !== null) {
-        window.clearTimeout(wakeTimer);
-      }
-      wakeTimer = window.setTimeout(() => {
-        void loadSnapshot();
-        void loadSessionsPage(false);
-        if (routeRef.current.kind === "session" && activeSessionRef.current) {
-          void workspace.loadSessionView(activeSessionRef.current);
-        } else if (routeRef.current.kind === "tasks") {
-          void loadGlobalTasksPage(false);
-        }
-      }, 180);
-    };
-
-    const disconnect = connectEventStream((event: BusEventRecord) => {
-      if (event.kind === "llm_delta") {
-        const payload = (event.payload ?? {}) as unknown as StreamDeltaPayload;
-        const targetSessionId =
-          resolveWebSessionId(event, new Set(Object.keys(sessionsRef.current))) ??
-          activeSessionRef.current;
-        if (targetSessionId) {
-          workspace.applyStreamDelta(targetSessionId, payload);
-        }
-        return;
-      }
-      if (event.kind === "config_updated") {
-        void loadConfig();
-      }
-      scheduleWakeup();
-    });
-
-    return () => {
-      if (wakeTimer !== null) {
-        window.clearTimeout(wakeTimer);
-      }
-      disconnect();
-    };
-  }, [loadConfig, loadGlobalTasksPage, loadSessionsPage, loadSnapshot, workspace.applyStreamDelta, workspace.loadSessionView]);
-
-  // Actions
-  const handleSaveConfig = useCallback(
-    async (revision: number, patch: Record<string, unknown>) => {
-      try {
-        const result = await saveSettings(revision, patch);
-        showNotice(String(result.message ?? "设置已保存。"));
-        await loadConfig();
-        void loadSnapshot();
-      } catch (error) {
-        showNotice((error as Error).message, true);
-        throw error;
-      }
-    },
-    [loadConfig, loadSnapshot, showNotice],
-  );
-
-  const handleRenameSubmit = useCallback(
-    async (nextTitle: string) => {
-      if (!renameTargetId) {
-        return;
-      }
-      setRenameBusy(true);
-      try {
-        const updated = await renameSession(renameTargetId, nextTitle);
-        setSessionsMap((prev) => ({
-          ...prev,
-          [renameTargetId]: {
-            ...(prev[renameTargetId] ?? updated),
-            ...updated,
-            id: renameTargetId,
-            title: updated.title ?? nextTitle,
-          },
-        }));
-        setRenameTargetId(null);
-      } catch (error) {
-        showNotice((error as Error).message, true);
-      } finally {
-        setRenameBusy(false);
-      }
-    },
-    [renameTargetId, showNotice],
-  );
-
-  const handleCancelTask = useCallback(
-    async (taskId: string) => {
-      try {
-        const result = await cancelTask(taskId);
-        showNotice(
-          result.ok ? "已请求取消任务。" : "任务状态已变化，操作未执行。",
-          !result.ok,
-        );
-        if (activeSessionId) {
-          void workspace.loadSessionView(activeSessionId);
-        }
-        void loadGlobalTasksPage(false);
-        void ensureTaskDetails(taskId);
-      } catch (error) {
-        showNotice((error as Error).message, true);
-      }
-    },
-    [activeSessionId, ensureTaskDetails, loadGlobalTasksPage, showNotice, workspace],
-  );
-
-  const handleTakeoverTask = useCallback(
-    async (taskId: string) => {
-      try {
-        const result = await takeoverTask(taskId);
-        showNotice(
-          result.ok ? "已请求人工接管。" : "任务状态已变化，操作未执行。",
-          !result.ok,
-        );
-        if (activeSessionId) {
-          void workspace.loadSessionView(activeSessionId);
-        }
-        void loadGlobalTasksPage(false);
-        void ensureTaskDetails(taskId);
-      } catch (error) {
-        showNotice((error as Error).message, true);
-      }
-    },
-    [activeSessionId, ensureTaskDetails, loadGlobalTasksPage, showNotice, workspace],
-  );
-
-  const handleResolveApproval = useCallback(
-    async (approvalId: string, allow: boolean, scopedSessionId?: string) => {
-      try {
-        const result = await resolveApproval(approvalId, allow, scopedSessionId);
-        const applied = result.ok === true;
-        showNotice(
-          applied
-            ? humanApprovalOutcome(result.decision, allow)
-            : "审批已过期、已被处理或不存在；本次决定未生效。",
-          !applied,
-        );
-        void loadSnapshot();
-        if (scopedSessionId) {
-          void workspace.loadSessionView(scopedSessionId);
-        }
-      } catch (error) {
-        showNotice((error as Error).message, true);
-      }
-    },
-    [loadSnapshot, showNotice, workspace],
-  );
+  }, [route.kind, appData.loadGlobalTasksPage]);
 
   const handleToggleSidebar = useCallback(() => {
     if (window.matchMedia("(max-width: 767px)").matches) {
@@ -597,27 +171,33 @@ export function App() {
     });
   }, []);
 
-  // Global Cmd+K / Ctrl+K shortcut for Command Palette.
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-        event.preventDefault();
-        setPaletteOpen((open) => !open);
+  const handleRenameSubmit = useCallback(
+    async (nextTitle: string) => {
+      if (!renameTargetId) {
+        return;
       }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+      setRenameBusy(true);
+      try {
+        await sessionList.handleRenameSession(renameTargetId, nextTitle);
+        setRenameTargetId(null);
+      } catch (error) {
+        showNotice((error as Error).message, true);
+      } finally {
+        setRenameBusy(false);
+      }
+    },
+    [renameTargetId, sessionList.handleRenameSession, showNotice],
+  );
 
   const commandItems = useMemo<CommandItem[]>(() => {
-    const actions: CommandItem[] = [
+    return [
       {
         id: "action:new-session",
         group: "快捷操作",
         label: "新建对话",
         hint: "创建新持久会话",
         keywords: "new chat session 新对话",
-        onSelect: () => void handleCreateSession(),
+        onSelect: () => void sessionList.handleCreateSession(),
       },
       {
         id: "action:toggle-theme",
@@ -630,7 +210,7 @@ export function App() {
       {
         id: "action:toggle-split",
         group: "快捷操作",
-        label: splitEnabled ? "切换为专注单栏模式" : "切换为分屏检视模式",
+        label: splitEnabled ? "隐藏右侧检视栏" : "展开右侧检视栏",
         hint: "会话工作区布局",
         keywords: "split focus 分屏 专注 检视栏",
         onSelect: handleToggleSplit,
@@ -638,58 +218,81 @@ export function App() {
       {
         id: "action:toggle-sidebar",
         group: "快捷操作",
-        label: sidebarOpen ? "收起会话列表" : "展开会话列表",
-        hint: "侧边会话栏",
+        label: sidebarOpen ? "收起侧边栏" : "展开侧边栏",
+        hint: "主导航与会话栏",
         keywords: "sidebar drawer 侧栏 会话列表",
         onSelect: handleToggleSidebar,
       },
-    ];
-
-    const navItems: CommandItem[] = [
       {
         id: "nav:tasks",
         group: "页面导航",
-        label: "全部任务与审批",
+        label: "任务与审批",
         hint: "#/tasks",
         keywords: "tasks approvals 任务 审批",
         onSelect: () => navigateTo("#/tasks"),
       },
-      ...(Object.entries(SECONDARY_TITLES) as [SecondaryPageId, { title: string; subtitle: string }][]).map(
-        ([pageId, meta]) => ({
-          id: `nav:${pageId}`,
-          group: "页面导航" as const,
-          label: meta.title,
-          hint: meta.subtitle,
-          keywords: `${pageId} ${meta.title} ${meta.subtitle}`,
-          onSelect: () => navigateTo(`#/page/${encodeURIComponent(pageId)}`),
-        }),
-      ),
+      {
+        id: "nav:memory",
+        group: "页面导航",
+        label: "记忆管理",
+        hint: "#/memory",
+        keywords: "memory 记忆 偏好",
+        onSelect: () => navigateTo("#/memory"),
+      },
+      {
+        id: "nav:settings-model",
+        group: "页面导航",
+        label: "设置 · 模型与向量",
+        hint: "#/settings/model",
+        keywords: "settings model llm embedding 设置 模型",
+        onSelect: () => navigateTo(settingsRouteHash("model")),
+      },
+      {
+        id: "nav:settings-mcp",
+        group: "页面导航",
+        label: "设置 · MCP 工具",
+        hint: "#/settings/mcp",
+        keywords: "settings mcp tools 工具",
+        onSelect: () => navigateTo(settingsRouteHash("mcp")),
+      },
+      {
+        id: "nav:settings-nodes",
+        group: "页面导航",
+        label: "设置 · 本机设备",
+        hint: "#/settings/nodes",
+        keywords: "settings nodes desktop windows 本机 设备 配对",
+        onSelect: () => navigateTo(settingsRouteHash("nodes")),
+      },
+      {
+        id: "nav:settings-governance",
+        group: "页面导航",
+        label: "设置 · 权限与安全",
+        hint: "#/settings/governance",
+        keywords: "settings governance ask auto 权限 安全",
+        onSelect: () => navigateTo(settingsRouteHash("governance")),
+      },
+      ...sessionList.orderedSessions.slice(0, 30).map((session) => ({
+        id: `session:${session.id}`,
+        group: "最近会话" as const,
+        label: session.title || "新对话",
+        hint: session.id,
+        keywords: `${session.title} ${session.id}`,
+        onSelect: () => navigateTo(sessionRouteHash(session.id)),
+      })),
     ];
-
-    const sessionItems: CommandItem[] = orderedSessions.slice(0, 30).map((session) => ({
-      id: `session:${session.id}`,
-      group: "最近会话",
-      label: session.title || "新对话",
-      hint: session.id,
-      keywords: `${session.title} ${session.id}`,
-      onSelect: () => navigateTo(sessionRouteHash(session.id)),
-    }));
-
-    return [...actions, ...navItems, ...sessionItems];
   }, [
     cycleTheme,
-    handleCreateSession,
     handleToggleSidebar,
     handleToggleSplit,
     navigateTo,
-    orderedSessions,
     resolvedTheme,
+    sessionList.handleCreateSession,
+    sessionList.orderedSessions,
     sidebarOpen,
     splitEnabled,
   ]);
 
-  // Derived session-scoped lists
-  const allApprovals = snapshot?.approvals ?? [];
+  const allApprovals = appData.snapshot?.approvals ?? [];
   const activeView = workspace.activeView;
   const activeSessionTasks = useMemo(
     () => (activeView ? Object.values(activeView.tasks) : []),
@@ -704,47 +307,41 @@ export function App() {
       return [];
     }
     return allApprovals.filter((approval) =>
-      itemBelongsToSession(approval, activeSessionId, knownSessionIds, activeSessionTaskIds),
+      itemBelongsToSession(approval, activeSessionId, sessionList.knownSessionIds, activeSessionTaskIds),
     );
-  }, [allApprovals, activeSessionId, knownSessionIds, activeSessionTaskIds]);
+  }, [allApprovals, activeSessionId, sessionList.knownSessionIds, activeSessionTaskIds]);
 
   const activeSessionAutoDecisions = useMemo(() => {
     if (!activeSessionId) {
       return [];
     }
-    return (snapshot?.events ?? [])
+    return (appData.snapshot?.events ?? [])
       .filter(
         (event) =>
           event.kind === "tool_decision" &&
           event.payload?.decision_source === "auto_rule" &&
-          itemBelongsToSession(event, activeSessionId, knownSessionIds, activeSessionTaskIds),
+          itemBelongsToSession(event, activeSessionId, sessionList.knownSessionIds, activeSessionTaskIds),
       )
       .slice(0, 30);
-  }, [snapshot?.events, activeSessionId, knownSessionIds, activeSessionTaskIds]);
+  }, [appData.snapshot?.events, activeSessionId, sessionList.knownSessionIds, activeSessionTaskIds]);
 
-  // Top bar metadata
   let topbarTitle = "新对话";
-  let topbarSubtitle = "本地持久会话";
+  let topbarSubtitle = "持久会话";
   if (route.kind === "tasks") {
-    topbarTitle = "全部任务与审批";
+    topbarTitle = "任务与审批";
     topbarSubtitle = "本地会话与外部通道任务";
-  } else if (route.kind === "secondary") {
-    topbarTitle = SECONDARY_TITLES[route.pageId].title;
-    topbarSubtitle = SECONDARY_TITLES[route.pageId].subtitle;
+  } else if (route.kind === "memory") {
+    topbarTitle = "记忆";
+    topbarSubtitle = "常驻偏好与语义召回管理";
+  } else if (route.kind === "settings") {
+    topbarTitle = "设置";
+    topbarSubtitle = "模型、工具、设备与权限偏好";
   } else if (activeSessionId) {
     const runningReq = activeView?.requests.find((req) => ACTIVE_CHAT_STATES.has(req.state));
-    topbarTitle = sessionsMap[activeSessionId]?.title || "新对话";
-    topbarSubtitle = runningReq ? humanStateLabel(runningReq.state) : "本地持久会话";
+    topbarTitle = sessionList.sessionsMap[activeSessionId]?.title || "新对话";
+    topbarSubtitle = runningReq ? humanStateLabel(runningReq.state) : "持久会话";
   }
 
-  const connectionLabel =
-    connectionState === "connected"
-      ? "已连接"
-      : connectionState === "booting"
-        ? "启动中…"
-        : "后台不可达";
-
-  const showSessionColumn = route.kind === "session" && sidebarOpen;
   const effectiveSplit = splitEnabled && !isCompactViewport;
   const inspectorCount = activeSessionApprovals.length + activeSessionTasks.length;
 
@@ -754,47 +351,38 @@ export function App() {
         跳到主工作区
       </a>
 
-      <IconRail
-        route={route}
-        approvalCount={allApprovals.length}
-        connectionState={connectionState}
-        onOpenSessions={() => {
-          const fallbackId =
-            activeSessionId ??
-            readStorage<string | null>("svior.selected-session", null) ??
-            orderedSessions[0]?.id;
-          navigateTo(fallbackId ? sessionRouteHash(fallbackId) : "#/");
-        }}
-        onOpenTasks={() => {
-          setMobileDrawerOpen(false);
-          navigateTo("#/tasks");
-        }}
-        onOpenSecondary={(pageId) => {
-          setMobileDrawerOpen(false);
-          navigateTo(`#/page/${encodeURIComponent(pageId)}`);
-        }}
-      />
-
-      {showSessionColumn || mobileDrawerOpen ? (
-        <SessionListPanel
-          sessions={orderedSessions}
+      {sidebarOpen || mobileDrawerOpen ? (
+        <Sidebar
+          route={route}
+          sessions={sessionList.orderedSessions}
           selectedSessionId={activeSessionId}
-          isSessionRoute={route.kind === "session"}
           approvals={allApprovals}
-          readTimes={readTimes}
-          hasMore={Boolean(sessionCursor)}
-          creating={creatingSession}
-          loadingMore={loadingMoreSessions}
-          error={sessionsError}
-          connectionLabel={connectionLabel}
+          readTimes={sessionList.readTimes}
+          hasMore={Boolean(sessionList.sessionCursor)}
+          creating={sessionList.creatingSession}
+          loadingMore={sessionList.loadingMoreSessions}
+          error={sessionList.sessionsError}
+          connectionState={appData.connectionState}
           mobileVisible={mobileDrawerOpen}
-          onCreateSession={() => void handleCreateSession()}
+          onCreateSession={() => void sessionList.handleCreateSession()}
           onSelectSession={(sessionId) => {
             setMobileDrawerOpen(false);
             navigateTo(sessionRouteHash(sessionId));
           }}
           onRenameSession={(sessionId) => setRenameTargetId(sessionId)}
-          onLoadMore={() => void loadSessionsPage(true)}
+          onLoadMore={() => void sessionList.loadSessionsPage(true)}
+          onOpenTasks={() => {
+            setMobileDrawerOpen(false);
+            navigateTo("#/tasks");
+          }}
+          onOpenMemory={() => {
+            setMobileDrawerOpen(false);
+            navigateTo("#/memory");
+          }}
+          onOpenSettings={() => {
+            setMobileDrawerOpen(false);
+            navigateTo(settingsRouteHash("model"));
+          }}
           onCloseMobile={() => setMobileDrawerOpen(false)}
         />
       ) : null}
@@ -804,13 +392,13 @@ export function App() {
           title={topbarTitle}
           subtitle={topbarSubtitle}
           canRename={route.kind === "session" && Boolean(activeSessionId)}
-          showSidebarToggle={route.kind === "session"}
+          showSidebarToggle
           sidebarOpen={isMobileViewport ? mobileDrawerOpen : sidebarOpen}
           showSplitToggle={route.kind === "session" && !isCompactViewport}
           splitEnabled={effectiveSplit}
           inspectorCount={inspectorCount}
-          modelName={config?.llm?.model ?? ""}
-          permissionMode={config?.governance?.mode ?? "auto"}
+          modelName={appData.config?.llm?.model ?? ""}
+          permissionMode={appData.config?.governance?.mode ?? "auto"}
           themePreference={themePreference}
           resolvedTheme={resolvedTheme}
           onToggleSidebar={handleToggleSidebar}
@@ -821,7 +409,7 @@ export function App() {
           }}
           onToggleSplit={handleToggleSplit}
           onOpenPalette={() => setPaletteOpen(true)}
-          onOpenGovernance={() => navigateTo("#/page/governance")}
+          onOpenGovernance={() => navigateTo(settingsRouteHash("governance"))}
           onCycleTheme={cycleTheme}
         />
 
@@ -836,15 +424,14 @@ export function App() {
             approvals={activeSessionApprovals}
             autoDecisions={activeSessionAutoDecisions}
             pendingMessages={activeView.pending}
-            streamingText={workspace.activeStreamingText}
             hasOlderMessages={Boolean(activeView.messageCursor)}
             loadingOlder={activeView.loadingOlder}
             hasMoreTasks={Boolean(activeView.taskCursor)}
             draft={activeView.draft}
             sendingTask={activeView.sendingTask}
             splitEnabled={effectiveSplit}
-            taskDetails={taskDetails}
-            loadingTaskIds={loadingTaskIds}
+            taskDetails={appData.taskDetails}
+            loadingTaskIds={appData.loadingTaskIds}
             onChangeDraft={(next) => workspace.setDraft(activeSessionId, next)}
             onSendChat={(retry) => void workspace.submitChat(activeSessionId, retry)}
             onSendTask={() => void workspace.submitTask(activeSessionId)}
@@ -852,90 +439,58 @@ export function App() {
             onLoadMoreTasks={() => void workspace.loadMoreSessionTasks(activeSessionId)}
             onRetryLoad={() => void workspace.loadSessionView(activeSessionId)}
             onFallbackHome={() => navigateTo("#/")}
-            onEnsureTaskDetails={(taskId) => void ensureTaskDetails(taskId)}
-            onCancelTask={handleCancelTask}
-            onTakeoverTask={handleTakeoverTask}
+            onEnsureTaskDetails={handleEnsureTaskDetails}
+            onCancelTask={appData.handleCancelTask}
+            onTakeoverTask={appData.handleTakeoverTask}
             onResolveApproval={(approvalId, allow) =>
-              handleResolveApproval(approvalId, allow, activeSessionId)
+              appData.handleResolveApproval(approvalId, allow, activeSessionId)
             }
-            onMarkRead={() => markSessionRead(activeSessionId)}
+            onMarkRead={() => sessionList.markSessionRead(activeSessionId)}
           />
         ) : null}
 
         {route.kind === "tasks" ? (
           <GlobalTasksView
             approvals={allApprovals}
-            tasks={Object.values(globalTasks)}
-            knownSessionIds={knownSessionIds}
-            taskDetails={taskDetails}
-            loadingTaskIds={loadingTaskIds}
-            hasMoreTasks={Boolean(globalCursor)}
-            loadingMore={loadingGlobalMore}
-            onEnsureTaskDetails={(taskId) => void ensureTaskDetails(taskId)}
-            onCancelTask={handleCancelTask}
-            onTakeoverTask={handleTakeoverTask}
-            onResolveApproval={(approvalId, allow) => handleResolveApproval(approvalId, allow)}
+            tasks={Object.values(appData.globalTasks)}
+            knownSessionIds={sessionList.knownSessionIds}
+            taskDetails={appData.taskDetails}
+            loadingTaskIds={appData.loadingTaskIds}
+            hasMoreTasks={Boolean(appData.globalCursor)}
+            loadingMore={appData.loadingGlobalMore}
+            onEnsureTaskDetails={handleEnsureTaskDetails}
+            onCancelTask={appData.handleCancelTask}
+            onTakeoverTask={appData.handleTakeoverTask}
+            onResolveApproval={(approvalId, allow) =>
+              appData.handleResolveApproval(approvalId, allow)
+            }
             onOpenSession={(sessionId) => navigateTo(sessionRouteHash(sessionId))}
-            onLoadMore={() => void loadGlobalTasksPage(true)}
+            onLoadMore={() => void appData.loadGlobalTasksPage(true)}
           />
         ) : null}
 
-        {route.kind === "secondary" && route.pageId === "memory" ? (
+        {route.kind === "memory" ? (
           <MemoryView
-            memories={snapshot?.memories ?? []}
-            onRefresh={() => void loadSnapshot()}
+            memories={appData.snapshot?.memories ?? []}
+            onRefresh={() => void appData.loadSnapshot()}
             onNotice={showNotice}
           />
         ) : null}
 
-        {route.kind === "secondary" && route.pageId === "settings" ? (
-          <SettingsView
-            config={config}
-            feishuStatus={snapshot?.feishu_status}
-            mcpStatus={snapshot?.mcp_status}
-            nodesStatus={snapshot?.nodes_status}
-            onSaveConfig={handleSaveConfig}
-            onReloadMcp={async () => {
-              try {
-                const summary = await reloadMcp();
-                await loadSnapshot();
-                showNotice(
-                  `MCP 已重新连接：${summary.connected_servers}/${summary.total_servers} 个服务，共 ${summary.total_tools} 个工具。`,
-                );
-              } catch (error) {
-                showNotice((error as Error).message, true);
-              }
-            }}
-            onForgetNode={async (nodeId: string) => {
-              try {
-                await forgetNode(nodeId);
-                await loadSnapshot();
-                showNotice(`已移除边缘节点 ${nodeId}。`);
-              } catch (error) {
-                showNotice((error as Error).message, true);
-              }
-            }}
-            onGenerateNodePairing={async () => {
-              const result = await generateNodePairing();
-              await Promise.all([loadConfig(), loadSnapshot()]);
-              showNotice("已生成新的客户端配对码（旧配对码已失效）。");
-              return result;
-            }}
-          />
-        ) : null}
-
-        {route.kind === "secondary" && route.pageId === "identity" ? (
-          <IdentityView
-            snapshot={snapshot}
-            onRefresh={() => void loadSnapshot()}
-            onNotice={showNotice}
-          />
-        ) : null}
-
-        {route.kind === "secondary" && route.pageId === "governance" ? (
-          <GovernanceView
-            config={config}
-            onSaveConfig={handleSaveConfig}
+        {route.kind === "settings" ? (
+          <SettingsShell
+            activeTab={route.tab}
+            config={appData.config}
+            snapshot={appData.snapshot}
+            feishuStatus={appData.snapshot?.feishu_status}
+            mcpStatus={appData.snapshot?.mcp_status}
+            nodesStatus={appData.snapshot?.nodes_status}
+            onSelectTab={(tab) => navigateTo(settingsRouteHash(tab))}
+            onSaveConfig={appData.handleSaveConfig}
+            onReloadMcp={appData.handleReloadMcp}
+            onForgetNode={appData.handleForgetNode}
+            onGenerateNodePairing={appData.handleGenerateNodePairing}
+            onRefreshSnapshot={() => void appData.loadSnapshot()}
             onNotice={showNotice}
           />
         ) : null}
@@ -949,7 +504,9 @@ export function App() {
 
       <RenameDialog
         open={renameTargetId !== null}
-        initialTitle={renameTargetId ? (sessionsMap[renameTargetId]?.title ?? "") : ""}
+        initialTitle={
+          renameTargetId ? (sessionList.sessionsMap[renameTargetId]?.title ?? "") : ""
+        }
         busy={renameBusy}
         onClose={() => setRenameTargetId(null)}
         onSave={handleRenameSubmit}

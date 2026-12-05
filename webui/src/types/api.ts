@@ -1,17 +1,22 @@
 /** Strongly typed contracts matching svior's FastAPI JSON and WebSocket payloads. */
 
-export type SecondaryPageId =
-  | "memory"
-  | "settings"
-  | "identity"
-  | "governance";
+export type SettingsTabId =
+  | "model"
+  | "mcp"
+  | "nodes"
+  | "feishu"
+  | "governance"
+  | "identity";
+
+export type SecondaryPageId = "memory" | "settings";
 
 export type PermissionMode = "ask" | "auto" | "full_auto";
 
 export type AppRoute =
   | { kind: "session"; sessionId: string | null }
   | { kind: "tasks" }
-  | { kind: "secondary"; pageId: SecondaryPageId };
+  | { kind: "memory" }
+  | { kind: "settings"; tab: SettingsTabId };
 
 export interface PageResponse<T> {
   items: T[];

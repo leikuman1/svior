@@ -1,0 +1,120 @@
+/** Real-time /api/events WebSocket dispatcher + resilient polling fallback.
+ *
+ * Routes high-frequency `llm_delta` frames straight into the external
+ * `streamStore` (rAF-batched) so App never re-renders on incoming tokens.
+ */
+
+import { useEffect, useRef } from "react";
+import type { MutableRefObject } from "react";
+import type { AppRoute, BusEventRecord, SessionRecord, StreamDeltaPayload } from "../types/api";
+import { connectEventStream } from "../api/events";
+import { resolveWebSessionId } from "../utils/sessionMatching";
+import { streamStore } from "./streamStore";
+
+export function useEventSync(options: {
+  route: AppRoute;
+  activeSessionId: string | null;
+  sessionsRef: MutableRefObject<Record<string, SessionRecord>>;
+  loadSnapshot: () => Promise<void>;
+  loadConfig: () => Promise<void>;
+  loadSessionsPage: (more?: boolean) => Promise<void>;
+  loadSessionView: (sessionId: string) => Promise<void>;
+  loadGlobalTasksPage: (more?: boolean) => Promise<void>;
+}) {
+  const {
+    route,
+    activeSessionId,
+    sessionsRef,
+    loadSnapshot,
+    loadConfig,
+    loadSessionsPage,
+    loadSessionView,
+    loadGlobalTasksPage,
+  } = options;
+
+  const routeRef = useRef(route);
+  routeRef.current = route;
+  const activeSessionRef = useRef(activeSessionId);
+  activeSessionRef.current = activeSessionId;
+
+  // Initial bootstrap + fallback polling + tab-visibility refresh.
+  useEffect(() => {
+    void loadSnapshot();
+    void loadConfig();
+    void loadSessionsPage(false);
+
+    const refreshCurrent = () => {
+      void loadSnapshot();
+      void loadSessionsPage(false);
+      if (routeRef.current.kind === "session" && activeSessionRef.current) {
+        void loadSessionView(activeSessionRef.current);
+      } else if (routeRef.current.kind === "tasks") {
+        void loadGlobalTasksPage(false);
+      }
+    };
+
+    const interval = window.setInterval(() => {
+      if (!document.hidden) {
+        refreshCurrent();
+      }
+    }, 15000);
+
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        refreshCurrent();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [loadConfig, loadGlobalTasksPage, loadSessionsPage, loadSessionView, loadSnapshot]);
+
+  // WebSocket event stream: zero-rerender delta dispatch + debounced state wakeups.
+  useEffect(() => {
+    let wakeTimer: number | null = null;
+    const scheduleWakeup = () => {
+      if (wakeTimer !== null) {
+        window.clearTimeout(wakeTimer);
+      }
+      wakeTimer = window.setTimeout(() => {
+        wakeTimer = null;
+        void loadSnapshot();
+        void loadSessionsPage(false);
+        if (routeRef.current.kind === "session" && activeSessionRef.current) {
+          void loadSessionView(activeSessionRef.current);
+        } else if (routeRef.current.kind === "tasks") {
+          void loadGlobalTasksPage(false);
+        }
+      }, 180);
+    };
+
+    const disconnect = connectEventStream((event: BusEventRecord) => {
+      if (event.kind === "llm_delta") {
+        const payload = (event.payload ?? {}) as unknown as StreamDeltaPayload & {
+          channel?: string;
+        };
+        const targetSessionId =
+          resolveWebSessionId(event, new Set(Object.keys(sessionsRef.current))) ??
+          activeSessionRef.current;
+        if (targetSessionId) {
+          streamStore.appendDelta(targetSessionId, payload);
+        }
+        return;
+      }
+      if (event.kind === "config_updated") {
+        void loadConfig();
+      }
+      scheduleWakeup();
+    });
+
+    return () => {
+      if (wakeTimer !== null) {
+        window.clearTimeout(wakeTimer);
+      }
+      disconnect();
+    };
+  }, [loadConfig, loadGlobalTasksPage, loadSessionsPage, loadSessionView, loadSnapshot, sessionsRef]);
+}

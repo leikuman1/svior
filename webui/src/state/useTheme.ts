@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { readStorage, writeStorage } from "../utils/storage";
 
 export type ThemePreference = "system" | "light" | "dark";
@@ -14,6 +14,21 @@ function resolveTheme(preference: ThemePreference): ResolvedTheme {
   return preference === "system" ? getSystemTheme() : preference;
 }
 
+function applyThemeAtomic(next: ResolvedTheme, suppressTransition: boolean): void {
+  const root = document.documentElement;
+  if (!suppressTransition) {
+    root.dataset.theme = next;
+    return;
+  }
+  root.classList.add("theme-switching");
+  root.dataset.theme = next;
+  // Force synchronous style flush so all elements switch atomically without mid-transition flicker.
+  void window.getComputedStyle(root).opacity;
+  window.requestAnimationFrame(() => {
+    root.classList.remove("theme-switching");
+  });
+}
+
 export function useTheme(): {
   preference: ThemePreference;
   resolved: ResolvedTheme;
@@ -23,12 +38,14 @@ export function useTheme(): {
     readStorage<ThemePreference>(STORAGE_KEY, "system"),
   );
   const [resolved, setResolved] = useState<ResolvedTheme>(() => resolveTheme(preference));
+  const mountedRef = useRef(false);
 
   useEffect(() => {
     const apply = () => {
       const next = resolveTheme(preference);
       setResolved(next);
-      document.documentElement.dataset.theme = next;
+      applyThemeAtomic(next, mountedRef.current);
+      mountedRef.current = true;
     };
     apply();
 
@@ -42,8 +59,8 @@ export function useTheme(): {
 
   const cycleTheme = useCallback(() => {
     setPreference((current) => {
-      const next: ThemePreference =
-        current === "light" ? "dark" : current === "dark" ? "system" : "light";
+      const currentResolved = resolveTheme(current);
+      const next: ThemePreference = currentResolved === "dark" ? "light" : "dark";
       writeStorage(STORAGE_KEY, next);
       return next;
     });

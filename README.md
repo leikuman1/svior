@@ -174,7 +174,7 @@ uv run svior --headless --config path/to/svior.json
 ## 阶段演进与验收文档
 
 <details>
-<summary>展开查看 Phase 01 – Phase 29 完整设计与验收记录</summary>
+<summary>展开查看 Phase 01 – Phase 30 完整设计与验收记录</summary>
 
 - [Phase 01 工程地基](docs/phases/phase-01-foundation.md)
 - [Phase 02 模型与工具运行时](docs/backend/phase-02-runtime.md)
@@ -205,9 +205,10 @@ uv run svior --headless --config path/to/svior.json
 - [Phase 27 ToolRegistry 统一工具层、命名空间权限治理与云端 MCP 接入](docs/backend/phase-27-tools-mcp.md)
 - [Phase 28 本机边缘节点（svior-node）、跨机 SHA-256 验真与离线 waiting_node 挂起续跑](docs/backend/phase-28-edge-node.md)
 - [Phase 29 env_fingerprint 变更同步、抗历史锚定与报错限流（Context Guard）](docs/backend/phase-29-context-guard-anchoring.md)
+- [Phase 30 前端架构重构、原生桌面侧边栏与主从式设置工作台](docs/front/phase-30-frontend-refactor-desktop-ux.md)
 
 </details>
 
 ## 当前范围说明
 
-本项目已完成 Svior v2（Phase 24–29）全阶段演进：包含静态 `system` 前缀 KV-Cache 保护与模型自主记忆工具、`evals/` 行为评测基线、直通/验收双模式编排与三档权限体系、飞书官方长连接机器人与交互式卡片审批、`ToolRegistry` / `fnmatch` 命名空间治理与零依赖云端 MCP Client（含按需加载 Schema）、可选本机边缘节点 `svior-node`（反向 WebSocket 挂载、跨机 SHA-256 产物验真与 `waiting_node` 离线挂起续跑），以及基于 `env_fingerprint` 的事件驱动 `<system-reminder>` 抗历史锚定同步、全入口防标签伪造清洗与 C.2 写入期重复报错限流。
+本项目已完成 Svior v2（Phase 24–30）全阶段演进：包含静态 `system` 前缀 KV-Cache 保护与模型自主记忆工具、`evals/` 行为评测基线、直通/验收双模式编排与三档权限体系、飞书官方长连接机器人与交互式卡片审批、`ToolRegistry` / `fnmatch` 命名空间治理与零依赖云端 MCP Client（含按需加载 Schema）、可选本机边缘节点 `svior-node`（反向 WebSocket 挂载、跨机 SHA-256 产物验真与 `waiting_node` 离线挂起续跑）、基于 `env_fingerprint` 的事件驱动 `<system-reminder>` 抗历史锚定同步与 C.2 报错限流，以及 rAF 隔离流式 Store、统一原生桌面侧边栏与主从式设置工作台重构。

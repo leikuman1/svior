@@ -1,28 +1,52 @@
 import { useCallback, useEffect, useState } from "react";
-import type { AppRoute, SecondaryPageId } from "../types/api";
+import type { AppRoute, SettingsTabId } from "../types/api";
 
-const SECONDARY_PAGES = new Set<SecondaryPageId>([
-  "memory",
-  "settings",
-  "identity",
+const SETTINGS_TABS = new Set<SettingsTabId>([
+  "model",
+  "mcp",
+  "nodes",
+  "feishu",
   "governance",
+  "identity",
 ]);
 
 export function parseHashRoute(hash: string): AppRoute {
   if (hash === "#/tasks") {
     return { kind: "tasks" };
   }
+  if (hash === "#/memory" || hash === "#/page/memory") {
+    return { kind: "memory" };
+  }
+
+  const settingsMatch = hash.match(/^#\/?settings(?:\/([^/?]+))?/);
+  if (settingsMatch) {
+    const rawTab = settingsMatch[1] ? decodeURIComponent(settingsMatch[1]) : "model";
+    const tab = SETTINGS_TABS.has(rawTab as SettingsTabId) ? (rawTab as SettingsTabId) : "model";
+    return { kind: "settings", tab };
+  }
+
+  // Legacy `#/page/<id>` route compatibility.
   const pageMatch = hash.match(/^#\/?page\/([^/?]+)/);
   if (pageMatch) {
     try {
-      const decoded = decodeURIComponent(pageMatch[1]) as SecondaryPageId;
-      if (SECONDARY_PAGES.has(decoded)) {
-        return { kind: "secondary", pageId: decoded };
+      const decoded = decodeURIComponent(pageMatch[1]);
+      if (decoded === "memory") {
+        return { kind: "memory" };
+      }
+      if (decoded === "governance") {
+        return { kind: "settings", tab: "governance" };
+      }
+      if (decoded === "identity") {
+        return { kind: "settings", tab: "identity" };
+      }
+      if (decoded === "settings") {
+        return { kind: "settings", tab: "model" };
       }
     } catch {
       // Fallback to default session route on malformed URI encoding.
     }
   }
+
   const sessionMatch = hash.match(/^#\/?session\/([^/?]+)/);
   if (sessionMatch) {
     try {
@@ -31,11 +55,16 @@ export function parseHashRoute(hash: string): AppRoute {
       return { kind: "session", sessionId: null };
     }
   }
+
   return { kind: "session", sessionId: null };
 }
 
 export function sessionRouteHash(sessionId: string): string {
   return `#/session/${encodeURIComponent(sessionId)}`;
+}
+
+export function settingsRouteHash(tab: SettingsTabId = "model"): string {
+  return `#/settings/${encodeURIComponent(tab)}`;
 }
 
 export function useRouter(): {

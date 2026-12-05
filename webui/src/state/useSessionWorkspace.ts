@@ -1,4 +1,6 @@
-/** Manages per-session messages, requests, tasks, drafts, pending messages, and live streaming buffers. */
+/** Manages per-session messages, requests, tasks, drafts, and pending messages.
+ * High-frequency streaming buffers live outside React state in `streamStore`.
+ */
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
@@ -6,7 +8,6 @@ import type {
   ChatRequestRecord,
   PendingOutgoingMessage,
   SessionDraft,
-  StreamDeltaPayload,
   TaskRecord,
 } from "../types/api";
 import {
@@ -24,6 +25,7 @@ import {
   savePendingMessages,
   saveSessionDraft,
 } from "../utils/storage";
+import { streamStore } from "./streamStore";
 
 export interface SessionViewState {
   loaded: boolean;
@@ -37,11 +39,6 @@ export interface SessionViewState {
   draft: SessionDraft;
   loadingOlder: boolean;
   sendingTask: boolean;
-}
-
-export interface StreamBufferEntry {
-  requestId: string;
-  text: string;
 }
 
 function createInitialSessionState(sessionId: string): SessionViewState {
@@ -69,7 +66,6 @@ export function useSessionWorkspace(options: {
   const { activeSessionId, onNotice, onRefreshSessions, onEnsureTaskDetails } = options;
 
   const [views, setViews] = useState<Record<string, SessionViewState>>({});
-  const [streams, setStreams] = useState<Record<string, StreamBufferEntry>>({});
 
   // Keep latest callbacks and state in refs so async loaders keep stable references.
   const viewsRef = useRef(views);
@@ -99,33 +95,6 @@ export function useSessionWorkspace(options: {
       setViews((prev) => {
         const existing = prev[sessionId] ?? createInitialSessionState(sessionId);
         return { ...prev, [sessionId]: updater(existing) };
-      });
-    },
-    [],
-  );
-
-  /** Handle live token chunks pushed over /api/events WebSocket. */
-  const applyStreamDelta = useCallback(
-    (sessionId: string, payload: StreamDeltaPayload) => {
-      const delta = payload.delta ?? "";
-      if (!delta && !payload.reset) {
-        return;
-      }
-      const reqId = payload.request_id ?? "";
-      setStreams((prev) => {
-        const current = prev[sessionId];
-        const isSameRequest = !reqId || !current?.requestId || current.requestId === reqId;
-        const nextText =
-          payload.reset || !isSameRequest
-            ? delta
-            : `${current?.text ?? ""}${delta}`;
-        return {
-          ...prev,
-          [sessionId]: {
-            requestId: reqId || current?.requestId || "",
-            text: nextText,
-          },
-        };
       });
     },
     [],
@@ -214,23 +183,17 @@ export function useSessionWorkspace(options: {
 
         // Clear live stream buffer once the request completes or its persisted reply arrives.
         const hasActiveRequest = requestPage.items.some((req) => ACTIVE_CHAT_STATES.has(req.state));
-        setStreams((prev) => {
-          const entry = prev[sessionId];
-          if (!entry) {
-            return prev;
-          }
+        if (streamStore.hasEntry(sessionId)) {
+          const activeStreamReqId = streamStore.getRequestId(sessionId);
           const replyPersisted =
-            Boolean(entry.requestId) &&
+            Boolean(activeStreamReqId) &&
             messagePage.items.some(
-              (msg) => msg.direction === "out" && msg.request_id === entry.requestId,
+              (msg) => msg.direction === "out" && msg.request_id === activeStreamReqId,
             );
           if (!hasActiveRequest || replyPersisted) {
-            const copy = { ...prev };
-            delete copy[sessionId];
-            return copy;
+            streamStore.clearSession(sessionId);
           }
-          return prev;
-        });
+        }
 
         // Preload details for running tasks in the active session.
         if (sessionId === activeSessionRef.current && !document.hidden) {
@@ -370,10 +333,7 @@ export function useSessionWorkspace(options: {
         }
 
         if (result.request_id) {
-          setStreams((prev) => ({
-            ...prev,
-            [sessionId]: { requestId: result.request_id!, text: "" },
-          }));
+          streamStore.beginRequest(sessionId, result.request_id);
         }
 
         updateSessionEntry(sessionId, (state) => {
@@ -529,13 +489,9 @@ export function useSessionWorkspace(options: {
       })
     : null;
 
-  const activeStreamingText = activeSessionId ? (streams[activeSessionId]?.text ?? "") : "";
-
   return {
     views,
     activeView,
-    activeStreamingText,
-    applyStreamDelta,
     loadSessionView,
     loadOlderMessages,
     loadMoreSessionTasks,
