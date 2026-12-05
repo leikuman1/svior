@@ -199,9 +199,9 @@ class ModelServer(ThreadingHTTPServer):
 
     def __init__(self):
         super().__init__(("127.0.0.1", 0), ModelHandler)
-        self.hold_reviewer = threading.Event()
-        self.reviewer_entered = threading.Event()
-        self.release_reviewer = threading.Event()
+        self.hold_result = threading.Event()
+        self.result_entered = threading.Event()
+        self.release_result = threading.Event()
         self.calls = []
         self.calls_lock = threading.Lock()
 
@@ -220,15 +220,7 @@ class ModelHandler(BaseHTTPRequestHandler):
             return
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = payload["messages"]
-        system = str(messages[0]["content"])
-        if "Svior's planner" in system:
-            role = "planner"
-            message = {"role": "assistant", "content": json.dumps({
-                "steps": ["Write evidence.txt"], "artifacts": ["evidence.txt"]})}
-        elif "Svior's reviewer" in system:
-            role = "reviewer"
-            message = {"role": "assistant", "content": '{"verdict":"accept","reason":"Evidence verified"}'}
-        elif any(m["role"] == "tool" for m in messages):
+        if any(m["role"] == "tool" for m in messages):
             role = "executor-result"
             message = {"role": "assistant", "content": "Created evidence.txt"}
         else:
@@ -238,9 +230,9 @@ class ModelHandler(BaseHTTPRequestHandler):
                     "name": "write", "arguments": json.dumps({"path": "evidence.txt", "content": EVIDENCE})}}]}
         with self.server.calls_lock:
             self.server.calls.append(role)
-        if role == "reviewer" and self.server.hold_reviewer.is_set():
-            self.server.reviewer_entered.set()
-            if not self.server.release_reviewer.wait(timeout=120):
+        if role == "executor-result" and self.server.hold_result.is_set():
+            self.server.result_entered.set()
+            if not self.server.release_result.wait(timeout=120):
                 self.send_error(504)
                 return
         body = json.dumps({"id": "chatcmpl-smoke", "object": "chat.completion",
@@ -266,7 +258,7 @@ def local_model():
     try:
         yield model
     finally:
-        model.release_reviewer.set()
+        model.release_result.set()
         model.shutdown()
         model.server_close()
         thread.join(timeout=5)
@@ -333,8 +325,7 @@ def run_smoke(python: Path, timeout: float):
         config = home / "svior.json"
         settings = {"data_dir": str(data), "llm": {"api_key": "", "fallback_models": [],
                     "base_url": f"http://127.0.0.1:{model.server_port}/v1", "request_timeout": 120,
-                    "max_context_chars": 100000}, "embedding": {"enabled": False},
-                    "napcat": {"enabled": False}, "exploration": {"enabled": False}}
+                    "max_context_chars": 100000}, "embedding": {"enabled": False}}
         config.write_text(json.dumps(settings), "utf-8")
         port = unused_port()
         with server_process(python, config, port, env, home) as first:
@@ -379,22 +370,22 @@ def run_smoke(python: Path, timeout: float):
                 after_conflict.stop(min(timeout, 30))
                 checks["listener_failure_lock_released"] = True
             if sys.platform == "linux":
-                model.hold_reviewer.set()
+                model.hold_result.set()
                 interrupted = json_request(port, "/api/tasks", {
-                    "goal": "write evidence before interrupting review", "dedupe_key": "smoke-interrupted"})
-                if not model.reviewer_entered.wait(timeout=timeout):
-                    raise RuntimeError("Interrupted task never reached reviewer")
+                    "goal": "write evidence before interrupting executor", "dedupe_key": "smoke-interrupted"})
+                if not model.result_entered.wait(timeout=timeout):
+                    raise RuntimeError("Interrupted task never reached post-tool executor step")
                 details = json_request(port, f"/api/tasks/{interrupted['id']}")
                 evidence = check_evidence(details, data)
                 roles = {(s["role"], s["status"]) for s in details["stages"]}
-                if not {("executor", "completed"), ("reviewer", "running")} <= roles:
-                    raise RuntimeError("Crash point lacks durable completed effect/running reviewer evidence")
+                if ("executor", "running") not in roles:
+                    raise RuntimeError("Crash point lacks durable running executor evidence")
                 service.proc.kill()
                 if service.proc.wait(timeout=10) != -signal.SIGKILL:
                     raise RuntimeError("Linux crash injection did not exit via SIGKILL")
                 effect_stat = evidence.stat()
                 calls = model.count()
-                model.release_reviewer.set()
+                model.release_result.set()
                 with server_process(python, config, port, env, home) as restarted:
                     restarted.ready(timeout)
                     recovered = wait_task(port, interrupted["id"], "takeover", timeout)
@@ -421,10 +412,11 @@ def run_smoke(python: Path, timeout: float):
                 wait_task(port, tasks["claimed"], "accepted", timeout)
                 persisted.stop(min(timeout, 30))
                 checks["completed_tasks_survive_restart"] = True
-        for name in ("svior.db", "graph-checkpoints.db"):
-            if not (data / name).is_file() or not (data / name).stat().st_size:
-                raise RuntimeError(f"Missing nonempty database: {name}")
-        checks["both_databases"] = True
+        if not (data / "svior.db").is_file() or not (data / "svior.db").stat().st_size:
+            raise RuntimeError("Missing nonempty database: svior.db")
+        if (data / "graph-checkpoints.db").exists():
+            raise RuntimeError("Legacy graph-checkpoints.db should not be created")
+        checks["single_database"] = True
     report["ok"] = True
     return report
 
