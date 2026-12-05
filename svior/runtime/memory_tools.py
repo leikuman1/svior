@@ -42,7 +42,9 @@ def memory_tool_specs(names: set[str]) -> list[dict]:
         ),
         "memory_save": (
             "Persist a durable user preference, stable fact, or concise task summary "
-            "to long-term memory. Only store verified, lasting information worth remembering.",
+            "to long-term memory. Only store verified, lasting user or project information worth remembering. "
+            "Never store transient runtime state such as device online/offline status, paired device or "
+            "MCP tool availability, or temporary connection errors; the runtime tracks those automatically.",
             {
                 "content": {"type": "string", "description": "Concise text to remember (max 2000 chars)."},
                 "layer": {

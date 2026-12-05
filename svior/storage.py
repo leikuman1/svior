@@ -1085,8 +1085,15 @@ class Storage:
 
         await self._run(fn)
 
-    async def kv_compare_set(self, key: str, expect: Optional[str], new: str) -> bool:
-        """Atomic compare-and-set used for lease claiming."""
+    async def kv_compare_set(
+        self,
+        key: str,
+        expect: Optional[str],
+        new: str,
+        *,
+        extras: Optional[dict[str, str]] = None,
+    ) -> bool:
+        """Atomic compare-and-set used for lease claiming and multi-key commits."""
         def fn(c: sqlite3.Connection) -> bool:
             with _transaction(c):
                 r = c.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
@@ -1094,6 +1101,9 @@ class Storage:
                 if cur != expect:
                     return False
                 _write_kv(c, key, new)
+                if extras:
+                    for extra_key, extra_val in extras.items():
+                        _write_kv(c, extra_key, extra_val)
                 return True
 
         return await self._run(fn)

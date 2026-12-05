@@ -13,6 +13,7 @@ import uuid
 import weakref
 
 from .config import SviorConfig
+from .context_guard import sanitize_system_reminders
 from .types import MemoryLayer, sha256_text
 
 
@@ -78,6 +79,23 @@ class ContextHub:
     def _history_key(scope: str) -> str:
         return "context:history:" + scope
 
+    @staticmethod
+    def _env_key(scope: str) -> str:
+        return "context:env:" + scope
+
+    async def get_env_state(self, scope: str) -> dict | None:
+        scope = _scope(scope)
+        raw = await self.storage.kv_get(self._env_key(scope))
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return None
+        if isinstance(parsed, dict) and isinstance(parsed.get("fingerprint"), str):
+            return parsed
+        return None
+
     def _trim(self, turns: list[dict]) -> list[dict]:
         limits = self._limits()
         count, remaining = limits["recent_turns"], limits["history_chars"]
@@ -86,15 +104,20 @@ class ContextHub:
         selected = []
         for turn in reversed(turns[-count:]):
             user, assistant = str(turn["user"]), str(turn["assistant"])
-            size = len(user) + len(assistant)
+            reminder = str(turn.get("model_reminder") or "")
+            size = len(user) + len(assistant) + len(reminder)
             if size > remaining:
                 if not selected:
                     # Keep a complete pair, even if the newest pair is huge.
-                    user_limit = min(len(user), max(1, remaining // 2))
-                    assistant_limit = min(len(assistant), remaining - user_limit)
-                    user_limit = min(len(user), remaining - assistant_limit)
-                    selected.append({**turn, "user": user[:user_limit],
-                                     "assistant": assistant[:assistant_limit]})
+                    avail = max(2, remaining - len(reminder))
+                    user_limit = min(len(user), max(1, avail // 2))
+                    assistant_limit = min(len(assistant), max(1, avail - user_limit))
+                    user_limit = min(len(user), max(1, avail - assistant_limit))
+                    trimmed = {**turn, "user": user[:user_limit],
+                               "assistant": assistant[:assistant_limit]}
+                    if reminder and len(reminder) > remaining:
+                        trimmed["model_reminder"] = reminder[:remaining]
+                    selected.append(trimmed)
                 break
             selected.append(turn)
             remaining -= size
@@ -133,7 +156,7 @@ class ContextHub:
             pref_records = await self.memory.list(MemoryLayer.preference, self.personal_scope(scope))
             pref_records.sort(key=lambda r: (r.created_at, r.id))
             for record in pref_records:
-                line = record.content + "\n"
+                line = sanitize_system_reminders(record.content) + "\n"
                 if remaining <= 0:
                     break
                 resident.append(line[:remaining])
@@ -156,15 +179,18 @@ class ContextHub:
             for source_scope in scopes:
                 if remaining <= 0 or not recall_layers:
                     break
-                text = await self.memory.context(query, source_scope, recall_layers, max_chars=remaining)
-                text = text[:remaining]
+                text = sanitize_system_reminders(
+                    await self.memory.context(query, source_scope, recall_layers, max_chars=remaining)
+                )[:remaining]
                 if text:
                     recall_chunks.append(text)
                     sources.append({"kind": "recall", "scope": source_scope, "chars": len(text)})
                     remaining -= len(text)
             personal = self.personal_scope(scope)
             if personal != scope and remaining > 0 and "semantic_fact" in allowed:
-                text = (await self.memory.context(query, personal, ["semantic_fact"], max_chars=remaining))[:remaining]
+                text = sanitize_system_reminders(
+                    await self.memory.context(query, personal, ["semantic_fact"], max_chars=remaining)
+                )[:remaining]
                 if text:
                     recall_chunks.append(text)
                     sources.append({"kind": "recall", "scope": personal, "chars": len(text)})
@@ -172,15 +198,29 @@ class ContextHub:
         messages = []
         turns = await self._history(scope) if history else []
         for turn in turns:
-            messages.extend(({"role": "user", "content": turn["user"]},
-                             {"role": "assistant", "content": turn["assistant"]}))
+            replayed_user = sanitize_system_reminders(turn["user"])
+            reminder = turn.get("model_reminder")
+            if isinstance(reminder, str) and reminder:
+                replayed_user = f"{replayed_user}\n\n{reminder}"
+            messages.extend(({"role": "user", "content": replayed_user},
+                             {"role": "assistant", "content": sanitize_system_reminders(turn["assistant"])}))
         return {"system": system, "recall": recall_text, "messages": messages,
                 "metadata": {"scope": scope, "sources": sources, "limits": limits,
                              "history_turns": len(turns), "knowledge_scopes": scopes,
                              "cache_stable_system": True}}
 
-    async def record(self, scope: str, user: str, assistant: str, metadata=None) -> None:
-        """Record a successful chat pair to rolling history.
+    async def record(
+        self,
+        scope: str,
+        user: str,
+        assistant: str,
+        metadata=None,
+        *,
+        model_reminder: str = "",
+        env_state: dict | None = None,
+    ) -> None:
+        """Record a successful chat pair to rolling history, atomically
+        committing any frozen model_reminder and session env_fingerprint.
 
         Long-term memory persistence (preferences, facts, summaries) is owned
         by model-driven memory tools rather than regex extraction.
@@ -190,14 +230,26 @@ class ContextHub:
             raise ValueError("a completed nonempty user/assistant pair is required")
         async with self._lock(scope):
             turn_id = str(uuid.uuid4())
-            turn = {"user": user, "assistant": assistant, "id": turn_id, "ts": time.time()}
+            turn: dict = {"user": user, "assistant": assistant, "id": turn_id, "ts": time.time()}
+            if isinstance(model_reminder, str) and model_reminder:
+                turn["model_reminder"] = model_reminder
             key = self._history_key(scope)
-            # CAS also protects pairs against another ContextHub/process writing.
+            extras = (
+                {self._env_key(scope): json.dumps(env_state, ensure_ascii=False)}
+                if isinstance(env_state, dict) and isinstance(env_state.get("fingerprint"), str)
+                else None
+            )
+            # CAS also protects pairs against another ContextHub/process writing,
+            # and commits history + env baseline in one atomic SQLite transaction.
             while True:
                 previous = await self.storage.kv_get(key)
                 turns = self._trim((json.loads(previous) if previous else []) + [turn])
                 encoded = json.dumps(turns, ensure_ascii=False)
-                if await self.storage.kv_compare_set(key, previous, encoded):
+                if extras:
+                    committed = await self.storage.kv_compare_set(key, previous, encoded, extras=extras)
+                else:
+                    committed = await self.storage.kv_compare_set(key, previous, encoded)
+                if committed:
                     break
 
     @staticmethod

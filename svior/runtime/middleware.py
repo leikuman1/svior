@@ -11,6 +11,7 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from openai import APIError
 
 from ..autoperm import safe_query
+from ..context_guard import ErrorStreakTracker, classify_tool_error, sanitize_system_reminders
 from ..governance import decide_tool
 from ..nodes import NodeOfflineError
 from ..sessions import web_session_id
@@ -25,7 +26,8 @@ class RuntimeMiddleware(AgentMiddleware):
     def __init__(self, *, client, model, usage, token_limit, turns, budget,
                  allowed, rule, runner, approvals, governance, session_id,
                  task_id, run_id, emit, redact, auto_local=False, rules_revision=0,
-                 streaming=False, bound_descriptors=None, deferred_descriptors=None):
+                 streaming=False, bound_descriptors=None, deferred_descriptors=None,
+                 context_scope="", env_fingerprint="", error_tracker: ErrorStreakTracker | None = None):
         self.client = client
         self.model_name = model
         self.usage = usage
@@ -52,6 +54,9 @@ class RuntimeMiddleware(AgentMiddleware):
         self.streaming = streaming
         self.bound_descriptors = bound_descriptors or {}
         self.deferred_descriptors = deferred_descriptors or {}
+        self.context_scope = context_scope or session_id
+        self.env_fingerprint = env_fingerprint
+        self.error_tracker = error_tracker
 
     def _check_context(self, messages, tools):
         size = len(json.dumps({"messages": messages, "tools": tools}, ensure_ascii=False))
@@ -187,6 +192,9 @@ class RuntimeMiddleware(AgentMiddleware):
             call = request.tool_call
             name, args, call_id = call["name"], call["args"], call["id"]
             await self.emit("tool_call", {"name": name, "call_id": call_id})
+            desc = None
+            display_name = name
+            caught_exc: BaseException | None = None
             try:
                 if name not in self.allowed:
                     raise PermissionError("Tool is denied by policy or role.")
@@ -294,14 +302,45 @@ class RuntimeMiddleware(AgentMiddleware):
                     # Background task: propagate so RuntimeEngine + Orchestrator
                     # cleanly suspend the task into TaskState.waiting_node.
                     raise
+                caught_exc = exc
                 output = (
                     f"Edge node '{exc.node_id}' is currently offline. "
                     "Inform the user or spawn a background task so it waits in waiting_node until the device reconnects."
                 )
                 ok = False
             except (OSError, ValueError, TypeError, PermissionError, TimeoutError, OverflowError) as exc:
+                caught_exc = exc
                 output = str(exc) if isinstance(exc, (ValueError, PermissionError)) else f"Tool failed ({type(exc).__name__})."
                 ok = False
+            if self.error_tracker is not None:
+                resource_key, error_kind = classify_tool_error(
+                    exc=caught_exc,
+                    output=output,
+                    desc=desc,
+                    fallback_name=display_name,
+                )
+                if ok:
+                    ns = getattr(desc, "namespace", "") if desc is not None else ""
+                    if ns == "node" and getattr(desc, "node_id", ""):
+                        self.error_tracker.record_success(
+                            self.context_scope, self.env_fingerprint, f"node:{desc.node_id}"
+                        )
+                    elif ns == "mcp" and getattr(desc, "server_name", ""):
+                        self.error_tracker.record_success(
+                            self.context_scope, self.env_fingerprint, f"mcp:{desc.server_name}"
+                        )
+                    self.error_tracker.record_success(
+                        self.context_scope, self.env_fingerprint, resource_key
+                    )
+                else:
+                    _, output = self.error_tracker.record_failure(
+                        self.context_scope,
+                        self.env_fingerprint,
+                        resource_key,
+                        error_kind,
+                        output,
+                    )
+            output = sanitize_system_reminders(output)
             await self.emit("tool_result", {"name": name, "call_id": call_id, "ok": ok})
             return ToolMessage(content=self.redact(bounded(json.dumps({"ok": ok, "output": output}, ensure_ascii=False),
                                                           max(128, self.budget // 8))),
