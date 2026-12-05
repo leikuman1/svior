@@ -269,20 +269,20 @@ async def test_env_change_atomic_commit_frozen_replay_and_ui_isolation(tmp_path)
 
     app = SviorApp(str(cfg_path))
     await app.start()
-    manifest = await _seed_offline_node(app.nodes, "win_pc", edge_exec)
-
-    captured: list[dict] = []
-    fail_next = {"value": False}
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        body = json.loads(req.content)
-        captured.append(body)
-        if fail_next["value"]:
-            return httpx.Response(500, json={"error": {"message": "transient upstream 500"}})
-        return _completion(f"ok-{len(captured)}")
-
-    app.engine.llm.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     try:
+        manifest = await _seed_offline_node(app.nodes, "win_pc", edge_exec)
+
+        captured: list[dict] = []
+        fail_next = {"value": False}
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content)
+            captured.append(body)
+            if fail_next["value"]:
+                return httpx.Response(500, json={"error": {"message": "transient upstream 500"}})
+            return _completion(f"ok-{len(captured)}")
+
+        app.engine.llm.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         # Turn 1 (offline baseline).
         r1 = await app.engine.run("First turn", session_id="local", include_history=True, record_context=True)
         assert r1["ok"] is True
