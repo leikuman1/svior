@@ -140,34 +140,11 @@ npm run dev     # 本地热重载开发服务器（代理 /api 与 /health 至 1
 
 ---
 
-## 阶段演进与验收文档
+## 阶段演进与技术文档
 
 <details>
-<summary>展开查看 Phase 01 – Phase 37 完整设计与验收记录</summary>
+<summary>展开查看当前架构文档（Phase 24 – Phase 37）与专题沉淀</summary>
 
-- [Phase 01 工程地基](docs/phases/phase-01-foundation.md)
-- [Phase 02 模型与工具运行时](docs/backend/phase-02-runtime.md)
-- [Phase 03 持久任务编排](docs/backend/phase-03-orchestration.md)
-- [Phase 04 记忆与权限治理](docs/backend/phase-04-memory-governance.md)
-- [Phase 05 NapCat QQ 通道（已于 Phase 35 退役）](docs/backend/phase-05-napcat.md)
-- [Phase 06 集成、验证与发行](docs/phases/phase-06-integration.md)
-- [Phase 07 持续身份与上下文工程](docs/backend/phase-07-context-identity.md)
-- [Phase 08 多角色运行时](docs/backend/phase-08-runtime-agents.md)
-- [Phase 09 事件驱动编排](docs/backend/phase-09-event-orchestration.md)
-- [Phase 10 有界自主探索](docs/backend/phase-10-exploration.md)
-- [Phase 11 中枢集成验证](docs/phases/phase-11-hub-integration.md)
-- [Phase 12 Deep Agents / LangGraph 框架重构](docs/phases/phase-12-framework-refactor.md)
-- [Phase 13 Web 服务重构（去 PySide6）](docs/phases/phase-13-web-service.md)
-- [Phase 14 持久消息队列（方案）](docs/backend/phase-14-msgqueue.md)
-- [Phase 15 Agent Memory 重设计（方案）](docs/backend/phase-15-agent-memory.md)
-- [Phase 16 SQLite 持久任务调度](docs/backend/phase-16-durabletask.md)
-- [Phase 17 Debian 单机部署与运行维护](docs/backend/phase-17-debian-deployment.md)
-- [Phase 18 会话式工作区：合并对话与工作台](docs/front/phase-18-conversation-workspace.md)
-- [Phase 19 设置即时生效与 Auto 自动权限模式](docs/front/phase-19-settings-auto-mode.md)
-- [Phase 20 纯黑白无彩色原生桌面重构与实时流式输出](docs/front/phase-20-monochrome-shell-streaming.md)
-- [Phase 21 任务编排流水线与审批检视深化](docs/front/phase-21-task-pipeline-inspector.md)
-- [Phase 22 命令面板、原生分组偏好与权限规则矩阵](docs/front/phase-22-command-palette-preferences.md)
-- [Phase 23 移动端响应式打磨、无障碍与性能复核及最终验收](docs/front/phase-23-polish-responsive-release.md)
 - [Phase 24 静态 System 前缀、模型自主记忆工具与 Eval 基线](docs/backend/phase-24-cache-memory-evals.md)（[实模评测报告](docs/evals/phase-24-live-eval.md)）
 - [Phase 25 编排松绑、产品大瘦身、三档权限与 Lucide 图标升级](docs/backend/phase-25-slim-orchestration-permissions.md)
 - [Phase 26 飞书自建应用长连接通道、交互式审批卡片与设置页清晰化](docs/backend/phase-26-feishu-channel.md)
