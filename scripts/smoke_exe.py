@@ -2,11 +2,11 @@
 
 Runs the PyInstaller bundle offscreen with an isolated config:
 - verifies the frozen bundle imports the frameworks at their locked versions
-- drives a mocked planner/executor/reviewer cycle through --framework-smoke
+- drives a mocked executor cycle through --framework-smoke
 - launches the web service and polls /api/snapshot until it answers
 - forcibly stops the PyInstaller process tree and checks database creation
 This verifies frozen startup, framework wiring and web serving only. No real
-model key, LLM endpoint, or QQ connection is used.
+model key or LLM endpoint is used.
 """
 from __future__ import annotations
 
@@ -23,8 +23,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = ROOT / "dist" / "hub" / "svior.exe"
-FRAMEWORKS = ("deepagents", "langchain", "langchain-openai", "langgraph",
-              "langgraph-checkpoint-sqlite")
+FRAMEWORKS = ("deepagents", "langchain", "langchain-openai")
 
 
 def main() -> int:
@@ -39,7 +38,7 @@ def main() -> int:
                                      ignore_cleanup_errors=True) as temp:
         home = Path(temp)
         config = {"llm": {"api_key": "", "fallback_models": []},
-                  "napcat": {"enabled": False}, "data_dir": str(home / "data")}
+                  "data_dir": str(home / "data")}
         path = home / "svior.json"
         path.write_text(json.dumps(config), "utf-8")
         env = dict(os.environ)
