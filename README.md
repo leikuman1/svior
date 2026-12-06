@@ -182,5 +182,7 @@ npm run dev     # 本地热重载开发服务器（代理 /api 与 /health 至 1
 - [Phase 36 顶层 System Prompt 重设计与 SOUL.md 灵魂人格引擎](docs/backend/phase-36-system-prompt-and-soul.md)
 - [Phase 37 统一对话模块、飞书多会话与双端推送同步及首屏启动加速](docs/backend/phase-37-conversations-sync-and-perf.md)
 - [重点 Bug 与排查记录](docs/bugs/README.md)
+- [性能优化报告：上下文窗口切换与首屏冷启动](docs/performance/context-debug-and-startup-optimization.md)
+- [评测报告：System Prompt vs Tool Schema 消融实验](docs/evals/phase-37-prompt-vs-schema-ablation.md)
 
 </details>

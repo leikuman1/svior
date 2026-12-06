@@ -67,8 +67,11 @@ Priority order:
 - Avoid dense one-liners, nested ternaries, and premature abstractions.
 - Separate high-level workflows from low-level implementation and follow existing project conventions.
 
-## Refactoring Safety, Phase Docs & Bug Log
+## Refactoring Safety, Phase Docs & Engineering Knowledge Base
 - Preserve existing behavior, public API contracts, and test assertions unless explicitly changing them.
 - Run relevant tests and builds after structural changes, and review the diff for readability before finishing.
 - For multi-phase work, record each completed phase in `docs/front/phase-xx-*.md` or `docs/backend/phase-xx-*.md` and update the phase index in `README.md`.
-- Whenever resolving a non-trivial bug (cross-channel, concurrency, caching, performance, or architecture-level defect), append a concise row to `docs/bugs/README.md` recording the symptom, root cause, and fix.
+- Preserve durable engineering knowledge in `docs/` (never clutter `AGENTS.md` itself with individual incidents):
+  - Non-trivial bug fixes (cross-channel, concurrency, caching, architecture): append a concise row (symptom → root cause → fix) to `docs/bugs/README.md`.
+  - Substantial performance investigations/optimizations: write a concise report with real before/after measurements under `docs/performance/`.
+  - Model, prompt, or schema ablation evaluations: archive test setup, exact prompts/variants, and measured results under `docs/evals/`.
