@@ -16,6 +16,7 @@ from ..types import Decision
 from .memory_tools import MEMORY_TOOLS, MemoryToolRunner, memory_tool_specs
 from .task_tools import TASK_TOOLS, TaskToolRunner, task_tool_specs
 from .tools import ToolRunner, tool_specs
+from .web_tools import WEB_TOOLS, WebToolRunner, web_tool_specs
 
 Availability = Literal["always_on", "device_bound"]
 _SAFE_WIRE_RE = re.compile(r"[^a-zA-Z0-9_-]+")
@@ -159,7 +160,33 @@ class TaskToolProvider:
         return True, output
 
 
-_NAMESPACE_ORDER = {"cloud": 0, "memory": 1, "task": 2, "mcp": 3, "node": 4, "meta": 5}
+class WebToolProvider:
+    """Built-in web search & page fetch tools via DeepSeek Tool REST APIs (namespace: web:*)."""
+
+    def __init__(self, runner: WebToolRunner):
+        self.runner = runner
+        self._descriptors = [
+            ToolDescriptor(
+                wire_name=spec["function"]["name"],
+                canonical_name=BUILTIN_CANONICAL_NAMES[spec["function"]["name"]],
+                namespace="web",
+                description=spec["function"]["description"],
+                parameters=spec["function"]["parameters"],
+                availability="always_on",
+                read_only=spec["function"]["name"] in READ_ONLY_TOOLS,
+            )
+            for spec in web_tool_specs(set(WEB_TOOLS))
+        ]
+
+    def descriptors(self) -> list[ToolDescriptor]:
+        return list(self._descriptors)
+
+    async def execute(self, wire_name: str, args: dict[str, Any]) -> tuple[bool, str]:
+        output = await self.runner.execute(wire_name, args)
+        return True, output
+
+
+_NAMESPACE_ORDER = {"cloud": 0, "memory": 1, "task": 2, "web": 3, "mcp": 4, "node": 5, "meta": 6}
 
 
 class ToolRegistry:
@@ -232,8 +259,8 @@ class ToolRegistry:
 
         Returns ``(lc_tools, catalog_prompt, bound_descriptors, deferred_descriptors)``.
         """
-        core = [d for d in permitted if d.namespace in {"cloud", "memory", "task"}]
-        external = [d for d in permitted if d.namespace not in {"cloud", "memory", "task"}]
+        core = [d for d in permitted if d.namespace in {"cloud", "memory", "task", "web"}]
+        external = [d for d in permitted if d.namespace not in {"cloud", "memory", "task", "web"}]
         threshold = max(0, int(lazy_schema_threshold))
         defer_external = len(external) > threshold and len(external) > 0
 

@@ -37,13 +37,20 @@ from .mcp_client import is_sensitive_key
 from .memory_tools import MEMORY_TOOLS, MemoryToolRunner
 from .middleware import RuntimeMiddleware
 from .prompts import build_system_prompt
-from .registry import MemoryToolProvider, TaskToolProvider, ToolRegistry, WorkspaceToolProvider
+from .registry import (
+    MemoryToolProvider,
+    TaskToolProvider,
+    ToolRegistry,
+    WebToolProvider,
+    WorkspaceToolProvider,
+)
 from .task_tools import TASK_TOOLS, TaskToolRunner
 from .tools import ToolRunner
+from .web_tools import WEB_TOOLS, WebToolRunner, deepseek_tools_origin
 
 WORKSPACE_TOOLS = {"read", "glob", "grep", "write", "edit", "bash"}
-ALL_TOOLS = WORKSPACE_TOOLS | set(MEMORY_TOOLS) | set(TASK_TOOLS)
-READ_TOOLS = {"read", "glob", "grep", "memory_search", "check_task"}
+ALL_TOOLS = WORKSPACE_TOOLS | set(MEMORY_TOOLS) | set(TASK_TOOLS) | set(WEB_TOOLS)
+READ_TOOLS = {"read", "glob", "grep", "memory_search", "check_task", "web_search", "web_fetch"}
 
 
 class StreamDeltaCallback(AsyncCallbackHandler):
@@ -276,6 +283,13 @@ class RuntimeEngine:
                     origin=task_origin,
                 )
                 registry.register(TaskToolProvider(task_runner))
+            web_origin = deepseek_tools_origin(role_config.base_url)
+            if web_origin and role_config.resolve_key():
+                registry.register(
+                    WebToolProvider(
+                        WebToolRunner(origin=web_origin, api_key=role_config.resolve_key())
+                    )
+                )
             if self.mcp is not None and getattr(self.config.mcp, "enabled", True):
                 registry.register(self.mcp)
             if self.nodes is not None and getattr(self.config.nodes, "enabled", True):

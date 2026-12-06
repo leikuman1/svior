@@ -11,7 +11,10 @@ from .config import GovernanceConfig, PolicyRule
 from .types import ChannelMessage, Decision, Event, EventKind
 
 PERMISSION_MODES = frozenset({"ask", "auto", "full_auto"})
-READ_ONLY_TOOLS = frozenset({"read", "glob", "grep", "memory_search", "check_task", "describe_tool"})
+READ_ONLY_TOOLS = frozenset({
+    "read", "glob", "grep", "memory_search", "check_task", "describe_tool",
+    "web_search", "web_fetch",
+})
 HIGH_RISK_TOOLS = frozenset({"bash", "cloud:bash"})
 TOOL_PATTERN_RE = re.compile(r"^[a-zA-Z0-9_:*.\-?]{1,128}$")
 
@@ -30,6 +33,8 @@ BUILTIN_CANONICAL_NAMES: dict[str, str] = {
     "spawn_task": "task:spawn",
     "check_task": "task:check",
     "cancel_task": "task:cancel",
+    "web_search": "web:search",
+    "web_fetch": "web:fetch",
     "describe_tool": "meta:describe_tool",
     "call_tool": "meta:call_tool",
 }

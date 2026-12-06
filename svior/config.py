@@ -32,6 +32,13 @@ _LEGACY_DEFAULT_TOOL_SETS: tuple[frozenset[str], ...] = (
         "spawn_task", "check_task", "cancel_task",
         "mcp:*",
     }),
+    # Phase 28-37 stock default
+    frozenset({
+        "read", "glob", "grep", "write", "edit", "bash",
+        "memory_search", "memory_save", "memory_revoke",
+        "spawn_task", "check_task", "cancel_task",
+        "mcp:*", "node:*",
+    }),
 )
 
 
@@ -55,7 +62,7 @@ class LLMConfig:
     def resolve_key(self) -> str:
         if self.api_key:
             return self.api_key
-        for env in ("SVIOR_API_KEY", "ZHIPU_API_KEY", "OPENAI_API_KEY"):
+        for env in ("SVIOR_API_KEY", "DEEPSEEK_API_KEY", "ZHIPU_API_KEY", "OPENAI_API_KEY"):
             v = os.environ.get(env, "").strip()
             if v:
                 return v
@@ -160,6 +167,7 @@ class PolicyRule:
         "read", "glob", "grep", "write", "edit", "bash",
         "memory_search", "memory_save", "memory_revoke",
         "spawn_task", "check_task", "cancel_task",
+        "web_search", "web_fetch",
         "mcp:*", "node:*",
     ])
     denied_tools: list[str] = field(default_factory=list)

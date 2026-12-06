@@ -20,6 +20,7 @@ from ..context_guard import sanitize_system_reminders
 from .memory_tools import MEMORY_TOOLS
 from .registry import ToolDescriptor
 from .task_tools import TASK_TOOLS
+from .web_tools import WEB_TOOLS
 
 _CORE_INSTRUCTIONS = (
     "<instructions>\n"
@@ -100,6 +101,11 @@ def build_system_prompt(
         tool_lines.append(
             "- Background tasks: handle quick questions and direct edits inline; delegate only long-running "
             "or parallel work via `spawn_task`."
+        )
+    if allowed_tools & set(WEB_TOOLS):
+        tool_lines.append(
+            "- Web: use `web_search` for live/current web info and `web_fetch` to read a specific URL; "
+            "answer stable conceptual questions directly without unnecessary web calls."
         )
     nodes_line = _edge_nodes_bullet(permitted, nodes)
     if nodes_line:

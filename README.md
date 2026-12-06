@@ -143,7 +143,7 @@ npm run dev     # 本地热重载开发服务器（代理 /api 与 /health 至 1
 ## 阶段演进与技术文档
 
 <details>
-<summary>展开查看当前架构文档（Phase 24 – Phase 37）与专题沉淀</summary>
+<summary>展开查看当前架构文档（Phase 24 – Phase 38）与专题沉淀</summary>
 
 - [Phase 24 静态 System 前缀、模型自主记忆工具与 Eval 基线](docs/backend/phase-24-cache-memory-evals.md)（[实模评测报告](docs/evals/phase-24-live-eval.md)）
 - [Phase 25 编排松绑、产品大瘦身、三档权限与 Lucide 图标升级](docs/backend/phase-25-slim-orchestration-permissions.md)
@@ -158,6 +158,7 @@ npm run dev     # 本地热重载开发服务器（代理 /api 与 /health 至 1
 - [Phase 34 & 35 本机设备设置同步、上下文快照 SWR 优化与架构重构](docs/backend/phase-34-35-nodes-sync-and-refactor.md)
 - [Phase 36 顶层 System Prompt 重设计与 SOUL.md 灵魂人格引擎](docs/backend/phase-36-system-prompt-and-soul.md)
 - [Phase 37 统一对话模块、飞书多会话与双端推送同步及首屏启动加速](docs/backend/phase-37-conversations-sync-and-perf.md)
+- [Phase 38 接入 DeepSeek 官方联网搜索与网页抓取工具（web_search / web_fetch）](docs/backend/phase-38-deepseek-web-tools.md)
 - [重点 Bug 与排查记录](docs/bugs/README.md)
 - [性能优化报告：上下文窗口切换与首屏冷启动](docs/performance/context-debug-and-startup-optimization.md)
 - [评测报告：System Prompt vs Tool Schema 消融实验](docs/evals/phase-37-prompt-vs-schema-ablation.md)
