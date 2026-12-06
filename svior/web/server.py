@@ -314,6 +314,16 @@ def create_server(app, *, static_dir: Path | None = None, manage_lifecycle: bool
         body = await object_body(request)
         return wire(await facade("save_settings")(patch=body))
 
+    @web.get("/api/soul")
+    async def get_soul():
+        return wire(await facade("get_soul")(), headers={"Cache-Control": "no-store"})
+
+    @web.put("/api/soul")
+    async def save_soul(request: Request):
+        body = await object_body(request)
+        content = string_field(body, "content", maximum=8000)
+        return wire(await facade("save_soul")(content=content))
+
     @web.post("/api/mcp/reload")
     async def reload_mcp():
         return wire(await facade("reload_mcp")())

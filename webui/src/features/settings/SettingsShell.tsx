@@ -48,7 +48,7 @@ const SETTINGS_NAV: {
   { id: "nodes", label: "本机设备", Icon: LaptopIcon },
   { id: "feishu", label: "飞书渠道", Icon: SendIcon },
   { id: "governance", label: "权限与安全", Icon: ShieldIcon },
-  { id: "identity", label: "身份与偏好", Icon: IdentityIcon },
+  { id: "identity", label: "身份与灵魂", Icon: IdentityIcon },
 ];
 
 export function SettingsShell({

@@ -212,16 +212,21 @@ class ContextHub:
         sources = []
         remaining = limits["resident_chars"]
         resident = []
+        resident_items: list[str] = []
         if MemoryLayer.preference.value in allowed:
             # Stable ordering guarantees byte-identical system prefixes across
             # turns unless preferences themselves change.
             pref_records = await self.memory.list(MemoryLayer.preference, self.personal_scope(scope))
             pref_records.sort(key=lambda r: (r.created_at, r.id))
             for record in pref_records:
-                line = sanitize_system_reminders(record.content) + "\n"
+                cleaned = sanitize_system_reminders(record.content)
+                line = cleaned + "\n"
                 if remaining <= 0:
                     break
-                resident.append(line[:remaining])
+                clipped = line[:remaining]
+                resident.append(clipped)
+                if clipped.strip():
+                    resident_items.append(clipped.strip())
                 sources.append({"kind": "resident", "scope": record.scope, "id": record.id,
                                 "chars": min(remaining, len(line))})
                 remaining -= len(line)
@@ -267,6 +272,7 @@ class ContextHub:
             messages.extend(({"role": "user", "content": replayed_user},
                              {"role": "assistant", "content": sanitize_system_reminders(turn["assistant"])}))
         return {"system": system, "recall": recall_text, "messages": messages,
+                "identity": identity, "resident_preferences": resident_items,
                 "metadata": {"scope": scope, "sources": sources, "limits": limits,
                              "history_turns": len(turns), "knowledge_scopes": scopes,
                              "cache_stable_system": True}}

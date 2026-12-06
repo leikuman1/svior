@@ -373,6 +373,8 @@ export interface PublicConfig {
   identity?: {
     name?: string;
     persona?: string;
+    avatar_url?: string;
+    greeting?: string;
   };
   context?: {
     recent_turns?: number;
@@ -412,6 +414,21 @@ export interface PublicConfig {
     };
     rules?: PolicyRuleConfig[];
   };
+}
+
+export interface SoulPreset {
+  id: string;
+  label: string;
+  summary: string;
+  content: string;
+}
+
+export interface SoulDocument {
+  content: string;
+  path: string;
+  chars: number;
+  max_chars: number;
+  presets: SoulPreset[];
 }
 
 export interface SessionDraft {

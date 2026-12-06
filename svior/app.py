@@ -108,9 +108,12 @@ class SviorApp:
         from .nodes import NodeRegistry
         from .orchestration import Orchestrator
         from .runtime import McpManager, RuntimeEngine
+        from .soul import SoulStore
 
         await self.storage.init()
         await self.storage.interrupt_chats()
+        self.soul = SoulStore(self.data_dir / "SOUL.md", legacy_persona=self.config.identity.persona)
+        await self.soul.load()
         self.embedding = EmbeddingClient(self.config, self.bus)
         self.memory = MemoryStore(
             self.storage,
@@ -144,6 +147,7 @@ class SviorApp:
             orchestrator=self.orchestrator,
             mcp=self.mcp,
             nodes=self.nodes,
+            soul=self.soul,
         )
         self.local = LocalChannel(self.bus, self.storage, self._on_message)
         self.feishu = FeishuChannel(
@@ -451,6 +455,24 @@ class SviorApp:
 
     async def save_settings(self, patch: dict):
         return await self._settings.save(patch)
+
+    async def get_soul(self):
+        if not hasattr(self, "soul"):
+            from .soul import SoulStore
+
+            self.soul = SoulStore(self.data_dir / "SOUL.md", legacy_persona=self.config.identity.persona)
+            await self.soul.load()
+        return self.soul.view()
+
+    async def save_soul(self, content: str):
+        if not hasattr(self, "soul"):
+            from .soul import SoulStore
+
+            self.soul = SoulStore(self.data_dir / "SOUL.md", legacy_persona=self.config.identity.persona)
+            await self.soul.load()
+        view = await self.soul.save(content)
+        await self.bus.publish(Event(EventKind.config_updated, {"applied": ["soul"], "restart_required": []}))
+        return {"ok": True, **view}
 
     async def snapshot(self):
         tasks = await self.storage.list_tasks(limit=100)

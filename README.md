@@ -2,8 +2,8 @@
 
 面向个人长期协作场景的轻量 AI Agent 中枢，采用 **Python（FastAPI / Deep Agents / SQLite WAL）+ React / TypeScript / Vite** 架构，配套原生 Rust/Tauri 桌面端（`svior-desktop`），聚焦 **KV-Cache 友好的长上下文引擎、Tailscale 私网直连边缘节点、四层作用域隔离记忆、细粒度权限治理与轻量异步任务编排**（支持飞书官方长连接通道与云端 MCP 扩展）。
 
-> **工程验证现状**（详见 [Phase 34 & 35 重构与验收记录](docs/backend/phase-34-35-nodes-sync-and-refactor.md)）：
-> - 后端全量回归：**`301 passed, 9 skipped`**（`uv run pytest -q`，覆盖运行时中间件、WAL 上下文压缩、边缘节点 RPC、飞书渠道、MCP、轻量编排与 Worktree 隔离）；
+> **工程验证现状**（详见 [Phase 36 顶层 Prompt 与 SOUL.md 验收记录](docs/backend/phase-36-system-prompt-and-soul.md)）：
+> - 后端全量回归：**`304 passed, 9 skipped`**（`uv run pytest -q`，覆盖运行时中间件、WAL 上下文压缩、顶层 Prompt & `SOUL.md`、边缘节点 RPC、飞书渠道、MCP、轻量编排与 Worktree 隔离）；
 > - 前端构建：`npm run check` 零类型错误，`npm run build` 产出至 `svior/web/static/`，桌面（`1440×900` 浅/深双色）与移动（`390×844`）双视口实机验收通过；
 > - 支持离线全链路烟测（`--diagnose` / `--framework-smoke`）、Tailscale 私网 HTTPS/WSS 免 Token 直连与 Debian 12 `systemd` 单机部署。
 
@@ -81,6 +81,7 @@ svior/
 │  ├─ channels/         # 本地会话通道（LocalChannel）与飞书长连接通道（FeishuChannel）
 │  ├─ web/              # FastAPI 路由、WebSocket 事件流与构建后的前端静态资源
 │  ├─ app.py            # 服务组装与对外门面
+│  ├─ soul.py           # SOUL.md 人格文件管理、内置预设与防注入净化
 │  ├─ settings_service.py # 配置校验、凭据脱敏轮换与运行时热重载
 │  ├─ chat_router.py    # 入站消息调度、飞书防抖、审批卡片与任务结果投递
 │  ├─ context.py        # 持续身份、WAL 上下文日志与 Prefix-Preserving 压缩
@@ -142,7 +143,7 @@ npm run dev     # 本地热重载开发服务器（代理 /api 与 /health 至 1
 ## 阶段演进与验收文档
 
 <details>
-<summary>展开查看 Phase 01 – Phase 35 完整设计与验收记录</summary>
+<summary>展开查看 Phase 01 – Phase 36 完整设计与验收记录</summary>
 
 - [Phase 01 工程地基](docs/phases/phase-01-foundation.md)
 - [Phase 02 模型与工具运行时](docs/backend/phase-02-runtime.md)
@@ -178,5 +179,6 @@ npm run dev     # 本地热重载开发服务器（代理 /api 与 /health 至 1
 - [Phase 32 SQLite WAL 写穿上下文日志、128K/100K Prefix-Preserving 压缩与桌面端单实例止血](docs/backend/phase-32-wal-compaction-128k-single-instance.md)
 - [Phase 33 Tailscale 私网 HTTPS / WSS 免 Token 直连与桌面端保活修复](docs/deployment/phase-33-tailscale-https-wss.md)
 - [Phase 34 & 35 本机设备设置同步、上下文快照 SWR 优化与架构重构](docs/backend/phase-34-35-nodes-sync-and-refactor.md)
+- [Phase 36 顶层 System Prompt 重设计与 SOUL.md 灵魂人格引擎](docs/backend/phase-36-system-prompt-and-soul.md)
 
 </details>

@@ -9,6 +9,7 @@ import type {
   PublicConfig,
   SessionContextDebugResponse,
   SessionRecord,
+  SoulDocument,
   TaskDetailsRecord,
   TaskRecord,
 } from "../types/api";
@@ -27,6 +28,14 @@ export function saveSettings(
   patch: Record<string, unknown>,
 ): Promise<{ ok: boolean; message?: string; revision?: number; restart_required?: string[] }> {
   return apiRequest("POST", "/api/settings", { ...patch, _revision: revision });
+}
+
+export function fetchSoul(): Promise<SoulDocument> {
+  return apiRequest<SoulDocument>("GET", "/api/soul");
+}
+
+export function saveSoul(content: string): Promise<{ ok: boolean } & SoulDocument> {
+  return apiRequest<{ ok: boolean } & SoulDocument>("PUT", "/api/soul", { content });
 }
 
 export function reloadMcp(): Promise<McpStatusSummary> {

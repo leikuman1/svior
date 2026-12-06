@@ -74,7 +74,7 @@ async def test_framework_compaction_is_metered_and_run_private(engine, tmp_path)
         if messages[-1]["role"] == "user" and "approaching the context window limit" in str(messages[-1].get("content", "")):
             # Prefix-preserving compaction MUST keep original system prompt and bound tools!
             assert messages[0]["role"] == "system"
-            assert messages[0]["content"].startswith("You are Svior's executor.")
+            assert messages[0]["content"].startswith("<identity>\nYou are Svior,")
             assert body.get("tools")
             summaries.append(body)
             return response("User requested inspection; prior reads found evidence.")

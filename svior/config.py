@@ -86,9 +86,11 @@ class ContextConfig:
 
 @dataclass
 class IdentityConfig:
-    name: str = "svior"
+    name: str = "Svior"
     persona: str = "你是用户的个人智能体中枢。保持长期协作，尊重用户偏好，以可核验成果推进目标。"
     owner_id: str = "owner"
+    avatar_url: str = ""
+    greeting: str = ""
 
 
 @dataclass

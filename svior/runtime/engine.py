@@ -119,7 +119,7 @@ class StreamDeltaCallback(AsyncCallbackHandler):
 class RuntimeEngine:
     def __init__(self, config: SviorConfig, bus: EventBus, storage: Storage,
                  memory=None, governance=None, context=None, orchestrator=None,
-                 mcp=None, nodes=None, extra_providers=None):
+                 mcp=None, nodes=None, soul=None, extra_providers=None):
         self.config = config
         self.bus = bus
         self.storage = storage
@@ -129,6 +129,7 @@ class RuntimeEngine:
         self.orchestrator = orchestrator
         self.mcp = mcp
         self.nodes = nodes
+        self.soul = soul
         self.extra_providers = list(extra_providers or [])
         self.approvals = ApprovalManager()
         self.clients = {"executor": LLMClient(self._role_config("executor"))}
@@ -300,10 +301,17 @@ class RuntimeEngine:
             built_metadata = {}
             dynamic_recall = ""
             static_context = ""
+            resident_preferences: list[str] | None = None
+            agent_name = (getattr(self.config.identity, "name", "") or "Svior").strip() or "Svior"
             if self.context is not None:
                 built = await self.context.build(text, scope=context_scope, rule=active_rule,
                                                  history=include_history)
-                static_context = str(built.get("system", "") or "")
+                if isinstance(built.get("identity"), dict) and built["identity"].get("name"):
+                    agent_name = str(built["identity"]["name"]).strip() or agent_name
+                if isinstance(built.get("resident_preferences"), list):
+                    resident_preferences = list(built["resident_preferences"])
+                else:
+                    static_context = str(built.get("system", "") or "")
                 dynamic_recall = str(built.get("recall", "") or "")
                 for message in built.get("messages", []):
                     if (not isinstance(message, dict) or message.get("role") not in {"user", "assistant"}
@@ -318,12 +326,20 @@ class RuntimeEngine:
                             layers=active_rule.memory_layers, max_chars=min(6000, budget // 4))
                 if recalled:
                     dynamic_recall = sanitize_system_reminders(str(recalled)[:min(6000, budget // 4)])
+            soul_text = ""
+            if self.soul is not None and hasattr(self.soul, "cached_text"):
+                soul_text = self.soul.cached_text()
+            elif getattr(self.config.identity, "persona", ""):
+                soul_text = str(self.config.identity.persona)
             system = build_system_prompt(
                 role=role,
+                agent_name=agent_name,
+                soul_text=soul_text,
                 allowed_tools=allowed,
                 permitted=permitted,
                 nodes=self.nodes,
                 catalog_prompt=catalog_prompt,
+                resident_preferences=resident_preferences,
                 static_context=static_context,
             )
             dynamic_recall = sanitize_system_reminders(dynamic_recall)
