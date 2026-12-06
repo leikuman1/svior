@@ -109,12 +109,12 @@ async def test_soul_api_and_live_runtime_prefix_hot_reload(tmp_path):
         app.engine.llm.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
         async with AsyncClient(transport=ASGITransport(app=create_server(app)), base_url="http://test") as http:
-            # 1. GET /api/soul returns seeded SOUL.md + 4 built-in presets.
+            # 1. GET /api/soul returns seeded SOUL.md + single default template preset.
             res = await http.get("/api/soul")
             assert res.status_code == 200
             data = res.json()
             assert data["content"] == DEFAULT_SOUL_CONTENT
-            assert len(data["presets"]) == 4
+            assert len(data["presets"]) == 1
 
             # 2. Run two consecutive turns with default SOUL.md -> system prefix is byte-identical.
             r1 = await app.engine.run("你好", session_id="local", include_history=True, record_context=True)

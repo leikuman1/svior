@@ -76,14 +76,24 @@ export function useEventSync(options: {
   // WebSocket event stream: zero-rerender delta dispatch + debounced state wakeups.
   useEffect(() => {
     let wakeTimer: number | null = null;
-    const scheduleWakeup = () => {
+    let pendingFullWakeup = false;
+
+    const scheduleWakeup = (full: boolean) => {
+      if (full) {
+        pendingFullWakeup = true;
+      }
       if (wakeTimer !== null) {
         window.clearTimeout(wakeTimer);
       }
       wakeTimer = window.setTimeout(() => {
+        const runFull = pendingFullWakeup;
+        pendingFullWakeup = false;
         wakeTimer = null;
-        void loadSnapshot();
         void loadSessionsPage(false);
+        if (!runFull) {
+          return;
+        }
+        void loadSnapshot();
         if (routeRef.current.kind === "session" && activeSessionRef.current) {
           void loadSessionView(activeSessionRef.current);
         } else if (routeRef.current.kind === "tasks") {
@@ -93,9 +103,10 @@ export function useEventSync(options: {
     };
 
     const disconnect = connectEventStream((event: BusEventRecord) => {
-      const targetSessionId =
-        resolveWebSessionId(event, new Set(Object.keys(sessionsRef.current))) ??
-        activeSessionRef.current;
+      const targetSessionId = resolveWebSessionId(
+        event,
+        new Set(Object.keys(sessionsRef.current)),
+      );
 
       if (event.kind === "llm_delta") {
         const payload = (event.payload ?? {}) as unknown as StreamDeltaPayload;
@@ -120,11 +131,23 @@ export function useEventSync(options: {
           targetSessionId,
           (event.payload ?? {}) as Record<string, unknown>,
         );
+      } else if (event.kind === "message_out" && targetSessionId) {
+        streamStore.clearSession(targetSessionId);
       }
       if (event.kind === "config_updated") {
         void loadConfig();
       }
-      scheduleWakeup();
+      const isSessionScopedEvent =
+        event.kind === "message_in" ||
+        event.kind === "message_out" ||
+        event.kind === "llm_result" ||
+        event.kind === "tool_call" ||
+        event.kind === "tool_result";
+      const affectsOtherSessionOnly =
+        isSessionScopedEvent &&
+        targetSessionId !== null &&
+        targetSessionId !== activeSessionRef.current;
+      scheduleWakeup(!affectsOtherSessionOnly);
     });
 
     return () => {

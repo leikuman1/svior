@@ -18,6 +18,7 @@ from pathlib import Path
 from .. import __version__
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -94,6 +95,19 @@ def create_server(app, *, static_dir: Path | None = None, manage_lifecycle: bool
 
     web = FastAPI(title="svior", docs_url=None, redoc_url=None, openapi_url=None,
                   lifespan=lifespan if manage_lifecycle else None)
+    web.add_middleware(GZipMiddleware, minimum_size=1024)
+
+    @web.middleware("http")
+    async def static_cache_headers(request: Request, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        if response.status_code == 200 and "cache-control" not in response.headers:
+            if path.startswith("/assets/"):
+                response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            elif path in {"/", "/index.html"}:
+                response.headers["Cache-Control"] = "no-cache"
+        return response
+
     initial_secrets = set(_collect_secrets(app.config))
 
     def current_secrets() -> list[str]:

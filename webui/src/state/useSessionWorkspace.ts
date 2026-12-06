@@ -181,7 +181,7 @@ export function useSessionWorkspace(options: {
           taskCursor: current.loaded ? current.taskCursor : (taskPage.next_cursor ?? null),
         }));
 
-        // Clear live stream buffer once the request completes or its persisted reply arrives.
+        // Clear live stream buffer once the tracked desktop request completes or its reply arrives.
         const hasActiveRequest = requestPage.items.some((req) => ACTIVE_CHAT_STATES.has(req.state));
         if (streamStore.hasEntry(sessionId)) {
           const activeStreamReqId = streamStore.getRequestId(sessionId);
@@ -190,7 +190,7 @@ export function useSessionWorkspace(options: {
             messagePage.items.some(
               (msg) => msg.direction === "out" && msg.request_id === activeStreamReqId,
             );
-          if (!hasActiveRequest || replyPersisted) {
+          if (activeStreamReqId && (!hasActiveRequest || replyPersisted)) {
             streamStore.clearSession(sessionId);
           }
         }

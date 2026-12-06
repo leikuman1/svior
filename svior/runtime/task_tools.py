@@ -10,7 +10,8 @@ def task_tool_specs(names: set[str]) -> list[dict]:
     specs = {
         "spawn_task": (
             "Delegate a long-running, multi-step, or parallel job to a durable background worker "
-            "so the main conversation stays responsive.",
+            "so the main conversation stays responsive. Handle quick questions and direct "
+            "single-step edits inline instead of spawning a task.",
             {
                 "goal": {"type": "string", "description": "Clear objective for the background worker."},
                 "title": {"type": "string", "description": "Optional short title (max 120 chars)."},

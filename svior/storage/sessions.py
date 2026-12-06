@@ -8,15 +8,25 @@ from ..types import to_json
 from .base import _TERMINAL_SQL, _now, _transaction
 
 
+_SESSION_COLUMNS = (
+    "id",
+    "title",
+    "title_source",
+    "created_at",
+    "updated_at",
+    "runtime_session_id",
+    "chat_id",
+    "source",
+)
+_SESSION_SELECT = ", ".join(_SESSION_COLUMNS)
+
+
 class SessionStorageMixin:
     @staticmethod
     def _session_row(row) -> dict:
-        return dict(
-            zip(
-                ("id", "title", "title_source", "created_at", "updated_at", "runtime_session_id", "chat_id"),
-                row,
-            )
-        )
+        data = dict(zip(_SESSION_COLUMNS, row))
+        data.setdefault("source", "web")
+        return data
 
     async def get_session(self, session_id: str) -> dict:
         from ..sessions import session_route
@@ -24,24 +34,35 @@ class SessionStorageMixin:
         session_route(session_id)
 
         def fn(c):
-            row = c.execute("SELECT * FROM web_sessions WHERE id=?", (session_id,)).fetchone()
+            row = c.execute(f"SELECT {_SESSION_SELECT} FROM web_sessions WHERE id=?", (session_id,)).fetchone()
             if row is None:
                 raise LookupError("会话不存在")
             return self._session_row(row)
 
         return await self._run(fn)
 
-    async def create_session(self) -> dict:
-        from ..sessions import session_route
+    async def create_session(
+        self,
+        *,
+        title: str = "新对话",
+        title_source: str = "default",
+        source: str = "web",
+    ) -> dict:
+        from ..sessions import session_route, title_text
         from ..types import new_id
 
+        clean_source = source if source in {"web", "feishu"} else "web"
+        clean_title = title_text(title) if title_source == "manual" else (title.strip() or "新对话")
+        clean_title_source = "manual" if title_source == "manual" else "default"
         sid, stamp = new_id("session"), _now()
         chat, runtime = session_route(sid)
 
         def fn(c):
             c.execute(
-                "INSERT INTO web_sessions VALUES (?,?, 'default',?,?,?,?)",
-                (sid, "新对话", stamp, stamp, runtime, chat),
+                "INSERT INTO web_sessions"
+                "(id, title, title_source, created_at, updated_at, runtime_session_id, chat_id, source)"
+                " VALUES (?,?,?,?,?,?,?,?)",
+                (sid, clean_title, clean_title_source, stamp, stamp, runtime, chat, clean_source),
             )
 
         await self._run(fn)
@@ -71,7 +92,7 @@ class SessionStorageMixin:
                 condition = " WHERE (updated_at,id)<(?,?)"
                 args.extend(boundary)
             rows = c.execute(
-                "SELECT * FROM web_sessions" + condition + " ORDER BY updated_at DESC,id DESC LIMIT ?",
+                f"SELECT {_SESSION_SELECT} FROM web_sessions" + condition + " ORDER BY updated_at DESC,id DESC LIMIT ?",
                 (*args, limit + 1),
             ).fetchall()
             items = [self._session_row(row) for row in rows[:limit]]
@@ -79,6 +100,54 @@ class SessionStorageMixin:
                 "items": items,
                 "next_cursor": encode_cursor(items[-1]["updated_at"], items[-1]["id"]) if len(rows) > limit else "",
             }
+
+        return await self._run(fn)
+
+    async def record_session_message(
+        self,
+        session_id: str,
+        *,
+        direction: str,
+        sender_id: str,
+        text: str,
+        raw: Optional[dict] = None,
+        run_id: str | None = None,
+        msg_key: str = "",
+        ts: Optional[float] = None,
+    ) -> int | None:
+        """Append a channel-adapter message into a unified session timeline."""
+        from ..sessions import first_title
+
+        def fn(c: sqlite3.Connection) -> int | None:
+            with _transaction(c):
+                row = c.execute("SELECT chat_id FROM web_sessions WHERE id=?", (session_id,)).fetchone()
+                if row is None:
+                    raise LookupError("会话不存在")
+                stamp = ts if ts is not None else _now()
+                try:
+                    message_id = c.execute(
+                        "INSERT INTO messages(ts, channel, chat_id, sender_id, direction,"
+                        " text, msg_key, raw, run_id) VALUES (?,'local',?,?,?,?,?,?,?)",
+                        (
+                            stamp,
+                            row[0],
+                            sender_id,
+                            direction,
+                            text,
+                            msg_key or None,
+                            to_json(raw or {}),
+                            run_id,
+                        ),
+                    ).lastrowid
+                except sqlite3.IntegrityError:
+                    return None
+                if direction == "in" and text.strip():
+                    c.execute(
+                        "UPDATE web_sessions SET title=?,title_source='first_text'"
+                        " WHERE id=? AND title_source='default'",
+                        (first_title(text), session_id),
+                    )
+                return int(message_id)
 
         return await self._run(fn)
 

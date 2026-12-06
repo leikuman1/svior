@@ -7,6 +7,7 @@ import logging
 import time
 from dataclasses import asdict, replace
 
+from .conversations import parse_feishu_command
 from .sessions import session_route, web_session_id
 from .types import ChannelMessage, Event, EventKind, TaskState, new_id, sha256_text, to_json
 
@@ -65,6 +66,7 @@ class ChatRouter:
             message.channel == "feishu"
             and debounce_sec > 0
             and not stripped.startswith(("/approve ", "/deny ", "/task "))
+            and parse_feishu_command(stripped) is None
         ):
             key = (message.channel, message.chat_id, message.sender_id)
             self.debounce_buffers.setdefault(key, []).append(message)
@@ -145,21 +147,69 @@ class ChatRouter:
         session = "local"
         try:
             if message.channel == "local" and (message.chat_id == "desktop" or message.chat_id.startswith("web:")):
-                session = session_route(message.chat_id[4:] if message.chat_id.startswith("web:") else "legacy")[1]
+                policy_session = session_route(message.chat_id[4:] if message.chat_id.startswith("web:") else "legacy")[1]
             else:
-                session = app.governance.session_id_for(message)
+                policy_session = app.governance.session_id_for(message)
+            session = policy_session
+
             # Approval control bypasses execution locks and occupied chat slots.
             if message.text.strip().startswith(("/approve ", "/deny ")):
-                await self._respond(message, session)
+                await self._respond(message, session, policy_session=policy_session)
                 if request_id:
                     await app.storage.update_chat_request(request_id, "completed")
                 return
-            scope = await app.context.resolve_scope(message) if message.channel == "feishu" else session
+
+            unified_session: dict | None = None
+            if message.channel == "feishu":
+                cmd = parse_feishu_command(message.text)
+                is_owner = await app.conversations.is_owner_feishu(message)
+                if cmd is not None:
+                    if is_owner:
+                        verb, arg = cmd
+                        if verb == "new":
+                            created = await app.conversations.start_new_feishu_session(
+                                message.sender_id, message.chat_id, arg
+                            )
+                            await self.send(
+                                "feishu",
+                                message.chat_id,
+                                f"已开启新对话：**{created['title']}**\n后续消息将在独立上下文中继续，并与桌面端实时同步。",
+                            )
+                        else:
+                            summary = await app.conversations.describe_feishu_session(
+                                message.sender_id, message.chat_id
+                            )
+                            await self.send("feishu", message.chat_id, summary)
+                        return
+                    if not message.is_group:
+                        await self.send(
+                            "feishu",
+                            message.chat_id,
+                            "当前账号尚未绑定为个人主账号，暂不支持独立多会话命令。",
+                        )
+                        return
+                if is_owner:
+                    unified_session = await app.conversations.resolve_feishu_session(
+                        message.sender_id, message.chat_id
+                    )
+                    session = unified_session["runtime_session_id"]
+                    scope = session
+                else:
+                    scope = await app.context.resolve_scope(message)
+            else:
+                scope = session
+
             async with self.chat_slots:
                 async with self.session_locks.setdefault(scope, asyncio.Lock()):
                     if request_id:
                         await app.storage.update_chat_request(request_id, "running")
-                    await self._respond(message, session, scope)
+                    await self._respond(
+                        message,
+                        session,
+                        scope,
+                        policy_session=policy_session,
+                        unified_session=unified_session,
+                    )
                     if request_id:
                         await app.storage.update_chat_request(request_id, "completed")
         except asyncio.CancelledError:
@@ -188,10 +238,18 @@ class ChatRouter:
         finally:
             self.chat_count -= 1
 
-    async def _respond(self, message: ChannelMessage, session: str, scope: str | None = None) -> None:
+    async def _respond(
+        self,
+        message: ChannelMessage,
+        session: str,
+        scope: str | None = None,
+        *,
+        policy_session: str | None = None,
+        unified_session: dict | None = None,
+    ) -> None:
         app = self._app
         text = message.text.strip()
-        rule = app.governance.rule_for(message.chat_id, message.sender_id, session)
+        rule = app.governance.rule_for(message.chat_id, message.sender_id, policy_session or session)
         local_req = (
             {"request_id": message.raw["request_id"]}
             if message.channel == "local" and message.raw.get("request_id")
@@ -218,7 +276,13 @@ class ChatRouter:
                 return
             task = await app.orchestrator.submit(
                 text[6:].strip(),
-                origin={"channel": message.channel, "chat_id": message.chat_id, "sender_id": message.sender_id},
+                origin={
+                    "channel": message.channel,
+                    "chat_id": message.chat_id,
+                    "sender_id": message.sender_id,
+                    "is_group": message.is_group,
+                    **({"web_session_id": unified_session["id"]} if unified_session else {}),
+                },
                 session_id=session,
             )
             if message.raw.get("request_id"):
@@ -241,6 +305,8 @@ class ChatRouter:
         if request_id:
             await app.storage.update_chat_request(request_id, "running", run_id)
             self.chat_runs[run_id] = (request_id, web_session_id(session))
+        if unified_session is not None:
+            await app.conversations.record_feishu_turn_in(unified_session, message)
         try:
             is_local_web_chat = message.channel == "local" and request_id is not None
             result = await app.engine.run(
@@ -254,9 +320,15 @@ class ChatRouter:
                 record_context=True,
                 auto_local=is_local_web_chat,
                 rules_revision=rules_revision,
-                stream_output=is_local_web_chat,
+                stream_output=is_local_web_chat or (unified_session is not None),
                 request_id=request_id,
-                task_origin={"channel": message.channel, "chat_id": message.chat_id, "sender_id": message.sender_id},
+                task_origin={
+                    "channel": message.channel,
+                    "chat_id": message.chat_id,
+                    "sender_id": message.sender_id,
+                    "is_group": message.is_group,
+                    **({"web_session_id": unified_session["id"]} if unified_session else {}),
+                },
             )
             reply = result.get("output") or result.get("error") or "未生成回复。"
             is_feishu_admin = (
@@ -271,11 +343,18 @@ class ChatRouter:
                 body,
                 association={"request_id": request_id, "run_id": run_id} if request_id else None,
             )
+            if unified_session is not None:
+                await app.conversations.record_feishu_turn_out(unified_session, body, run_id=run_id)
             if request_id:
                 state = "completed" if result.get("ok") else "failed"
                 if not app.running or asyncio.current_task().cancelling():
                     state = "interrupted"
                 await app.storage.update_chat_request(request_id, state, run_id, str(result.get("error", "")))
+                local_sid = web_session_id(session)
+                if local_sid and state == "completed":
+                    await app.conversations.push_desktop_turn_to_feishu(
+                        local_sid, text, body, run_id=run_id
+                    )
         finally:
             self.chat_runs.pop(run_id, None)
 
@@ -305,8 +384,18 @@ class ChatRouter:
             target_id, target_type = app.feishu.target_for_admin(session_id[len("feishu:u:") :])
         elif session_id.startswith("feishu:g:"):
             target_id, target_type = session_id[len("feishu:g:") :], "chat_id"
-        elif app.config.feishu.admin_users:
-            target_id, target_type = app.feishu.target_for_admin(app.config.feishu.admin_users[0])
+        else:
+            local_sid = web_session_id(session_id)
+            if local_sid and hasattr(app, "conversations"):
+                targets = await app.conversations.feishu_sync_targets(local_sid)
+                if targets:
+                    open_id, cached_chat_id = targets[0]
+                    if cached_chat_id:
+                        target_id, target_type = cached_chat_id, "chat_id"
+                    else:
+                        target_id, target_type = app.feishu.target_for_admin(open_id)
+            if not target_id and app.config.feishu.admin_users:
+                target_id, target_type = app.feishu.target_for_admin(app.config.feishu.admin_users[0])
         if target_id:
             await app.feishu.send_approval_card(target_id, pending, receive_id_type=target_type)
 

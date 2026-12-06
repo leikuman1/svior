@@ -12,6 +12,7 @@ from pathlib import Path
 from .bus import EventBus
 from .chat_router import ChatRouter
 from .config import SviorConfig
+from .conversations import ConversationService
 from .sessions import session_route, web_session_id
 from .settings_service import (
     RESTART_FIELDS as _RESTART_FIELDS,
@@ -39,6 +40,7 @@ class SviorApp:
         self.data_dir = self.config.resolve_data_dir()
         self.storage = Storage(self.data_dir / "svior.db")
         self._settings = SettingsService(self)
+        self.conversations = ConversationService(self)
         self._router = ChatRouter(self)
         self.bus = EventBus(journal=self._persist_event)
         self.running = False
@@ -242,13 +244,21 @@ class SviorApp:
             self._cached_tokens += int(turn_usage.get("cached_tokens", 0) or 0)
 
     def _origin_rule(self, origin: dict, session: str):
+        policy_session = session
+        if origin.get("channel") == "feishu":
+            if origin.get("is_group") or session.startswith("feishu:g:"):
+                policy_session = f"feishu:g:{origin.get('chat_id', '')}"
+            else:
+                policy_session = f"feishu:u:{origin.get('sender_id', '') or origin.get('chat_id', '')}"
         return self.governance.rule_for(
             origin.get("chat_id", "desktop"),
             origin.get("sender_id", "local-user"),
-            session,
+            policy_session,
         )
 
     async def _origin_scope(self, origin: dict, session: str):
+        if session.startswith("local:web:"):
+            return session
         channel = origin.get("channel")
         if channel != "feishu":
             return session
@@ -258,7 +268,7 @@ class SviorApp:
                 chat_id=origin.get("chat_id", ""),
                 sender_id=origin.get("sender_id", ""),
                 text="",
-                is_group=session.startswith("feishu:g:"),
+                is_group=bool(origin.get("is_group")) or session.startswith("feishu:g:"),
             )
         )
 
@@ -298,36 +308,28 @@ class SviorApp:
 
     # -- web / facade methods -----------------------------------------------
     async def _session_output(self, item: dict) -> dict:
-        activity = await self.storage.session_activity(item["runtime_session_id"], item["id"])
-        pending = sum(r.session_id == item["runtime_session_id"] for r in self.engine.approvals.pending())
-        return {**item, **activity, "pending_approvals": pending}
+        return await self.conversations.session_output(item)
 
     async def list_sessions(self, cursor: str = "", limit: int = 30):
-        page = await self.storage.list_sessions(cursor, limit)
-        page["items"] = [await self._session_output(item) for item in page["items"]]
-        return page
+        return await self.conversations.list_sessions(cursor, limit)
 
     async def get_session(self, session_id: str):
-        return await self._session_output(await self.storage.get_session(session_id))
+        return await self.conversations.get_session(session_id)
 
     async def create_session(self):
-        return await self._session_output(await self.storage.create_session())
+        return await self.conversations.create_session(source="web")
 
     async def rename_session(self, session_id: str, title: str):
-        return await self._session_output(await self.storage.rename_session(session_id, title))
+        return await self.conversations.rename_session(session_id, title)
 
     async def session_messages(self, session_id: str, before: int = 0, limit: int = 50):
-        session = await self.storage.get_session(session_id)
-        return await self.storage.message_page("local", session["chat_id"], before, limit)
+        return await self.conversations.session_messages(session_id, before, limit)
 
     async def session_requests(self, session_id: str):
-        await self.storage.get_session(session_id)
-        return {"items": await self.storage.chat_requests(session_id)}
+        return await self.conversations.session_requests(session_id)
 
     async def session_context_debug(self, session_id: str):
-        session = await self.storage.get_session(session_id)
-        data = await self.engine.context_debug.get(session["runtime_session_id"])
-        return {"session_id": session_id, **data}
+        return await self.conversations.session_context_debug(session_id)
 
     @staticmethod
     def _task_output(task):
@@ -475,7 +477,7 @@ class SviorApp:
         return {"ok": True, **view}
 
     async def snapshot(self):
-        tasks = await self.storage.list_tasks(limit=100)
+        tasks = await self.storage.list_tasks(limit=50)
         terminal = {TaskState.accepted, TaskState.cancelled, TaskState.failed, TaskState.takeover}
         context = await self.context.snapshot("local")
         identity = await self.context.identity()
@@ -543,10 +545,10 @@ class SviorApp:
                         }
                     },
                     "tasks": tasks,
-                    "events": await self.storage.recent_events(limit=250),
+                    "events": await self.storage.recent_events(limit=60),
                     "approvals": self.engine.approvals.pending(),
                     "memories": await self.storage.list_memories(scope="local", limit=200),
-                    "messages": await self.storage.recent_messages("local", "desktop", limit=100),
+                    "messages": await self.storage.recent_messages("local", "desktop", limit=20),
                     "feishu_status": self.feishu.status_detail(),
                     "mcp_status": mcp_summary,
                     "nodes_status": nodes_summary,

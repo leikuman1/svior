@@ -1,6 +1,6 @@
 # Repository Map & Verification
 
-- **Backend (`svior/`)**: Python + FastAPI + Deep Agents / LangGraph + SQLite.
+- **Backend (`svior/`)**: Python + FastAPI + Deep Agents + SQLite.
   - Regression suite: `uv run pytest -q`
 - **Frontend (`webui/`)**: React 19 + TypeScript + Vite; production output builds directly into `svior/web/static/`.
   - Typecheck & build: `cd webui && npm run check && npm run build`
@@ -67,7 +67,8 @@ Priority order:
 - Avoid dense one-liners, nested ternaries, and premature abstractions.
 - Separate high-level workflows from low-level implementation and follow existing project conventions.
 
-## Refactoring Safety & Phase Docs
+## Refactoring Safety, Phase Docs & Bug Log
 - Preserve existing behavior, public API contracts, and test assertions unless explicitly changing them.
 - Run relevant tests and builds after structural changes, and review the diff for readability before finishing.
 - For multi-phase work, record each completed phase in `docs/front/phase-xx-*.md` or `docs/backend/phase-xx-*.md` and update the phase index in `README.md`.
+- Whenever resolving a non-trivial bug (cross-channel, concurrency, caching, performance, or architecture-level defect), append a concise row to `docs/bugs/README.md` recording the symptom, root cause, and fix.

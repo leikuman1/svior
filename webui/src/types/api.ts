@@ -26,6 +26,7 @@ export interface PageResponse<T> {
 export interface SessionRecord {
   id: string;
   title: string;
+  source?: "web" | "feishu" | string;
   created_at: number | string;
   updated_at: number | string;
   runtime_session_id?: string;

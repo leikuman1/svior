@@ -143,7 +143,7 @@ npm run dev     # 本地热重载开发服务器（代理 /api 与 /health 至 1
 ## 阶段演进与验收文档
 
 <details>
-<summary>展开查看 Phase 01 – Phase 36 完整设计与验收记录</summary>
+<summary>展开查看 Phase 01 – Phase 37 完整设计与验收记录</summary>
 
 - [Phase 01 工程地基](docs/phases/phase-01-foundation.md)
 - [Phase 02 模型与工具运行时](docs/backend/phase-02-runtime.md)
@@ -180,5 +180,7 @@ npm run dev     # 本地热重载开发服务器（代理 /api 与 /health 至 1
 - [Phase 33 Tailscale 私网 HTTPS / WSS 免 Token 直连与桌面端保活修复](docs/deployment/phase-33-tailscale-https-wss.md)
 - [Phase 34 & 35 本机设备设置同步、上下文快照 SWR 优化与架构重构](docs/backend/phase-34-35-nodes-sync-and-refactor.md)
 - [Phase 36 顶层 System Prompt 重设计与 SOUL.md 灵魂人格引擎](docs/backend/phase-36-system-prompt-and-soul.md)
+- [Phase 37 统一对话模块、飞书多会话与双端推送同步及首屏启动加速](docs/backend/phase-37-conversations-sync-and-perf.md)
+- [重点 Bug 与排查记录](docs/bugs/README.md)
 
 </details>

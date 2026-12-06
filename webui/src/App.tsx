@@ -115,13 +115,18 @@ export function App() {
   }, [mobileDrawerOpen]);
 
   // Select default session when visiting root `#/`.
+  // Optimistically jump straight to last-selected session on frame 1 so session
+  // messages/requests/tasks fetch in parallel with `/api/sessions` (no serial waterfall).
   useEffect(() => {
-    if (route.kind !== "session" || route.sessionId !== null || !sessionList.sessionsLoaded) {
+    if (route.kind !== "session" || route.sessionId !== null) {
       return;
     }
     const storedLast = readStorage<string | null>("svior.selected-session", null);
-    if (storedLast && sessionList.sessionsMap[storedLast]) {
+    if (storedLast && /^[A-Za-z0-9_-]{1,80}$/.test(storedLast)) {
       replaceHash(sessionRouteHash(storedLast));
+      return;
+    }
+    if (!sessionList.sessionsLoaded) {
       return;
     }
     if (sessionList.orderedSessions.length > 0) {
@@ -132,9 +137,35 @@ export function App() {
   }, [
     route,
     sessionList.sessionsLoaded,
-    sessionList.sessionsMap,
     sessionList.orderedSessions,
     sessionList.handleCreateSession,
+    replaceHash,
+  ]);
+
+  // Graceful fallback if an optimistically restored stored session no longer exists.
+  useEffect(() => {
+    if (
+      route.kind !== "session" ||
+      !route.sessionId ||
+      !sessionList.sessionsLoaded ||
+      sessionList.sessionsMap[route.sessionId]
+    ) {
+      return;
+    }
+    const loadErr = workspace.activeView?.error ?? "";
+    if (!loadErr.includes("会话不存在") && !loadErr.includes("404")) {
+      return;
+    }
+    const fallback = sessionList.orderedSessions[0];
+    if (fallback && fallback.id !== route.sessionId) {
+      replaceHash(sessionRouteHash(fallback.id));
+    }
+  }, [
+    route,
+    sessionList.sessionsLoaded,
+    sessionList.sessionsMap,
+    sessionList.orderedSessions,
+    workspace.activeView?.error,
     replaceHash,
   ]);
 

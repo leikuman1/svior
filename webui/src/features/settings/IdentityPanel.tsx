@@ -57,12 +57,14 @@ export function IdentityPanel({
   const soulDirty = soulDoc !== null && soulContent !== (soulDoc.content ?? "");
   const isDirty = nameDirty || soulDirty;
 
-  const activePresetId = useMemo(() => {
-    if (!soulDoc?.presets) return "";
-    const normalized = soulContent.replace(/\r\n/g, "\n").trim();
-    const match = soulDoc.presets.find((p) => p.content.replace(/\r\n/g, "\n").trim() === normalized);
-    return match?.id ?? "";
-  }, [soulDoc, soulContent]);
+  const defaultPreset = soulDoc?.presets?.[0] ?? null;
+  const matchesDefault = useMemo(() => {
+    if (!defaultPreset) return true;
+    return (
+      soulContent.replace(/\r\n/g, "\n").trim() ===
+      defaultPreset.content.replace(/\r\n/g, "\n").trim()
+    );
+  }, [defaultPreset, soulContent]);
 
   async function handleSave() {
     setSaving(true);
@@ -162,25 +164,20 @@ export function IdentityPanel({
           <Badge label="静态前缀 · KV-Cache 友好" variant="ok" />
         </div>
         <p className="muted-text" style={{ margin: 0, fontSize: 12.5 }}>
-          注入到顶层 System Prompt 的 &lt;soul&gt; 段，平时对话保持逐字节稳定；点击预设可快速切换模板，再按自己喜好微调。
+          注入到顶层 System Prompt 的 &lt;soul&gt; 段，平时对话保持逐字节稳定，支持自由编辑。
         </p>
 
-        {soulDoc?.presets && soulDoc.presets.length > 0 ? (
+        {defaultPreset ? (
           <div className="action-row" style={{ flexWrap: "wrap", gap: 6 }}>
-            {soulDoc.presets.map((preset) => {
-              const selected = activePresetId === preset.id;
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  className={`btn btn-sm${selected ? " btn-primary" : ""}`}
-                  title={preset.summary}
-                  onClick={() => setSoulContent(preset.content)}
-                >
-                  {preset.label}
-                </button>
-              );
-            })}
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={matchesDefault}
+              title={defaultPreset.summary}
+              onClick={() => setSoulContent(defaultPreset.content)}
+            >
+              恢复默认模板
+            </button>
           </div>
         ) : null}
 

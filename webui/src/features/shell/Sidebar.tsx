@@ -180,6 +180,8 @@ export function Sidebar({
               stateText = "处理中";
             } else if (hasActiveTasks) {
               stateText = "任务中";
+            } else if (session.source === "feishu") {
+              stateText = "飞书";
             }
 
             return (

@@ -383,11 +383,16 @@ class StorageBase:
             END;
             """
         )
+        ws_columns = {row[1] for row in c.execute("PRAGMA table_info(web_sessions)")}
+        if "source" not in ws_columns:
+            c.execute("ALTER TABLE web_sessions ADD COLUMN source TEXT NOT NULL DEFAULT 'web'")
         latest = c.execute("SELECT max(ts) FROM messages WHERE channel='local' AND chat_id='desktop'").fetchone()[0]
         task_latest = c.execute("SELECT max(updated_at) FROM tasks WHERE session_id='local'").fetchone()[0]
         stamp = max(latest or 0, task_latest or 0) or _now()
         c.execute(
-            "INSERT OR IGNORE INTO web_sessions VALUES ('legacy','历史对话','manual',?,?, 'local','desktop')",
+            "INSERT OR IGNORE INTO web_sessions"
+            "(id, title, title_source, created_at, updated_at, runtime_session_id, chat_id, source)"
+            " VALUES ('legacy','历史对话','manual',?,?, 'local','desktop','web')",
             (stamp, stamp),
         )
 
