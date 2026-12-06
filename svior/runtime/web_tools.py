@@ -21,9 +21,11 @@ from ..context_guard import sanitize_system_reminders
 WEB_TOOLS = frozenset({"web_search", "web_fetch"})
 _MAX_QUERY_CHARS = 128
 _MAX_URL_CHARS = 8192
-_MAX_SEARCH_RESULTS = 20
-_MAX_SEARCH_OUTPUT_CHARS = 12_000
-_MAX_FETCH_CONTENT_CHARS = 16_000
+_DEFAULT_SEARCH_COUNT = 5
+_MAX_SEARCH_RESULTS = 10
+_MAX_SNIPPET_CHARS = 280
+_MAX_SEARCH_OUTPUT_CHARS = 3_200
+_MAX_FETCH_CONTENT_CHARS = 12_000
 
 
 def deepseek_tools_origin(base_url: str) -> str:
@@ -65,9 +67,10 @@ def _validate_public_url(raw_url: str) -> str:
 def web_tool_specs(names: set[str]) -> list[dict[str, Any]]:
     specs = {
         "web_search": (
-            "Search the public web via DeepSeek Search API and return ranked results "
-            "(title, URL, summary, site, date). Use for up-to-date facts, news, or external "
-            "documentation not present in the workspace; answer stable conceptual questions directly.",
+            "Search the public web via DeepSeek Search API and return a compact ranked index "
+            "(title, URL, short snippet, site, date). Prefer one focused query first; use web_fetch "
+            "only when you need full page content for a specific result. Answer stable conceptual "
+            "questions directly.",
             {
                 "query": {
                     "type": "string",
@@ -75,7 +78,7 @@ def web_tool_specs(names: set[str]) -> list[dict[str, Any]]:
                 },
                 "count": {
                     "type": "integer",
-                    "description": "Number of results to return (1-20, default 8).",
+                    "description": "Number of results to return (1-10, default 5).",
                 },
                 "ori_question": {
                     "type": "string",
@@ -165,7 +168,7 @@ class WebToolRunner:
             raise ValueError("query must be a nonempty string.")
         query = " ".join(raw_query.split())[:_MAX_QUERY_CHARS]
 
-        raw_count = args.get("count", 8)
+        raw_count = args.get("count", _DEFAULT_SEARCH_COUNT)
         if isinstance(raw_count, bool) or not isinstance(raw_count, int):
             raise ValueError("count must be an integer.")
         count = max(1, min(raw_count, _MAX_SEARCH_RESULTS))
@@ -186,14 +189,16 @@ class WebToolRunner:
         for item in raw_results[:count]:
             if not isinstance(item, dict) or remaining <= 0:
                 continue
-            title = sanitize_system_reminders(str(item.get("title") or "").strip())[:200]
+            title = sanitize_system_reminders(str(item.get("title") or "").strip())[:160]
             url = str(item.get("url") or "").strip()[:512]
-            summary_raw = str(item.get("summary") or item.get("snippet") or "").strip()
-            summary = sanitize_system_reminders(summary_raw)[: min(800, remaining)]
+            # Prefer DeepSeek's concise built-in `snippet` (100-200 chars) over verbose
+            # 600-800 char `summary` to avoid bloating intra-turn context and diluting KV-Cache.
+            snippet_raw = str(item.get("snippet") or item.get("summary") or "").strip()
+            snippet = sanitize_system_reminders(snippet_raw)[: min(_MAX_SNIPPET_CHARS, remaining)]
             entry: dict[str, Any] = {
                 "title": title,
                 "url": url,
-                "summary": summary,
+                "snippet": snippet,
             }
             if item.get("site_name"):
                 entry["site_name"] = sanitize_system_reminders(str(item["site_name"]))[:80]
@@ -202,7 +207,7 @@ class WebToolRunner:
             if isinstance(item.get("rerank_score"), (int, float)):
                 entry["rerank_score"] = round(float(item["rerank_score"]), 3)
             cleaned.append(entry)
-            remaining -= len(title) + len(url) + len(summary)
+            remaining -= len(title) + len(url) + len(snippet)
 
         return json.dumps(
             {"query": query, "count": len(cleaned), "results": cleaned},

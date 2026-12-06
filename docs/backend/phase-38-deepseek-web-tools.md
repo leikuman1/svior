@@ -10,8 +10,8 @@ DeepSeek API 为 `deepseek-flash` 提供两套联网能力：服务端托管工�
 ## 2. 核心变更
 
 - **工具实现（[svior/runtime/web_tools.py](../../svior/runtime/web_tools.py)）**：
-  - `web_search`：调用 `POST https://api.deepseek.com/v1/tools/search`，支持 `query`（1–128 字符，含 `site:` / `after:` 等检索语法）、`count`（1–20，默认 8）、`ori_question`；裁剪结果总量在 12,000 字符内。
-  - `web_fetch`：调用 `POST https://api.deepseek.com/v1/tools/fetch`，返回清洗后的网页标题与 Markdown 正文（上限 16,000 字符）。
+  - `web_search`：调用 `POST https://api.deepseek.com/v1/tools/search`，支持 `query`（1–128 字符，含 `site:` / `after:` 等检索语法）、`count`（1–10，默认 5）、`ori_question`；优先采用 DeepSeek 内置短摘要 `snippet`（单条上限 280 字符、单次总上限 3,200 字符），避免长摘要撑爆单轮上下文并稀释 KV-Cache 命中率。
+  - `web_fetch`：调用 `POST https://api.deepseek.com/v1/tools/fetch`，返回清洗后的网页标题与 Markdown 正文（上限 12,000 字符）。
   - 安全防线：拒绝内网/回环 IP（防 SSRF）、拒绝带内嵌账号密码的 URL，并对全部外部网页内容执行 `sanitize_system_reminders` 防间接提示词注入。
 - **注册、权限与提示词**：
   - [svior/runtime/registry.py](../../svior/runtime/registry.py) 新增 `WebToolProvider`（核心命名空间 `web`，不触发外部懒加载隐藏）；
