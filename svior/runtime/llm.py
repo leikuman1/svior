@@ -1,186 +1,55 @@
-"""LangChain model configuration and provider failure classification.
-
-The OpenAI SDK owns the wire protocol. This module only supplies role-specific
-models, transport injection, local token estimates and circuit breaker state.
-"""
+"""Native OpenAI SDK client, SSE/JSON completion parsing, usage accounting, and circuit breaker."""
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import json
 import math
 import time
-from dataclasses import dataclass
+from typing import Any, Callable
 
 import httpx
 import openai
-from langchain_core.messages import AIMessageChunk, BaseMessageChunk
-from langchain_core.outputs import ChatGenerationChunk
-from langchain_openai import ChatOpenAI
-from langchain_openai.chat_models.base import (
-    _astream_with_chunk_timeout,
-    _handle_openai_api_error,
-    _handle_openai_bad_request,
-)
-from deepagents.profiles import (GeneralPurposeSubagentProfile, HarnessProfile,
-                                 register_harness_profile)
 
 from ..config import LLMConfig
 
-
-# A distinct harness provider avoids changing other OpenAI agents in this process.
-# Runtime supplies a metered summarizer and a run-local StateBackend.
-register_harness_profile("svior", HarnessProfile(
-    general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False)))
+DeltaHandler = Callable[[str, str], None]  # (text, channel: "content" | "reasoning")
 
 
-def _normalize_provider_usage(raw_usage: dict | None) -> dict | None:
-    """Normalize DeepSeek/Anthropic cache fields into OpenAI prompt_tokens_details."""
-    if not isinstance(raw_usage, dict):
-        return raw_usage
-    cached = raw_usage.get("prompt_cache_hit_tokens")
-    if cached is None:
-        cached = raw_usage.get("cache_read_input_tokens")
-    details = raw_usage.get("prompt_tokens_details")
-    if cached is not None and not (isinstance(details, dict) and details.get("cached_tokens") is not None):
-        normalized = dict(raw_usage)
-        merged_details = dict(details) if isinstance(details, dict) else {}
-        merged_details["cached_tokens"] = cached
-        normalized["prompt_tokens_details"] = merged_details
-        return normalized
-    return raw_usage
+@dataclass
+class ParsedToolCall:
+    """Normalized function tool call extracted from an OpenAI completion."""
+
+    id: str
+    name: str
+    arguments_raw: str
+    arguments: dict[str, Any] | None  # None when raw arguments are not a valid JSON object
 
 
-def _build_chunk_from_json_completion(model: ChatOpenAI, raw_json: dict) -> ChatGenerationChunk:
-    """Convert a non-streaming OpenAI JSON payload into a single ChatGenerationChunk."""
-    if isinstance(raw_json, dict) and isinstance(raw_json.get("usage"), dict):
-        raw_json = {**raw_json, "usage": _normalize_provider_usage(raw_json["usage"])}
-    chat_result = model._create_chat_result(raw_json)
-    generation = chat_result.generations[0]
-    message = generation.message
-    raw_choices = raw_json.get("choices") or []
-    raw_message = raw_choices[0].get("message", {}) if raw_choices else {}
-    raw_tool_calls = raw_message.get("tool_calls") or []
-    tool_call_chunks = [
-        {
-            "name": (tc.get("function") or {}).get("name"),
-            "args": (tc.get("function") or {}).get("arguments", ""),
-            "id": tc.get("id"),
-            "index": idx,
-            "type": "tool_call_chunk",
-        }
-        for idx, tc in enumerate(raw_tool_calls)
-    ]
-    additional_kwargs = dict(message.additional_kwargs)
-    additional_kwargs.pop("tool_calls", None)
-    chunk_message = AIMessageChunk(
-        content=message.content,
-        additional_kwargs=additional_kwargs,
-        response_metadata=dict(message.response_metadata),
-        usage_metadata=getattr(message, "usage_metadata", None),
-        tool_call_chunks=tool_call_chunks,
-    )
-    return ChatGenerationChunk(
-        message=chunk_message,
-        generation_info=dict(generation.generation_info or {}),
-    )
+@dataclass
+class LLMCompletion:
+    """Normalized assistant turn returned by ``LLMClient.complete``."""
 
+    content: str = ""
+    reasoning_content: str = ""
+    tool_calls: list[ParsedToolCall] = field(default_factory=list)
+    finish_reason: str | None = None
+    usage: dict[str, Any] = field(default_factory=dict)
 
-class SviorChatOpenAI(ChatOpenAI):
-    def _get_ls_params(self, stop=None, **kwargs):
-        return {**super()._get_ls_params(stop=stop, **kwargs), "ls_provider": "svior"}
-
-    async def _astream(self, messages, stop=None, run_manager=None, *, stream_usage=None, **kwargs):
-        """Stream SSE chunks from OpenAI-compatible endpoints, with JSON fallback."""
-        kwargs["stream"] = True
-        use_stream_usage = self._should_stream_usage(stream_usage, **kwargs)
-        if use_stream_usage:
-            kwargs["stream_options"] = {"include_usage": use_stream_usage}
-        payload = self._get_request_payload(messages, stop=stop, **kwargs)
-        default_chunk_class: type[BaseMessageChunk] = AIMessageChunk
-
-        try:
-            raw_response = await self.async_client.with_raw_response.create(**payload)
-        except openai.BadRequestError as exc:
-            # Some OpenAI-compatible gateways reject stream_options; retry once without it.
-            if use_stream_usage and "stream_options" in payload:
-                fallback_payload = {k: v for k, v in payload.items() if k != "stream_options"}
-                try:
-                    raw_response = await self.async_client.with_raw_response.create(**fallback_payload)
-                except openai.BadRequestError as retry_exc:
-                    _handle_openai_bad_request(retry_exc)
-                    raise
-                except openai.APIError as retry_exc:
-                    _handle_openai_api_error(retry_exc)
-                    raise
-            else:
-                _handle_openai_bad_request(exc)
-                raise
-        except openai.APIError as exc:
-            _handle_openai_api_error(exc)
-            raise
-
-        content_type = raw_response.headers.get("content-type", "").lower()
-        if "text/event-stream" not in content_type:
-            await raw_response.http_response.aread()
-            raw_json = raw_response.http_response.json()
-            generation_chunk = _build_chunk_from_json_completion(self, raw_json)
-            if run_manager and generation_chunk.text:
-                await run_manager.on_llm_new_token(generation_chunk.text, chunk=generation_chunk)
-            yield generation_chunk
-            return
-
-        try:
-            stream_response = raw_response.parse()
-            async with stream_response as response:
-                async for chunk in _astream_with_chunk_timeout(
-                    response,
-                    self.stream_chunk_timeout,
-                    model_name=self.model_name,
-                ):
-                    if not isinstance(chunk, dict):
-                        chunk = chunk.model_dump()
-                    if isinstance(chunk.get("usage"), dict):
-                        chunk = {**chunk, "usage": _normalize_provider_usage(chunk["usage"])}
-                    # Extract reasoning deltas (e.g. DeepSeek reasoning_content) for
-                    # live UI display ONLY — never appended to AIMessage.content or history.
-                    reasoning_piece = ""
-                    raw_choices = chunk.get("choices") or []
-                    if raw_choices and isinstance(raw_choices[0], dict):
-                        raw_delta = raw_choices[0].get("delta")
-                        if isinstance(raw_delta, dict):
-                            candidate = raw_delta.get("reasoning_content")
-                            if not isinstance(candidate, str):
-                                candidate = raw_delta.get("reasoning")
-                            if isinstance(candidate, str):
-                                reasoning_piece = candidate
-                    generation_chunk = self._convert_chunk_to_generation_chunk(
-                        chunk,
-                        default_chunk_class,
-                        {},
-                    )
-                    if generation_chunk is None:
-                        if not reasoning_piece:
-                            continue
-                        generation_chunk = ChatGenerationChunk(
-                            message=default_chunk_class(content=""),
-                            generation_info={"reasoning_content": reasoning_piece},
-                        )
-                    elif reasoning_piece:
-                        gen_info = dict(generation_chunk.generation_info or {})
-                        gen_info["reasoning_content"] = reasoning_piece
-                        generation_chunk.generation_info = gen_info
-                    default_chunk_class = generation_chunk.message.__class__
-                    logprobs = (generation_chunk.generation_info or {}).get("logprobs")
-                    if run_manager:
-                        await run_manager.on_llm_new_token(
-                            generation_chunk.text,
-                            chunk=generation_chunk,
-                            logprobs=logprobs,
-                        )
-                    yield generation_chunk
-        except openai.BadRequestError as exc:
-            _handle_openai_bad_request(exc)
-        except openai.APIError as exc:
-            _handle_openai_api_error(exc)
+    def to_assistant_message(self, *, include_reasoning: bool = True) -> dict[str, Any]:
+        """Serialize into an OpenAI wire assistant message for in-loop continuation."""
+        msg: dict[str, Any] = {"role": "assistant", "content": self.content or None}
+        if self.tool_calls:
+            msg["tool_calls"] = [
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {"name": tc.name, "arguments": tc.arguments_raw},
+                }
+                for tc in self.tool_calls
+            ]
+        if include_reasoning and self.reasoning_content:
+            msg["reasoning_content"] = self.reasoning_content
+        return msg
 
 
 class ProviderError(RuntimeError):
@@ -226,21 +95,38 @@ class CircuitBreaker:
         self.probe = False
 
 
-def estimate_tokens(value) -> int:
+def estimate_tokens(value: Any) -> int:
     """Conservative local reservation including JSON framing and schemas."""
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
     non_ascii = sum(ord(char) > 127 for char in text)
     return max(1, non_ascii + math.ceil((len(text) - non_ascii) / 4))
 
 
-def _nonneg_int(value) -> int | None:
+def _nonneg_int(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         return None
     return max(0, int(value))
 
 
+def _normalize_provider_usage(raw_usage: dict | None) -> dict[str, Any]:
+    """Normalize DeepSeek/Anthropic cache fields into OpenAI ``prompt_tokens_details``."""
+    if not isinstance(raw_usage, dict):
+        return {}
+    cached = raw_usage.get("prompt_cache_hit_tokens")
+    if cached is None:
+        cached = raw_usage.get("cache_read_input_tokens")
+    details = raw_usage.get("prompt_tokens_details")
+    if cached is not None and not (isinstance(details, dict) and details.get("cached_tokens") is not None):
+        normalized = dict(raw_usage)
+        merged_details = dict(details) if isinstance(details, dict) else {}
+        merged_details["cached_tokens"] = cached
+        normalized["prompt_tokens_details"] = merged_details
+        return normalized
+    return dict(raw_usage)
+
+
 def extract_cache_tokens(raw_usage: dict | None, usage_metadata: dict | None = None) -> tuple[int, int]:
-    """Extract (cached_read_tokens, cache_creation_tokens) across OpenAI, DeepSeek, and LangChain schemas."""
+    """Extract ``(cached_read_tokens, cache_creation_tokens)`` across OpenAI, DeepSeek, and Anthropic schemas."""
     raw = raw_usage if isinstance(raw_usage, dict) else {}
     meta = usage_metadata if isinstance(usage_metadata, dict) else {}
     prompt_details = raw.get("prompt_tokens_details") if isinstance(raw.get("prompt_tokens_details"), dict) else {}
@@ -268,9 +154,9 @@ def extract_cache_tokens(raw_usage: dict | None, usage_metadata: dict | None = N
     return cached_read, cached_create
 
 
-def completion_usage(raw, messages, tools, message) -> dict:
+def completion_usage(raw: dict | None, messages: list[dict], tools: list[dict], message: dict) -> dict[str, Any]:
     raw = raw if isinstance(raw, dict) else {}
-    measured = {}
+    measured: dict[str, int] = {}
     for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
         val = _nonneg_int(raw.get(key))
         if val is not None:
@@ -292,38 +178,218 @@ def completion_usage(raw, messages, tools, message) -> dict:
     }
 
 
-def provider_error(exc) -> ProviderError:
+def provider_error(exc: BaseException) -> ProviderError:
     """Do not expose SDK exception text: it can contain provider bodies or keys."""
     status = getattr(exc, "status_code", None)
     body = getattr(exc, "body", None)
     code = body.get("code") if isinstance(body, dict) else None
     if isinstance(body, dict) and isinstance(body.get("error"), dict):
         code = body["error"].get("code", code)
-    quota = status in (402, 429) or (status == 400 and str(code) in
-             {"1113", "1302", "1303", "insufficient_quota"})
+    quota = status in (402, 429) or (
+        status == 400 and str(code) in {"1113", "1302", "1303", "insufficient_quota"}
+    )
     if status:
-        return ProviderError(f"LLM request failed (HTTP {status}). Check endpoint, API key, model access, or account quota.",
-                             quota=quota, retryable=status >= 500)
-    return ProviderError("LLM connection failed or timed out. Check llm.base_url and network access.", retryable=True)
+        return ProviderError(
+            f"LLM request failed (HTTP {status}). Check endpoint, API key, model access, or account quota.",
+            quota=quota,
+            retryable=status >= 500,
+        )
+    return ProviderError(
+        "LLM connection failed or timed out. Check llm.base_url and network access.",
+        retryable=True,
+    )
+
+
+def _extract_reasoning(obj: dict[str, Any]) -> str:
+    candidate = obj.get("reasoning_content")
+    if not isinstance(candidate, str):
+        candidate = obj.get("reasoning")
+    return candidate if isinstance(candidate, str) else ""
+
+
+def _parse_tool_call(raw_id: Any, raw_name: Any, raw_args: Any) -> ParsedToolCall:
+    call_id = raw_id if isinstance(raw_id, str) else ""
+    name = raw_name if isinstance(raw_name, str) else ""
+    parsed: dict[str, Any] | None = None
+    if isinstance(raw_args, dict):
+        args_raw = json.dumps(raw_args, ensure_ascii=False)
+        parsed = raw_args
+    elif isinstance(raw_args, str):
+        args_raw = raw_args
+        try:
+            decoded = json.loads(raw_args)
+            if isinstance(decoded, dict):
+                parsed = decoded
+        except ValueError:
+            parsed = None
+    else:
+        args_raw = ""
+    return ParsedToolCall(id=call_id, name=name, arguments_raw=args_raw, arguments=parsed)
+
+
+def _parse_json_completion(raw_json: Any) -> LLMCompletion:
+    if not isinstance(raw_json, dict):
+        raise ProviderError("LLM returned an invalid or empty completion.")
+    choices = raw_json.get("choices") or []
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ProviderError("LLM returned an invalid or empty completion.")
+    choice = choices[0]
+    message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+    raw_content = message.get("content")
+    content = raw_content if isinstance(raw_content, str) else ""
+    reasoning = _extract_reasoning(message)
+    finish_reason = choice.get("finish_reason")
+    raw_calls = message.get("tool_calls") or []
+    tool_calls: list[ParsedToolCall] = []
+    if isinstance(raw_calls, list):
+        for tc in raw_calls:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            tool_calls.append(_parse_tool_call(tc.get("id"), fn.get("name"), fn.get("arguments")))
+    usage = _normalize_provider_usage(raw_json.get("usage"))
+    return LLMCompletion(
+        content=content,
+        reasoning_content=reasoning,
+        tool_calls=tool_calls,
+        finish_reason=finish_reason if isinstance(finish_reason, str) else None,
+        usage=usage,
+    )
 
 
 class LLMClient:
+    """Thin AsyncOpenAI wrapper owning shared httpx transport and circuit breaker state."""
+
     def __init__(self, config: LLMConfig, client: httpx.AsyncClient | None = None):
         self.config = config
         self.client = client or httpx.AsyncClient(follow_redirects=False, trust_env=False)
         self._owned_client = self.client
         self.breakers: dict[str, CircuitBreaker] = {}
 
-    def model(self, name: str, *, streaming: bool = False):
-        return SviorChatOpenAI(model=name, base_url=self.config.base_url,
-            api_key=self.config.resolve_key(), temperature=self.config.temperature,
-            timeout=max(1.0, min(float(self.config.request_timeout), 300.0)),
-            max_retries=0, http_async_client=self.client, use_responses_api=False,
-            stream_usage=bool(self.config.stream_usage), streaming=streaming,
-            # The async transport is svior's own (trust_env=False); opting out
-            # of keepalive injection keeps the default sync client proxy-neutral
-            # instead of warning about shadowed system proxies.
-            http_socket_options=())
+    def _sdk(self) -> openai.AsyncOpenAI:
+        timeout = max(1.0, min(float(self.config.request_timeout), 300.0))
+        return openai.AsyncOpenAI(
+            api_key=self.config.resolve_key(),
+            base_url=self.config.base_url,
+            timeout=timeout,
+            max_retries=0,
+            http_client=self.client,
+        )
+
+    async def complete(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        *,
+        max_tokens: int | None = None,
+        stream: bool = False,
+        on_delta: DeltaHandler | None = None,
+    ) -> LLMCompletion:
+        """Execute one chat completion via official OpenAI SDK (SSE streaming or JSON)."""
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": self.config.temperature,
+        }
+        if tools:
+            payload["tools"] = tools
+        if max_tokens is not None:
+            payload["max_completion_tokens"] = int(max_tokens)
+        if stream:
+            payload["stream"] = True
+            if self.config.stream_usage:
+                payload["stream_options"] = {"include_usage": True}
+
+        sdk = self._sdk()
+        try:
+            raw_response = await sdk.chat.completions.with_raw_response.create(**payload)
+        except openai.BadRequestError:
+            # Some OpenAI-compatible gateways reject stream_options; retry once without it.
+            if stream and "stream_options" in payload:
+                fallback_payload = {k: v for k, v in payload.items() if k != "stream_options"}
+                raw_response = await sdk.chat.completions.with_raw_response.create(**fallback_payload)
+            else:
+                raise
+
+        content_type = raw_response.headers.get("content-type", "").lower()
+        if not stream or "text/event-stream" not in content_type:
+            await raw_response.http_response.aread()
+            try:
+                raw_json = raw_response.http_response.json()
+            except ValueError:
+                raise ProviderError("LLM returned an invalid or empty completion.") from None
+            completion = _parse_json_completion(raw_json)
+            if stream and on_delta is not None:
+                if completion.reasoning_content:
+                    on_delta(completion.reasoning_content, "reasoning")
+                if completion.content:
+                    on_delta(completion.content, "content")
+            return completion
+
+        return await self._consume_stream(raw_response, on_delta=on_delta)
+
+    @staticmethod
+    async def _consume_stream(raw_response: Any, *, on_delta: DeltaHandler | None = None) -> LLMCompletion:
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        finish_reason: str | None = None
+        usage: dict[str, Any] = {}
+        tc_acc: dict[int, dict[str, str]] = {}
+
+        stream_response = raw_response.parse()
+        async with stream_response as response:
+            async for chunk in response:
+                data = chunk if isinstance(chunk, dict) else chunk.model_dump()
+                if isinstance(data.get("usage"), dict):
+                    usage = _normalize_provider_usage(data["usage"])
+                choices = data.get("choices") or []
+                if not choices or not isinstance(choices[0], dict):
+                    continue
+                choice = choices[0]
+                if isinstance(choice.get("finish_reason"), str):
+                    finish_reason = choice["finish_reason"]
+                delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+
+                reasoning_piece = _extract_reasoning(delta)
+                if reasoning_piece:
+                    reasoning_parts.append(reasoning_piece)
+                    if on_delta is not None:
+                        on_delta(reasoning_piece, "reasoning")
+
+                content_piece = delta.get("content")
+                if isinstance(content_piece, str) and content_piece:
+                    content_parts.append(content_piece)
+                    if on_delta is not None:
+                        on_delta(content_piece, "content")
+
+                delta_calls = delta.get("tool_calls") or []
+                if isinstance(delta_calls, list):
+                    for pos, tc in enumerate(delta_calls):
+                        if not isinstance(tc, dict):
+                            continue
+                        idx = tc.get("index")
+                        slot_key = idx if isinstance(idx, int) else pos
+                        slot = tc_acc.setdefault(slot_key, {"id": "", "name": "", "arguments": ""})
+                        if isinstance(tc.get("id"), str) and tc["id"]:
+                            slot["id"] += tc["id"]
+                        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                        if isinstance(fn.get("name"), str) and fn["name"]:
+                            slot["name"] += fn["name"]
+                        if isinstance(fn.get("arguments"), str) and fn["arguments"]:
+                            slot["arguments"] += fn["arguments"]
+
+        tool_calls = [
+            _parse_tool_call(slot["id"], slot["name"], slot["arguments"])
+            for _, slot in sorted(tc_acc.items())
+        ]
+        return LLMCompletion(
+            content="".join(content_parts),
+            reasoning_content="".join(reasoning_parts),
+            tool_calls=tool_calls,
+            finish_reason=finish_reason,
+            usage=usage,
+        )
 
     async def close(self) -> None:
         await self.client.aclose()

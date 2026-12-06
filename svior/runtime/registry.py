@@ -8,8 +8,6 @@ import json
 import re
 from typing import Any, Literal, Protocol
 
-from langchain_core.tools import StructuredTool
-
 from ..config import GovernanceConfig, PolicyRule
 from ..governance import BUILTIN_CANONICAL_NAMES, Governance, READ_ONLY_TOOLS, decide_tool
 from ..types import Decision
@@ -203,15 +201,15 @@ class ToolRegistry:
         permitted: list[ToolDescriptor],
         *,
         lazy_schema_threshold: int = 12,
-    ) -> tuple[list[StructuredTool], str, dict[str, ToolDescriptor], dict[str, ToolDescriptor]]:
-        """Build LangChain StructuredTools for a run.
+    ) -> tuple[list[dict[str, Any]], str, dict[str, ToolDescriptor], dict[str, ToolDescriptor]]:
+        """Build OpenAI function tool schemas for a run.
 
         When the number of external (mcp / node) tools exceeds
         ``lazy_schema_threshold``, external schemas are omitted from the tool
         definitions and replaced with a compact static catalog + ``describe_tool``
         and ``call_tool`` meta-tools to preserve context budget and KV-Cache.
 
-        Returns ``(lc_tools, catalog_prompt, bound_descriptors, deferred_descriptors)``.
+        Returns ``(tool_schemas, catalog_prompt, bound_descriptors, deferred_descriptors)``.
         """
         core = [d for d in permitted if d.namespace in {"cloud", "memory", "task", "web"}]
         external = [d for d in permitted if d.namespace not in {"cloud", "memory", "task", "web"}]
@@ -223,11 +221,11 @@ class ToolRegistry:
 
         bound_map: dict[str, ToolDescriptor] = {}
         deferred_map: dict[str, ToolDescriptor] = {}
-        lc_tools: list[StructuredTool] = []
+        tool_schemas: list[dict[str, Any]] = []
 
         for desc in direct_descs:
             bound_map[desc.wire_name] = desc
-            lc_tools.append(self._make_lc_tool(desc))
+            tool_schemas.append(self._to_openai_tool(desc))
 
         catalog_prompt = ""
         if deferred_descs:
@@ -283,48 +281,9 @@ class ToolRegistry:
             )
             bound_map[desc_meta.wire_name] = desc_meta
             bound_map[call_meta.wire_name] = call_meta
+            tool_schemas.append(self._to_openai_tool(desc_meta))
+            tool_schemas.append(self._to_openai_tool(call_meta))
 
-            async def _describe(tool_name: str = "") -> str:
-                target = deferred_map.get(str(tool_name).strip())
-                if target is None:
-                    raise ValueError(f"Deferred tool not found or not permitted: {tool_name}")
-                payload = {
-                    "canonical_name": target.canonical_name,
-                    "wire_name": target.wire_name,
-                    "description": target.description,
-                    "availability": target.availability,
-                    "read_only": target.read_only,
-                    "high_risk": target.high_risk,
-                    "parameters": target.parameters,
-                }
-                return json.dumps({"ok": True, "output": json.dumps(payload, ensure_ascii=False)}, ensure_ascii=False)
-
-            async def _call(tool_name: str = "", arguments: dict[str, Any] | None = None) -> str:
-                target = deferred_map.get(str(tool_name).strip())
-                if target is None:
-                    raise ValueError(f"Deferred tool not found or not permitted: {tool_name}")
-                call_args = arguments if isinstance(arguments, dict) else {}
-                ok, output = await self.execute(target.wire_name, call_args)
-                return json.dumps({"ok": ok, "output": output}, ensure_ascii=False)
-
-            lc_tools.append(
-                StructuredTool.from_function(
-                    coroutine=_describe,
-                    name=desc_meta.wire_name,
-                    description=desc_meta.description,
-                    args_schema=desc_meta.parameters,
-                    infer_schema=False,
-                )
-            )
-            lc_tools.append(
-                StructuredTool.from_function(
-                    coroutine=_call,
-                    name=call_meta.wire_name,
-                    description=call_meta.description,
-                    args_schema=call_meta.parameters,
-                    infer_schema=False,
-                )
-            )
             lines = [desc.summary_line() for desc in deferred_descs]
             catalog_prompt = (
                 "\nExternal Tools Catalog (on-demand schemas — call describe_tool(tool_name) to inspect "
@@ -332,19 +291,46 @@ class ToolRegistry:
                 + "\n".join(lines)
             )
 
-        return lc_tools, catalog_prompt, bound_map, deferred_map
+        return tool_schemas, catalog_prompt, bound_map, deferred_map
 
-    def _make_lc_tool(self, desc: ToolDescriptor) -> StructuredTool:
-        wire_name = desc.wire_name
+    async def execute_bound(
+        self,
+        wire_name: str,
+        args: dict[str, Any],
+        deferred_map: dict[str, ToolDescriptor] | None = None,
+    ) -> tuple[bool, str]:
+        """Execute a bound tool, including lazy-loading meta-tools ``describe_tool`` and ``call_tool``."""
+        if wire_name == "describe_tool":
+            target_key = str(args.get("tool_name") or "").strip()
+            target = (deferred_map or {}).get(target_key)
+            if target is None:
+                raise ValueError(f"Deferred tool not found or not permitted: {target_key}")
+            payload = {
+                "canonical_name": target.canonical_name,
+                "wire_name": target.wire_name,
+                "description": target.description,
+                "availability": target.availability,
+                "read_only": target.read_only,
+                "high_risk": target.high_risk,
+                "parameters": target.parameters,
+            }
+            return True, json.dumps(payload, ensure_ascii=False)
+        if wire_name == "call_tool":
+            target_key = str(args.get("tool_name") or "").strip()
+            target = (deferred_map or {}).get(target_key)
+            if target is None:
+                raise ValueError(f"Deferred tool not found or not permitted: {target_key}")
+            call_args = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
+            return await self.execute(target.wire_name, call_args)
+        return await self.execute(wire_name, args)
 
-        async def _adapter(**args: Any) -> str:
-            ok, output = await self.execute(wire_name, args)
-            return json.dumps({"ok": ok, "output": output}, ensure_ascii=False)
-
-        return StructuredTool.from_function(
-            coroutine=_adapter,
-            name=wire_name,
-            description=desc.description or desc.canonical_name,
-            args_schema=normalize_parameters_schema(desc.parameters),
-            infer_schema=False,
-        )
+    @staticmethod
+    def _to_openai_tool(desc: ToolDescriptor) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": desc.wire_name,
+                "description": desc.description or desc.canonical_name,
+                "parameters": normalize_parameters_schema(desc.parameters),
+            },
+        }

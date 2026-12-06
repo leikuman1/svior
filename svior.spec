@@ -15,11 +15,7 @@ _ssl_dlls = [(str(p), '.') for pattern in ('libcrypto-*.dll', 'libssl-*.dll')
 # Keep this explicit: recursive collection would include unused provider extras.
 datas = [(str(root / 'assets' / 'image' / 'background.png'), 'assets/image'),
          (str(root / 'svior' / 'web' / 'static'), 'svior/web/static')]
-for distribution in (
-    'deepagents', 'langchain', 'langchain-core', 'langchain-openai',
-    'langgraph', 'langgraph-checkpoint', 'langgraph-checkpoint-sqlite',
-    'langgraph-prebuilt', 'langgraph-sdk', 'langsmith', 'urllib3',
-):
+for distribution in ('openai', 'fastapi', 'httpx', 'uvicorn'):
     datas += copy_metadata(distribution)
 
 a = Analysis(
@@ -28,8 +24,6 @@ a = Analysis(
     binaries=_ssl_dlls,
     datas=datas,
     hiddenimports=['svior.web', 'websockets.asyncio.client',
-                   # tiktoken discovers this namespace plugin with pkgutil/importlib.
-                   'tiktoken_ext.openai_public', 'langgraph.checkpoint.sqlite.aio',
                    # uvicorn resolves loop/protocol/lifespan implementations by name.
                    'uvicorn.loops.auto', 'uvicorn.loops.asyncio',
                    'uvicorn.protocols.http.auto', 'uvicorn.protocols.http.h11_impl',

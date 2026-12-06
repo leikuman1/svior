@@ -89,7 +89,7 @@ async def test_framework_compaction_is_metered_and_run_private(engine, tmp_path)
     assert summaries
     assert result["usage"]["calls"] == len(normal_calls) + len(summaries)
     assert result["usage"]["total_tokens"] == 13 * result["usage"]["calls"]
-    assert any("conversation_history" in json.dumps(body["messages"]) for body in normal_calls)
+    assert any("[Earlier conversation compacted]" in json.dumps(body["messages"]) for body in normal_calls)
     assert not (tmp_path / "conversation_history").exists()
     assert result["artifacts"] == []
     # No checkpointer or global backend is reused across invocations.

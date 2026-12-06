@@ -1,14 +1,12 @@
 """Auto only handles exact read-only queries without invoking a subprocess."""
-from types import SimpleNamespace
-
 import pytest
-from langchain_core.messages import ToolMessage
 
 from svior.autoperm import safe_query
 from svior.config import GovernanceConfig, PolicyRule
 from svior.governance import Governance
 from svior.runtime.approvals import ApprovalManager
-from svior.runtime.middleware import RuntimeMiddleware
+from svior.runtime.llm import ParsedToolCall
+from svior.runtime.loop import ReActRunner, ToolCallOutcome
 from svior.runtime.tools import ToolRunner
 
 
@@ -33,18 +31,18 @@ async def test_auto_is_local_bounded_and_audited(tmp_path):
             approvals.resolve(data["id"], False)
 
     def guard(local=True, rule=None, session="local:web:test"):
-        return RuntimeMiddleware(client=None, model="", usage={}, token_limit=1, turns=1,
+        return ReActRunner(client=None, model="", usage={}, token_limit=1, turns=1,
             budget=8000, allowed={"glob", "bash"}, rule=rule or PolicyRule(), runner=ToolRunner(tmp_path),
             approvals=approvals, governance=governance, session_id=session, task_id=None, run_id="run",
             emit=emit, redact=lambda value: value, auto_local=local, rules_revision=governance.rules_revision)
 
-    async def invoke(middleware, command="ls"):
-        async def handler(_):
+    async def invoke(react, command="ls"):
+        async def executor(_name, _args):
             pytest.fail("A subprocess must never run in this test")
 
-        result = await middleware.awrap_tool_call(SimpleNamespace(tool_call={
-            "name": "bash", "args": {"command": command}, "id": "call"}), handler)
-        assert isinstance(result, ToolMessage)
+        tc = ParsedToolCall(id="call", name="bash", arguments_raw="", arguments={"command": command})
+        result = await react.execute_tool_call(tc, executor=executor)
+        assert isinstance(result, ToolCallOutcome)
         return result
 
     assert (await invoke(guard())).status == "error"

@@ -23,7 +23,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = ROOT / "dist" / "hub" / "svior.exe"
-FRAMEWORKS = ("deepagents", "langchain", "langchain-openai")
+FRAMEWORKS = ("openai", "fastapi", "httpx")
 
 
 def main() -> int:

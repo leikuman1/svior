@@ -1,9 +1,9 @@
 # Svior — 个人智能体中枢
 
-面向个人长期协作场景的轻量 AI Agent 中枢，采用 **Python（FastAPI / Deep Agents / SQLite WAL）+ React / TypeScript / Vite** 架构，配套原生 Rust/Tauri 桌面端（`svior-desktop`），聚焦 **KV-Cache 友好的长上下文引擎、Tailscale 私网直连边缘节点、四层作用域隔离记忆、细粒度权限治理与轻量异步任务编排**（支持飞书官方长连接通道与云端 MCP 扩展）。
+面向个人长期协作场景的轻量 AI Agent 中枢，采用 **Python（FastAPI / 原生 OpenAI SDK ReAct 运行时 / SQLite WAL）+ React / TypeScript / Vite** 架构，配套原生 Rust/Tauri 桌面端（`svior-desktop`），聚焦 **KV-Cache 友好的长上下文引擎、Tailscale 私网直连边缘节点、四层作用域隔离记忆、细粒度权限治理与轻量异步任务编排**（支持飞书官方长连接通道与云端 MCP 扩展）。
 
-> **工程验证现状**（详见 [Phase 36 顶层 Prompt 与 SOUL.md 验收记录](docs/backend/phase-36-system-prompt-and-soul.md)）：
-> - 后端全量回归：**`304 passed, 9 skipped`**（`uv run pytest -q`，覆盖运行时中间件、WAL 上下文压缩、顶层 Prompt & `SOUL.md`、边缘节点 RPC、飞书渠道、MCP、轻量编排与 Worktree 隔离）；
+> **工程验证现状**（详见 [Phase 40 原生 OpenAI SDK ReAct 循环验收记录](docs/backend/phase-40-native-openai-react-loop.md)）：
+> - 后端全量回归：**`321 passed, 9 skipped`**（`uv run pytest -q`，覆盖原生 OpenAI SDK ReAct 循环、同轮思考续传、WAL 上下文压缩、顶层 Prompt & `SOUL.md`、边缘节点 RPC、飞书渠道、MCP、轻量编排与 Worktree 隔离）；
 > - 前端构建：`npm run check` 零类型错误，`npm run build` 产出至 `svior/web/static/`，桌面（`1440×900` 浅/深双色）与移动（`390×844`）双视口实机验收通过；
 > - 支持离线全链路烟测（`--diagnose` / `--framework-smoke`）、Tailscale 私网 HTTPS/WSS 免 Token 直连与 Debian 12 `systemd` 单机部署。
 
@@ -27,7 +27,7 @@ flowchart TB
     end
 
     subgraph Runtime["高韧性运行时与轻量编排"]
-        MW["Deep Agents + RuntimeMiddleware\n128K/100K 前缀保留压缩 · 预算预扣 · 上下文快照"]
+        MW["原生 OpenAI SDK ReActRunner\n128K/100K 前缀保留压缩 · 同轮思考续传 · 上下文快照"]
         Prompts["prompts.py + context_guard.py\n静态 System 前缀 · env_fingerprint 事件提醒"]
         Tools["ToolRegistry\nCloud / Memory / Task / MCP(按需) / Edge Node"]
         Orch["轻量单执行器 Orchestrator\nSQLite 租约栅栏 · Git Worktree 隔离 · waiting_node 自动唤醒"]
@@ -62,7 +62,7 @@ flowchart TB
 | 模块 | 解决的工程问题 | 核心实现与源码入口 |
 | --- | --- | --- |
 | **长上下文与 KV-Cache 保护** | 滑窗截断破坏缓存命中、长对话溢出、历史锚定导致误判离线 | SQLite WAL 写穿 `context_entries` 日志 + 128K/100K Prefix-Preserving 摘要检查点 + `env_fingerprint` 事件驱动 `<system-reminder>`（[`svior/context.py`](svior/context.py)、[`svior/context_guard.py`](svior/context_guard.py)、[`svior/runtime/prompts.py`](svior/runtime/prompts.py)） |
-| **高韧性运行时与实时可观测** | 工具循环失控、推理过程泄漏进历史、上下文黑盒难排查 | `RuntimeMiddleware` 预算预扣与串行化、仅前端流式 `reasoning` 思考链、去重压缩的 Context Window 调试快照与前端 SWR 缓存（[`svior/runtime/middleware.py`](svior/runtime/middleware.py)、[`svior/context_debug.py`](svior/context_debug.py)） |
+| **高韧性运行时与实时可观测** | 工具循环失控、推理过程泄漏进历史、上下文黑盒难排查 | `ReActRunner` 预算预扣与顺序执行、同轮 `reasoning_content` 续传与跨轮剥离、去重压缩的 Context Window 调试快照与前端 SWR 缓存（[`svior/runtime/loop.py`](svior/runtime/loop.py)、[`svior/context_debug.py`](svior/context_debug.py)） |
 | **统一工具层与边缘节点** | 多源工具 Schema 撑爆上下文、跨机访问本机文件难保安全 | `ToolRegistry` 统一管理内置/MCP/边缘节点工具与按需加载；`NodeRegistry` 支持 Tailscale Serve 零 Token 鉴权、反向 WSS 挂载与顶号立即 fail-fast（[`svior/runtime/registry.py`](svior/runtime/registry.py)、[`svior/runtime/mcp_client.py`](svior/runtime/mcp_client.py)、[`svior/nodes.py`](svior/nodes.py)） |
 | **轻量任务编排与 Worktree 隔离** | 后台任务冲突、误改主工作区、设备离线任务直接失败 | 轻量单执行器 `Orchestrator` 支持 SQLite owner/generation 租约栅栏、可选 detached Git Worktree 隔离、崩溃转 `takeover` 与 `waiting_node` 离线挂起自动续跑（[`svior/orchestration/orchestrator.py`](svior/orchestration/orchestrator.py)、[`svior/orchestration/worktree.py`](svior/orchestration/worktree.py)） |
 | **模块化存储与服务分层** | 单文件膨胀难以维护、热重载配置与消息投递耦合 | `svior/storage/` 按领域拆分 5 个子模块；`app.py` 拆分为 `settings_service.py`（校验/热重载/脱敏）与 `chat_router.py`（消息路由/飞书防抖/投递对账） |
@@ -76,7 +76,7 @@ flowchart TB
 svior/
 ├─ svior/
 │  ├─ storage/          # SQLite WAL 分层存储（base / sessions / tasks / memory / context_log）
-│  ├─ runtime/          # Deep Agents 引擎、prompts.py、middleware、LLM 熔断、ToolRegistry、MCP Client
+│  ├─ runtime/          # 原生 OpenAI SDK ReAct 引擎（engine / loop / llm）、prompts.py、ToolRegistry、MCP Client
 │  ├─ orchestration/    # 轻量单执行器异步编排器与 Git Worktree 隔离
 │  ├─ channels/         # 本地会话通道（LocalChannel）与飞书长连接通道（FeishuChannel）
 │  ├─ web/              # FastAPI 路由、WebSocket 事件流与构建后的前端静态资源
@@ -143,7 +143,7 @@ npm run dev     # 本地热重载开发服务器（代理 /api 与 /health 至 1
 ## 阶段演进与技术文档
 
 <details>
-<summary>展开查看当前架构文档（Phase 24 – Phase 39）与专题沉淀</summary>
+<summary>展开查看当前架构文档（Phase 24 – Phase 40）与专题沉淀</summary>
 
 - [Phase 24 静态 System 前缀、模型自主记忆工具与 Eval 基线](docs/backend/phase-24-cache-memory-evals.md)（[实模评测报告](docs/evals/phase-24-live-eval.md)）
 - [Phase 25 编排松绑、产品大瘦身、三档权限与 Lucide 图标升级](docs/backend/phase-25-slim-orchestration-permissions.md)
@@ -160,6 +160,7 @@ npm run dev     # 本地热重载开发服务器（代理 /api 与 /health 至 1
 - [Phase 37 统一对话模块、飞书多会话与双端推送同步及首屏启动加速](docs/backend/phase-37-conversations-sync-and-perf.md)
 - [Phase 38 接入 DeepSeek 官方联网搜索与网页抓取工具（web_search / web_fetch）](docs/backend/phase-38-deepseek-web-tools.md)
 - [Phase 39 服务端冗余清理、隐患加固与热点函数拆解](docs/backend/phase-39-backend-cleanup-and-hardening.md)
+- [Phase 40 移除 Deep Agents / LangChain，切换为官方 OpenAI SDK 原生 ReAct 循环](docs/backend/phase-40-native-openai-react-loop.md)
 - [重点 Bug 与排查记录](docs/bugs/README.md)
 - [性能优化报告：上下文窗口切换与首屏冷启动](docs/performance/context-debug-and-startup-optimization.md)
 - [评测报告：System Prompt vs Tool Schema 消融实验](docs/evals/phase-37-prompt-vs-schema-ablation.md)

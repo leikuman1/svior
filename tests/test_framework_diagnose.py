@@ -12,7 +12,7 @@ async def test_diagnose_reports_frameworks_with_isolated_storage(tmp_path, capsy
     assert await _diagnose(str(path)) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["storage"] == "ok"
-    assert result["frameworks"]["deepagents"] == "0.7.34"
-    assert "langchain" in result["frameworks"]
-    assert "langchain-openai" in result["frameworks"]
+    assert "openai" in result["frameworks"]
+    assert "fastapi" in result["frameworks"]
+    assert "httpx" in result["frameworks"]
     assert (tmp_path / "state" / "svior.db").is_file()

@@ -44,13 +44,13 @@ def main() -> int:
 async def _diagnose(config_path):
     import platform
     import sqlite3
+    from importlib.metadata import version
+    from openai import AsyncOpenAI
     from .config import SviorConfig
     from .storage import Storage
-    from importlib.metadata import version
-    from deepagents import create_deep_agent
-    from langchain_openai import ChatOpenAI
-    frameworks = {name: version(name) for name in (
-        "deepagents", "langchain", "langchain-openai")}
+
+    _ = AsyncOpenAI
+    frameworks = {name: version(name) for name in ("openai", "fastapi", "httpx")}
     config = SviorConfig.load(config_path)
     path = config.resolve_data_dir() / "svior.db"
     storage = Storage(path)
