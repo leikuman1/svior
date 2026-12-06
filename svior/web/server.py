@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
-import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -22,43 +21,14 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from ..secrets import collect_config_secrets, is_sensitive_key, redact_secrets
 from ..types import to_json
 
 _REDACT_HINTS = ("authorization", "api_key", "bearer", "token=")
 
 
-def _collect_secrets(config) -> list[str]:
-    from ..runtime.mcp_client import is_sensitive_key
-    secrets = []
-    for section in ("llm", "embedding", "executor"):
-        value = getattr(config, section, None)
-        if value is not None and getattr(value, "api_key", None):
-            secrets.append(value.api_key)
-    if getattr(config, "feishu", None) and config.feishu.resolve_secret():
-        secrets.append(config.feishu.resolve_secret())
-    if getattr(config, "nodes", None) and config.nodes.resolve_token():
-        secrets.append(config.nodes.resolve_token())
-    mcp_cfg = getattr(config, "mcp", None)
-    if mcp_cfg is not None:
-        for srv in getattr(mcp_cfg, "servers", []) or []:
-            if getattr(srv, "auth_token", None):
-                secrets.append(srv.auth_token)
-            for h_key, h_val in (getattr(srv, "headers", None) or {}).items():
-                if h_val and is_sensitive_key(h_key):
-                    secrets.append(h_val)
-            for e_val in (getattr(srv, "env", None) or {}).values():
-                if e_val and len(e_val) >= 6 and not e_val.startswith("${"):
-                    secrets.append(e_val)
-    if getattr(config, "llm", None):
-        secrets.append(config.llm.resolve_key())
-    secrets.append(os.environ.get("SVIOR_EMBED_API_KEY", "").strip())
-    return [s for s in secrets if s]
-
-
 def _hide(text: str, secrets: list[str]) -> str:
-    for secret in secrets:
-        text = text.replace(secret, "[已隐藏]")
-    return text
+    return redact_secrets(text, secrets, "[已隐藏]")
 
 
 def _redact(text: str, secrets: list[str]) -> str:
@@ -108,10 +78,10 @@ def create_server(app, *, static_dir: Path | None = None, manage_lifecycle: bool
                 response.headers["Cache-Control"] = "no-cache"
         return response
 
-    initial_secrets = set(_collect_secrets(app.config))
+    initial_secrets = set(collect_config_secrets(app.config))
 
     def current_secrets() -> list[str]:
-        return sorted(initial_secrets.union(_collect_secrets(app.config),
+        return sorted(initial_secrets.union(collect_config_secrets(app.config),
                        getattr(app, "settings_secrets", ())), key=len, reverse=True)
 
     def redact(text: str) -> str:
@@ -178,7 +148,6 @@ def create_server(app, *, static_dir: Path | None = None, manage_lifecycle: bool
         if "nodes" in public:
             public["nodes"]["token_configured"] = bool(saved.nodes.resolve_token())
         if "mcp" in public and isinstance(public["mcp"].get("servers"), list):
-            from ..runtime.mcp_client import is_sensitive_key
             sanitized_servers = []
             for srv in public["mcp"]["servers"]:
                 entry = dict(srv)
@@ -305,7 +274,7 @@ def create_server(app, *, static_dir: Path | None = None, manage_lifecycle: bool
 
     @web.post("/api/memories")
     async def add_memory(request: Request):
-        body = await request.json()
+        body = await object_body(request)
         return wire(await facade("add_memory")(
             content=body.get("content", ""), layer=body.get("layer", "preference")))
 
@@ -315,7 +284,7 @@ def create_server(app, *, static_dir: Path | None = None, manage_lifecycle: bool
 
     @web.post("/api/identity/bindings")
     async def bind_identity(request: Request):
-        body = await request.json()
+        body = await object_body(request)
         return await facade("bind_identity")(channel=body.get("channel", "feishu"),
             external_id=body.get("external_id", ""), principal=body.get("principal", "owner"))
 

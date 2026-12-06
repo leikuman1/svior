@@ -109,12 +109,13 @@ class MemoryStorageMixin:
                     ).fetchall()
             except sqlite3.OperationalError:
                 return []
-            out = []
-            for (memid,) in rows:
-                r = c.execute("SELECT * FROM memories WHERE id=?", (memid,)).fetchone()
-                if r:
-                    out.append(self._row_to_memory(r))
-            return out
+            if not rows:
+                return []
+            ordered_ids = [memid for (memid,) in rows]
+            marks = ",".join("?" for _ in ordered_ids)
+            fetched = c.execute(f"SELECT * FROM memories WHERE id IN ({marks})", ordered_ids).fetchall()
+            by_id = {r[0]: self._row_to_memory(r) for r in fetched}
+            return [by_id[mid] for mid in ordered_ids if mid in by_id]
 
         return await self._run(fn)
 

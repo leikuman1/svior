@@ -6,7 +6,6 @@ import asyncio
 import json
 import logging
 import signal
-import sys
 
 
 def main() -> int:

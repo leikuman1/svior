@@ -574,6 +574,34 @@ class Orchestrator:
                 run_id,
             )
 
+    @staticmethod
+    def _interrupt_running_stages(
+        records: dict,
+        task_id: str,
+        reason: str,
+        run_state: RunState,
+    ) -> tuple[Optional[str], list[Run]]:
+        run_id = None
+        runs: list[Run] = []
+        for stage in (records.get("stages") or {}).values():
+            if stage.get("status") == "running":
+                ended = now()
+                stage.update(status="interrupted", ended_at=ended, error=reason)
+                run_id = stage.get("run_id")
+                if run_id:
+                    runs.append(
+                        Run(
+                            id=run_id,
+                            task_id=task_id,
+                            state=run_state,
+                            started_at=stage.get("started_at"),
+                            ended_at=ended,
+                            result={"accepted": False, "error": reason},
+                            worker=stage.get("owner", ""),
+                        )
+                    )
+        return run_id, runs
+
     async def _interrupt(self, task_id: str, target: TaskState, reason: str) -> bool:
         claim = await self.storage.claim_task(task_id, f"interrupt-{uuid.uuid4().hex}")
         if claim is None or claim.state in TERMINAL_STATES:
@@ -582,24 +610,7 @@ class Orchestrator:
         cancel = self._cancel_events.get(task_id)
         try:
             records = await self._load_records(task_id) or self._init_records(claim)
-            run_id = None
-            runs: list[Run] = []
-            for stage in (records.get("stages") or {}).values():
-                if stage.get("status") == "running":
-                    stage.update(status="interrupted", ended_at=now(), error=reason)
-                    run_id = stage.get("run_id")
-                    if run_id:
-                        runs.append(
-                            Run(
-                                id=run_id,
-                                task_id=task_id,
-                                state=RunState.cancelled,
-                                started_at=stage.get("started_at"),
-                                ended_at=now(),
-                                result={"accepted": False, "error": reason},
-                                worker=stage.get("owner", ""),
-                            )
-                        )
+            run_id, runs = self._interrupt_running_stages(records, task_id, reason, RunState.cancelled)
             await self._close_task(
                 claim,
                 target,
@@ -623,24 +634,7 @@ class Orchestrator:
             if task is None or task.state in TERMINAL_STATES:
                 return
             records = await self._load_records(task_id) or self._init_records(task)
-            run_id = None
-            runs: list[Run] = []
-            for stage in (records.get("stages") or {}).values():
-                if stage.get("status") == "running":
-                    stage.update(status="interrupted", ended_at=now(), error=reason)
-                    run_id = stage.get("run_id")
-                    if run_id:
-                        runs.append(
-                            Run(
-                                id=run_id,
-                                task_id=task_id,
-                                state=RunState.error,
-                                started_at=stage.get("started_at"),
-                                ended_at=now(),
-                                result={"accepted": False, "error": reason},
-                                worker=stage.get("owner", ""),
-                            )
-                        )
+            run_id, runs = self._interrupt_running_stages(records, task_id, reason, RunState.error)
             await self._close_task(
                 task,
                 TaskState.takeover,

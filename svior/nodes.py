@@ -35,7 +35,6 @@ logger = logging.getLogger(__name__)
 
 _NODE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
 _MANIFESTS_KV_KEY = "nodes:known_manifests"
-_OUTBOX_PREFIX = "nodes:outbox:"
 
 NodeOnlineHook = Callable[[str], Awaitable[None]]
 
@@ -330,7 +329,16 @@ class NodeRegistry:
                 return
             conn = await self._register_hello(ws, first)
             while True:
-                raw = await ws.receive_text()
+                hb_timeout = max(0.05, float(self.config.heartbeat_timeout or 90.0))
+                try:
+                    raw = await asyncio.wait_for(ws.receive_text(), timeout=hb_timeout)
+                except TimeoutError:
+                    logger.warning("Edge node '%s' heartbeat timed out after %gs", conn.node_id, hb_timeout)
+                    try:
+                        await ws.close(code=1001, reason="Heartbeat timeout")
+                    except Exception:
+                        pass
+                    break
                 frame = json.loads(raw)
                 if not isinstance(frame, dict):
                     continue
@@ -422,23 +430,6 @@ class NodeRegistry:
             raise ValueError(f"Unknown edge node tool: {wire_name}")
         action_id = new_id("act")
         if not self.is_online(desc.node_id):
-            if self.storage is not None:
-                try:
-                    await self.storage.kv_set(
-                        _OUTBOX_PREFIX + action_id,
-                        json.dumps(
-                            {
-                                "action_id": action_id,
-                                "node_id": desc.node_id,
-                                "canonical_name": desc.canonical_name,
-                                "tool": desc.remote_name,
-                                "created_at": now(),
-                            },
-                            ensure_ascii=False,
-                        ),
-                    )
-                except Exception:
-                    pass
             raise NodeOfflineError(desc.node_id, desc.canonical_name, action_id, args)
         result = await self._rpc(
             desc.node_id,

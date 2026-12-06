@@ -194,7 +194,6 @@ class ChannelMessage:
     channel: str                       # "feishu" | "local"
     chat_id: str                       # group id / user id / "desktop"
     sender_id: str                     # user id / "local-user"
-    sender_name: str = ""
     text: str = ""
     ts: float = field(default_factory=now)
     is_group: bool = False
@@ -218,26 +217,10 @@ class DeliveryReceipt:
 
 
 @dataclass
-class ToolSpec:
-    name: str
-    description: str
-    parameters: dict[str, Any] = field(default_factory=dict)  # JSON schema
-
-
-@dataclass
 class ToolCallRequest:
     id: str
     name: str
     arguments: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass
-class ToolResultData:
-    call_id: str
-    ok: bool
-    output: str = ""
-    error: str = ""
-    meta: dict[str, Any] = field(default_factory=dict)
 
 
 class Decision(str, enum.Enum):
@@ -258,16 +241,6 @@ class ApprovalRequest:
     created_at: float = field(default_factory=now)
     resolved: bool = False
     decision: Optional[str] = None     # "allow" | "deny"
-
-
-@dataclass
-class QuotaSnapshot:
-    source: str                        # "llm:primary" | ...
-    remaining: Optional[int] = None
-    limit: Optional[int] = None
-    reset_at: Optional[float] = None
-    degraded: bool = False
-    note: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -293,19 +266,3 @@ class MemoryRecord:
     last_hit_at: float = field(default_factory=now)
     hits: int = 0
     weight: float = 1.0                  # base weight; recall applies decay
-
-
-# ---------------------------------------------------------------------------
-# Runtime status (for UI / observability)
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class RuntimeStatus:
-    running: bool = False
-    paused: bool = False
-    components: dict[str, str] = field(default_factory=dict)   # name -> state
-    sessions_active: int = 0
-    tasks_active: int = 0
-    token_total: int = 0
-    cost_estimate: float = 0.0

@@ -14,13 +14,7 @@ from .chat_router import ChatRouter
 from .config import SviorConfig
 from .conversations import ConversationService
 from .sessions import session_route, web_session_id
-from .settings_service import (
-    RESTART_FIELDS as _RESTART_FIELDS,
-    SETTINGS_SECTIONS as _SETTINGS_SECTIONS,
-    SettingsService,
-    validate_patch,
-    validate_settings,
-)
+from .settings_service import SettingsService
 from .storage import Storage
 from .types import ChannelMessage, Event, EventKind, MemoryLayer, TaskState, new_id, to_json
 
@@ -70,18 +64,6 @@ class SviorApp:
     @property
     def _active_chats(self) -> set[asyncio.Task]:
         return self._router.active_chats
-
-    @property
-    def _chat_runs(self) -> dict[str, tuple[str, str]]:
-        return self._router.chat_runs
-
-    @classmethod
-    def _validate_patch(cls, target, patch):
-        return validate_patch(target, patch)
-
-    @staticmethod
-    def _validate_settings(cfg):
-        return validate_settings(cfg)
 
     # -- lifecycle ----------------------------------------------------------
     async def start(self):
@@ -273,9 +255,6 @@ class SviorApp:
         )
 
     async def _execute(self, **kwargs):
-        return await self._raw_execute(**kwargs)
-
-    async def _raw_execute(self, **kwargs):
         task_id = kwargs.get("task_id")
         task = await self.storage.get_task(task_id) if task_id else None
         origin = task.origin if task else {}
@@ -294,9 +273,6 @@ class SviorApp:
     async def _handle_message(self, message: ChannelMessage):
         return await self._router.handle_message(message)
 
-    async def _send(self, channel: str, chat_id: str, text: str, association: dict | None = None):
-        return await self._router.send(channel, chat_id, text, association=association)
-
     async def _approval_event(self, event: Event):
         return await self._router.on_approval_event(event)
 
@@ -307,9 +283,6 @@ class SviorApp:
         return await self._router.deliver_task(task_id)
 
     # -- web / facade methods -----------------------------------------------
-    async def _session_output(self, item: dict) -> dict:
-        return await self.conversations.session_output(item)
-
     async def list_sessions(self, cursor: str = "", limit: int = 30):
         return await self.conversations.list_sessions(cursor, limit)
 

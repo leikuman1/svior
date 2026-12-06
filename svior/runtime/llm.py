@@ -131,7 +131,6 @@ class SviorChatOpenAI(ChatOpenAI):
         try:
             stream_response = raw_response.parse()
             async with stream_response as response:
-                is_first_chunk = True
                 async for chunk in _astream_with_chunk_timeout(
                     response,
                     self.stream_chunk_timeout,
@@ -177,7 +176,6 @@ class SviorChatOpenAI(ChatOpenAI):
                             chunk=generation_chunk,
                             logprobs=logprobs,
                         )
-                    is_first_chunk = False
                     yield generation_chunk
         except openai.BadRequestError as exc:
             _handle_openai_bad_request(exc)

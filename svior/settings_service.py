@@ -11,6 +11,7 @@ from dataclasses import asdict
 from urllib.parse import urlsplit
 
 from .config import McpServerConfig, PolicyRule, SviorConfig, _merge, dataclass_like
+from .secrets import collect_config_secrets
 from .types import Event, EventKind
 
 SETTINGS_SECTIONS = {
@@ -302,27 +303,4 @@ class SettingsService:
             return result
 
     def _collect_secrets(self, *configs: SviorConfig) -> None:
-        from .runtime.mcp_client import is_sensitive_key
-
-        for cfg in configs:
-            self.secrets.update(
-                filter(
-                    None,
-                    [
-                        cfg.llm.resolve_key(),
-                        cfg.embedding.api_key,
-                        cfg.feishu.resolve_secret(),
-                        cfg.nodes.resolve_token(),
-                        cfg.executor.api_key,
-                    ],
-                )
-            )
-            for srv in getattr(cfg.mcp, "servers", []) or []:
-                if srv.auth_token:
-                    self.secrets.add(srv.auth_token)
-                for h_key, h_val in (srv.headers or {}).items():
-                    if h_val and is_sensitive_key(h_key):
-                        self.secrets.add(h_val)
-                for e_val in (srv.env or {}).values():
-                    if e_val and len(e_val) >= 6 and not e_val.startswith("${"):
-                        self.secrets.add(e_val)
+        self.secrets.update(collect_config_secrets(*configs))

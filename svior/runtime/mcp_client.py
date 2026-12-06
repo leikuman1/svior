@@ -17,6 +17,7 @@ import httpx
 
 from ..bus import EventBus
 from ..config import McpConfig, McpServerConfig
+from ..secrets import is_sensitive_key
 from ..types import Event, EventKind
 from .registry import ToolDescriptor, normalize_parameters_schema, sanitize_wire_name
 from .tools import ToolRunner, bounded
@@ -25,13 +26,7 @@ logger = logging.getLogger(__name__)
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 _ENV_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-_SENSITIVE_KEY_HINTS = ("auth", "key", "token", "secret", "pass", "cookie", "cred")
 _SERVER_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
-
-
-def is_sensitive_key(key: str) -> bool:
-    lowered = key.lower()
-    return any(hint in lowered for hint in _SENSITIVE_KEY_HINTS)
 
 
 def is_valid_server_name(name: str) -> bool:
@@ -115,7 +110,49 @@ def _parse_sse_rpc(raw_text: str, expected_id: int) -> dict[str, Any]:
     raise RuntimeError("MCP SSE response contained no JSON-RPC payload.")
 
 
-class HttpMcpSession:
+class _BaseMcpSession:
+    """Shared JSON-RPC 2.0 MCP handshake, tool discovery and tool invocation."""
+
+    async def _rpc(self, method: str, params: dict[str, Any] | None = None, *, notify: bool = False) -> Any:
+        raise NotImplementedError
+
+    async def connect(self) -> list[dict[str, Any]]:
+        await self._rpc(
+            "initialize",
+            {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "svior", "version": "0.1.0"},
+            },
+        )
+        try:
+            await self._rpc("notifications/initialized", {}, notify=True)
+        except Exception:
+            pass
+        return await self.list_tools()
+
+    async def list_tools(self) -> list[dict[str, Any]]:
+        tools: list[dict[str, Any]] = []
+        cursor: str | None = None
+        for _ in range(10):
+            params = {"cursor": cursor} if cursor else {}
+            result = await self._rpc("tools/list", params)
+            if not isinstance(result, dict):
+                break
+            batch = result.get("tools") or []
+            if isinstance(batch, list):
+                tools.extend(item for item in batch if isinstance(item, dict))
+            cursor = result.get("nextCursor")
+            if not cursor or len(tools) >= 200:
+                break
+        return tools[:200]
+
+    async def call_tool(self, remote_name: str, arguments: dict[str, Any]) -> tuple[bool, str]:
+        result = await self._rpc("tools/call", {"name": remote_name, "arguments": arguments})
+        return _format_mcp_result(result)
+
+
+class HttpMcpSession(_BaseMcpSession):
     """Streamable HTTP / SSE MCP transport over httpx.AsyncClient."""
 
     def __init__(self, config: McpServerConfig, *, http_client: httpx.AsyncClient | None = None):
@@ -182,41 +219,6 @@ class HttpMcpSession:
                 raise RuntimeError(f"MCP error: {msg}")
             return body.get("result")
 
-    async def connect(self) -> list[dict[str, Any]]:
-        await self._rpc(
-            "initialize",
-            {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "svior", "version": "0.1.0"},
-            },
-        )
-        try:
-            await self._rpc("notifications/initialized", {}, notify=True)
-        except Exception:
-            pass
-        return await self.list_tools()
-
-    async def list_tools(self) -> list[dict[str, Any]]:
-        tools: list[dict[str, Any]] = []
-        cursor: str | None = None
-        for _ in range(10):
-            params = {"cursor": cursor} if cursor else {}
-            result = await self._rpc("tools/list", params)
-            if not isinstance(result, dict):
-                break
-            batch = result.get("tools") or []
-            if isinstance(batch, list):
-                tools.extend(item for item in batch if isinstance(item, dict))
-            cursor = result.get("nextCursor")
-            if not cursor or len(tools) >= 200:
-                break
-        return tools[:200]
-
-    async def call_tool(self, remote_name: str, arguments: dict[str, Any]) -> tuple[bool, str]:
-        result = await self._rpc("tools/call", {"name": remote_name, "arguments": arguments})
-        return _format_mcp_result(result)
-
     async def close(self) -> None:
         if self._client is not None and self._session_id and self.config.url.strip():
             try:
@@ -228,7 +230,7 @@ class HttpMcpSession:
             self._client = None
 
 
-class StdioMcpSession:
+class StdioMcpSession(_BaseMcpSession):
     """Newline-delimited JSON-RPC 2.0 MCP transport over local stdio subprocess."""
 
     def __init__(self, config: McpServerConfig):
@@ -261,7 +263,7 @@ class StdioMcpSession:
             *args,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
             env=self._build_env(),
         )
         return self._proc
@@ -303,41 +305,6 @@ class StdioMcpSession:
                         detail = err.get("message", "MCP error") if isinstance(err, dict) else str(err)
                         raise RuntimeError(f"MCP error: {detail}")
                     return msg.get("result")
-
-    async def connect(self) -> list[dict[str, Any]]:
-        await self._rpc(
-            "initialize",
-            {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "svior", "version": "0.1.0"},
-            },
-        )
-        try:
-            await self._rpc("notifications/initialized", {}, notify=True)
-        except Exception:
-            pass
-        return await self.list_tools()
-
-    async def list_tools(self) -> list[dict[str, Any]]:
-        tools: list[dict[str, Any]] = []
-        cursor: str | None = None
-        for _ in range(10):
-            params = {"cursor": cursor} if cursor else {}
-            result = await self._rpc("tools/list", params)
-            if not isinstance(result, dict):
-                break
-            batch = result.get("tools") or []
-            if isinstance(batch, list):
-                tools.extend(item for item in batch if isinstance(item, dict))
-            cursor = result.get("nextCursor")
-            if not cursor or len(tools) >= 200:
-                break
-        return tools[:200]
-
-    async def call_tool(self, remote_name: str, arguments: dict[str, Any]) -> tuple[bool, str]:
-        result = await self._rpc("tools/call", {"name": remote_name, "arguments": arguments})
-        return _format_mcp_result(result)
 
     async def close(self) -> None:
         proc = self._proc

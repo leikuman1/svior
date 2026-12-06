@@ -80,27 +80,38 @@ class ToolProvider(Protocol):
     async def execute(self, wire_name: str, args: dict[str, Any]) -> tuple[bool, str]: ...
 
 
-class WorkspaceToolProvider:
-    """Built-in cloud workspace file & shell tools (namespace: cloud:*)."""
+class _BuiltinToolProvider:
+    """Base adapter for built-in always-on ToolProviders."""
 
-    def __init__(self, runner: ToolRunner):
+    def __init__(self, runner: Any, namespace: str, specs: list[dict[str, Any]], *, high_risk_names: frozenset[str] = frozenset()):
         self.runner = runner
         self._descriptors = [
             ToolDescriptor(
                 wire_name=spec["function"]["name"],
                 canonical_name=BUILTIN_CANONICAL_NAMES[spec["function"]["name"]],
-                namespace="cloud",
+                namespace=namespace,
                 description=spec["function"]["description"],
                 parameters=spec["function"]["parameters"],
                 availability="always_on",
                 read_only=spec["function"]["name"] in READ_ONLY_TOOLS,
-                high_risk=spec["function"]["name"] == "bash",
+                high_risk=spec["function"]["name"] in high_risk_names,
             )
-            for spec in tool_specs(set(_WORKSPACE_NAMES))
+            for spec in specs
         ]
 
     def descriptors(self) -> list[ToolDescriptor]:
         return list(self._descriptors)
+
+    async def execute(self, wire_name: str, args: dict[str, Any]) -> tuple[bool, str]:
+        output = await self.runner.execute(wire_name, args)
+        return True, output
+
+
+class WorkspaceToolProvider(_BuiltinToolProvider):
+    """Built-in cloud workspace file & shell tools (namespace: cloud:*)."""
+
+    def __init__(self, runner: ToolRunner):
+        super().__init__(runner, "cloud", tool_specs(set(_WORKSPACE_NAMES)), high_risk_names=frozenset({"bash"}))
 
     async def execute(self, wire_name: str, args: dict[str, Any]) -> tuple[bool, str]:
         output = await self.runner.execute(wire_name, args)
@@ -108,82 +119,25 @@ class WorkspaceToolProvider:
         return ok, output
 
 
-class MemoryToolProvider:
+class MemoryToolProvider(_BuiltinToolProvider):
     """Built-in scope-bound memory tools (namespace: memory:*)."""
 
     def __init__(self, runner: MemoryToolRunner):
-        self.runner = runner
-        self._descriptors = [
-            ToolDescriptor(
-                wire_name=spec["function"]["name"],
-                canonical_name=BUILTIN_CANONICAL_NAMES[spec["function"]["name"]],
-                namespace="memory",
-                description=spec["function"]["description"],
-                parameters=spec["function"]["parameters"],
-                availability="always_on",
-                read_only=spec["function"]["name"] in READ_ONLY_TOOLS,
-            )
-            for spec in memory_tool_specs(set(MEMORY_TOOLS))
-        ]
-
-    def descriptors(self) -> list[ToolDescriptor]:
-        return list(self._descriptors)
-
-    async def execute(self, wire_name: str, args: dict[str, Any]) -> tuple[bool, str]:
-        output = await self.runner.execute(wire_name, args)
-        return True, output
+        super().__init__(runner, "memory", memory_tool_specs(set(MEMORY_TOOLS)))
 
 
-class TaskToolProvider:
+class TaskToolProvider(_BuiltinToolProvider):
     """Built-in durable background task delegation tools (namespace: task:*)."""
 
     def __init__(self, runner: TaskToolRunner):
-        self.runner = runner
-        self._descriptors = [
-            ToolDescriptor(
-                wire_name=spec["function"]["name"],
-                canonical_name=BUILTIN_CANONICAL_NAMES[spec["function"]["name"]],
-                namespace="task",
-                description=spec["function"]["description"],
-                parameters=spec["function"]["parameters"],
-                availability="always_on",
-                read_only=spec["function"]["name"] in READ_ONLY_TOOLS,
-            )
-            for spec in task_tool_specs(set(TASK_TOOLS))
-        ]
-
-    def descriptors(self) -> list[ToolDescriptor]:
-        return list(self._descriptors)
-
-    async def execute(self, wire_name: str, args: dict[str, Any]) -> tuple[bool, str]:
-        output = await self.runner.execute(wire_name, args)
-        return True, output
+        super().__init__(runner, "task", task_tool_specs(set(TASK_TOOLS)))
 
 
-class WebToolProvider:
+class WebToolProvider(_BuiltinToolProvider):
     """Built-in web search & page fetch tools via DeepSeek Tool REST APIs (namespace: web:*)."""
 
     def __init__(self, runner: WebToolRunner):
-        self.runner = runner
-        self._descriptors = [
-            ToolDescriptor(
-                wire_name=spec["function"]["name"],
-                canonical_name=BUILTIN_CANONICAL_NAMES[spec["function"]["name"]],
-                namespace="web",
-                description=spec["function"]["description"],
-                parameters=spec["function"]["parameters"],
-                availability="always_on",
-                read_only=spec["function"]["name"] in READ_ONLY_TOOLS,
-            )
-            for spec in web_tool_specs(set(WEB_TOOLS))
-        ]
-
-    def descriptors(self) -> list[ToolDescriptor]:
-        return list(self._descriptors)
-
-    async def execute(self, wire_name: str, args: dict[str, Any]) -> tuple[bool, str]:
-        output = await self.runner.execute(wire_name, args)
-        return True, output
+        super().__init__(runner, "web", web_tool_specs(set(WEB_TOOLS)))
 
 
 _NAMESPACE_ORDER = {"cloud": 0, "memory": 1, "task": 2, "web": 3, "mcp": 4, "node": 5, "meta": 6}

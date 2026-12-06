@@ -14,7 +14,7 @@ import weakref
 
 from .config import SviorConfig
 from .context_guard import sanitize_system_reminders
-from .types import MemoryLayer, sha256_text
+from .types import MemoryLayer
 
 
 _IDENTITY_KEY = "context:agent_uuid"
@@ -396,9 +396,6 @@ class ContextHub:
         raw = await self.storage.kv_get(_BINDINGS_KEY)
         bindings = json.loads(raw) if raw else []
         return [dict(item) for item in bindings]
-
-    async def bindings(self) -> list[dict]:
-        return await self.list_bindings()
 
     async def bind_identity(self, channel: str, external_id: str, principal: str = "owner") -> dict:
         channel, external_id = self._binding(channel, external_id)

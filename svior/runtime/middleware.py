@@ -271,21 +271,154 @@ class RuntimeMiddleware(AgentMiddleware):
         """SummarizationMiddleware hook delegating to prefix-preserving compaction."""
         return await self.compact_messages(messages)
 
+    def _display_name_for(self, name: str, args) -> tuple[object, str]:
+        desc = self.bound_descriptors.get(name)
+        display_name = (
+            name
+            if (desc is None or desc.namespace in {"cloud", "memory", "task", "meta"})
+            else desc.canonical_name
+        )
+        if name == "call_tool" and isinstance(args, dict):
+            target_key = str(args.get("tool_name") or "").strip()
+            deferred = self.deferred_descriptors.get(target_key)
+            if deferred is not None:
+                display_name = deferred.canonical_name
+        return desc, display_name
+
+    def _resolve_tool_policy(self, name: str, args) -> tuple[object, Decision, str, dict]:
+        if name not in self.allowed:
+            raise PermissionError("Tool is denied by policy or role.")
+        if not isinstance(args, dict) or args.get("_invalid"):
+            raise ValueError("Tool arguments must be a valid JSON object.")
+
+        if name == "describe_tool":
+            desc = self.bound_descriptors.get(name)
+            decision = Decision.allow
+            display_name = name
+            approval_args = args
+        elif name == "call_tool":
+            target_key = str(args.get("tool_name") or "").strip()
+            desc = self.deferred_descriptors.get(target_key)
+            if desc is None:
+                raise PermissionError("Deferred tool is denied or not found in catalog.")
+            decision = (
+                decide_tool(
+                    self.governance, desc.wire_name, self.rule,
+                    canonical_name=desc.canonical_name,
+                    read_only=desc.read_only, high_risk=desc.high_risk,
+                )
+                if self.governance
+                else Decision.allow
+            )
+            display_name = desc.canonical_name
+            approval_args = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
+        else:
+            desc = self.bound_descriptors.get(name)
+            decision = (
+                decide_tool(
+                    self.governance, name, self.rule,
+                    canonical_name=desc.canonical_name if desc else None,
+                    read_only=desc.read_only if desc else None,
+                    high_risk=desc.high_risk if desc else None,
+                )
+                if self.governance
+                else Decision.allow
+            )
+            display_name = (
+                name
+                if (desc is None or desc.namespace in {"cloud", "memory", "task"})
+                else desc.canonical_name
+            )
+            approval_args = args
+
+        if decision == Decision.deny:
+            raise PermissionError("Tool is denied by governance.")
+        if self.governance and self.rules_revision != self.governance.rules_revision:
+            raise PermissionError("Permissions changed. Start a new request to use tools.")
+        return desc, decision, display_name, approval_args
+
+    async def _try_auto_query(self, name: str, args: dict, call_id: str) -> str | None:
+        query = safe_query(name, args) if self.auto_local and self.governance else None
+        if query == "workspace_entries" and (
+            "glob" not in self.allowed or self.governance.decide("glob", self.rule) != Decision.allow
+        ):
+            query = None
+        if not (query and self.governance and self.governance.reserve_auto(self.auto_used)):
+            return None
+        self.auto_used += 1
+        revision = self.governance.auto_revision
+        output = "." if query == "workspace_path" else await self.runner.execute("workspace_entries", {})
+        if (
+            self.governance.config.auto_mode
+            and revision == self.governance.auto_revision
+            and self.rules_revision == self.governance.rules_revision
+        ):
+            await self.emit(
+                "tool_decision",
+                {
+                    "decision": "allow", "decision_source": "auto_rule", "tool_name": name,
+                    "reason": query, "risk_tier": "L0", "rule_match": self.rule.match,
+                    "rule_version": self.rules_revision, "call_id": call_id,
+                    "args_hash": sha256_text(json.dumps(args, sort_keys=True)),
+                },
+            )
+            return f"exit_code=0\n{output}"
+        return None
+
+    async def _ensure_approval(self, decision: Decision, name: str, display_name: str, approval_args: dict) -> None:
+        needs_approval = (
+            decision == Decision.approval
+            if self.governance is not None
+            else (name == "bash" or name in self.rule.approval_tools)
+        )
+        if not needs_approval:
+            return
+        approval = ApprovalRequest(
+            session_id=self.session_id, task_id=self.task_id, run_id=self.run_id,
+            summary=f"Allow {display_name} in workspace {self.runner.root}?",
+            detail=self.redact(json.dumps(approval_args, ensure_ascii=False)),
+        )
+        try:
+            approved = await self.approvals.request(
+                approval, lambda: self.emit("approval_requested", asdict(approval))
+            )
+        finally:
+            await self.emit(
+                "approval_resolved",
+                {
+                    "id": approval.id, "decision": approval.decision or "deny",
+                    "tool_name": display_name, "rule_version": self.rules_revision,
+                },
+            )
+        if not approved:
+            raise PermissionError("Human approval denied or expired.")
+
+    def _apply_error_tracking(
+        self, caught_exc: BaseException | None, desc, display_name: str, ok: bool, output: str
+    ) -> str:
+        if self.error_tracker is None:
+            return output
+        resource_key, error_kind = classify_tool_error(
+            exc=caught_exc, output=output, desc=desc, fallback_name=display_name
+        )
+        if ok:
+            ns = getattr(desc, "namespace", "") if desc is not None else ""
+            if ns == "node" and getattr(desc, "node_id", ""):
+                self.error_tracker.record_success(self.context_scope, self.env_fingerprint, f"node:{desc.node_id}")
+            elif ns == "mcp" and getattr(desc, "server_name", ""):
+                self.error_tracker.record_success(self.context_scope, self.env_fingerprint, f"mcp:{desc.server_name}")
+            self.error_tracker.record_success(self.context_scope, self.env_fingerprint, resource_key)
+            return output
+        _, rate_limited = self.error_tracker.record_failure(
+            self.context_scope, self.env_fingerprint, resource_key, error_kind, output
+        )
+        return rate_limited
+
     async def awrap_tool_call(self, request, handler):
         async with self.tool_lock:
             call = request.tool_call
             name, args, call_id = call["name"], call["args"], call["id"]
-            desc = self.bound_descriptors.get(name)
-            display_name = (
-                name
-                if (desc is None or desc.namespace in {"cloud", "memory", "task", "meta"})
-                else desc.canonical_name
-            )
-            if name == "call_tool" and isinstance(args, dict):
-                target_key = str(args.get("tool_name") or "").strip()
-                deferred = self.deferred_descriptors.get(target_key)
-                if deferred is not None:
-                    display_name = deferred.canonical_name
+            desc, display_name = self._display_name_for(name, args)
             call_meta: dict = {"name": name, "display_name": display_name, "call_id": call_id}
             if self.request_id:
                 call_meta["request_id"] = self.request_id
@@ -295,102 +428,12 @@ class RuntimeMiddleware(AgentMiddleware):
             t0 = time.perf_counter()
             caught_exc: BaseException | None = None
             try:
-                if name not in self.allowed:
-                    raise PermissionError("Tool is denied by policy or role.")
-                if not isinstance(args, dict) or args.get("_invalid"):
-                    raise ValueError("Tool arguments must be a valid JSON object.")
-                # Resolve descriptor for governance (including deferred target of call_tool).
-                if name == "describe_tool":
-                    desc = self.bound_descriptors.get(name)
-                    decision = Decision.allow
-                    display_name = name
-                    approval_args = args
-                elif name == "call_tool":
-                    target_key = str(args.get("tool_name") or "").strip()
-                    desc = self.deferred_descriptors.get(target_key)
-                    if desc is None:
-                        raise PermissionError("Deferred tool is denied or not found in catalog.")
-                    decision = (
-                        decide_tool(
-                            self.governance,
-                            desc.wire_name,
-                            self.rule,
-                            canonical_name=desc.canonical_name,
-                            read_only=desc.read_only,
-                            high_risk=desc.high_risk,
-                        )
-                        if self.governance
-                        else Decision.allow
-                    )
-                    display_name = desc.canonical_name
-                    approval_args = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
+                desc, decision, display_name, approval_args = self._resolve_tool_policy(name, args)
+                auto_output = await self._try_auto_query(name, args, call_id)
+                if auto_output is not None:
+                    output, ok = auto_output, True
                 else:
-                    desc = self.bound_descriptors.get(name)
-                    decision = (
-                        decide_tool(
-                            self.governance,
-                            name,
-                            self.rule,
-                            canonical_name=desc.canonical_name if desc else None,
-                            read_only=desc.read_only if desc else None,
-                            high_risk=desc.high_risk if desc else None,
-                        )
-                        if self.governance
-                        else Decision.allow
-                    )
-                    display_name = (
-                        name
-                        if (desc is None or desc.namespace in {"cloud", "memory", "task"})
-                        else desc.canonical_name
-                    )
-                    approval_args = args
-                if decision == Decision.deny:
-                    raise PermissionError("Tool is denied by governance.")
-                if self.governance and self.rules_revision != self.governance.rules_revision:
-                    raise PermissionError("Permissions changed. Start a new request to use tools.")
-                query = safe_query(name, args) if self.auto_local and self.governance else None
-                if query == "workspace_entries" and ("glob" not in self.allowed
-                        or self.governance.decide("glob", self.rule) != Decision.allow):
-                    query = None
-                automatic = False
-                if query and self.governance and self.governance.reserve_auto(self.auto_used):
-                    self.auto_used += 1
-                    revision = self.governance.auto_revision
-                    output = ("." if query == "workspace_path" else
-                              await self.runner.execute("workspace_entries", {}))
-                    if (self.governance.config.auto_mode and revision == self.governance.auto_revision
-                            and self.rules_revision == self.governance.rules_revision):
-                        # The read-only decision is final before journaling it.
-                        # Later policy changes apply to subsequent decisions.
-                        await self.emit("tool_decision", {
-                            "decision": "allow", "decision_source": "auto_rule", "tool_name": name,
-                            "reason": query, "risk_tier": "L0", "rule_match": self.rule.match,
-                            "rule_version": self.rules_revision, "call_id": call_id,
-                            "args_hash": sha256_text(json.dumps(args, sort_keys=True)),
-                        })
-                        automatic = True
-                if automatic:
-                    output, ok = f"exit_code=0\n{output}", True
-                else:
-                    needs_approval = (
-                        decision == Decision.approval
-                        if self.governance is not None
-                        else (name == "bash" or name in self.rule.approval_tools)
-                    )
-                    if needs_approval:
-                        approval = ApprovalRequest(session_id=self.session_id, task_id=self.task_id,
-                            run_id=self.run_id, summary=f"Allow {display_name} in workspace {self.runner.root}?",
-                            detail=self.redact(json.dumps(approval_args, ensure_ascii=False)))
-                        try:
-                            approved = await self.approvals.request(approval,
-                                lambda: self.emit("approval_requested", asdict(approval)))
-                        finally:
-                            await self.emit("approval_resolved", {
-                                "id": approval.id, "decision": approval.decision or "deny",
-                                "tool_name": display_name, "rule_version": self.rules_revision,
-                            })
-                        if not approved:
-                            raise PermissionError("Human approval denied or expired.")
+                    await self._ensure_approval(decision, name, display_name, approval_args)
                     if self.governance and self.rules_revision != self.governance.rules_revision:
                         raise PermissionError("Permissions changed. Start a new request to use tools.")
                     result = await handler(request)
@@ -398,8 +441,6 @@ class RuntimeMiddleware(AgentMiddleware):
                     output, ok = payload["output"], payload["ok"]
             except NodeOfflineError as exc:
                 if self.task_id is not None:
-                    # Background task: propagate so RuntimeEngine + Orchestrator
-                    # cleanly suspend the task into TaskState.waiting_node.
                     raise
                 caught_exc = exc
                 output = (
@@ -411,48 +452,25 @@ class RuntimeMiddleware(AgentMiddleware):
                 caught_exc = exc
                 output = str(exc) if isinstance(exc, (ValueError, PermissionError)) else f"Tool failed ({type(exc).__name__})."
                 ok = False
-            if self.error_tracker is not None:
-                resource_key, error_kind = classify_tool_error(
-                    exc=caught_exc,
-                    output=output,
-                    desc=desc,
-                    fallback_name=display_name,
-                )
-                if ok:
-                    ns = getattr(desc, "namespace", "") if desc is not None else ""
-                    if ns == "node" and getattr(desc, "node_id", ""):
-                        self.error_tracker.record_success(
-                            self.context_scope, self.env_fingerprint, f"node:{desc.node_id}"
-                        )
-                    elif ns == "mcp" and getattr(desc, "server_name", ""):
-                        self.error_tracker.record_success(
-                            self.context_scope, self.env_fingerprint, f"mcp:{desc.server_name}"
-                        )
-                    self.error_tracker.record_success(
-                        self.context_scope, self.env_fingerprint, resource_key
-                    )
-                else:
-                    _, output = self.error_tracker.record_failure(
-                        self.context_scope,
-                        self.env_fingerprint,
-                        resource_key,
-                        error_kind,
-                        output,
-                    )
-            output = sanitize_system_reminders(output)
+
+            output = sanitize_system_reminders(
+                self._apply_error_tracking(caught_exc, desc, display_name, ok, output)
+            )
             duration_ms = int((time.perf_counter() - t0) * 1000)
             res_meta: dict = {
-                "name": name,
-                "display_name": display_name,
-                "call_id": call_id,
-                "ok": ok,
-                "duration_ms": duration_ms,
+                "name": name, "display_name": display_name, "call_id": call_id,
+                "ok": ok, "duration_ms": duration_ms,
             }
             if self.request_id:
                 res_meta["request_id"] = self.request_id
             if self.web_sid:
                 res_meta["web_session_id"] = self.web_sid
             await self.emit("tool_result", res_meta)
-            return ToolMessage(content=self.redact(bounded(json.dumps({"ok": ok, "output": output}, ensure_ascii=False),
-                                                          max(128, self.budget // 8))),
-                               tool_call_id=call_id, name=name, status="success" if ok else "error")
+            return ToolMessage(
+                content=self.redact(
+                    bounded(json.dumps({"ok": ok, "output": output}, ensure_ascii=False), max(128, self.budget // 8))
+                ),
+                tool_call_id=call_id,
+                name=name,
+                status="success" if ok else "error",
+            )

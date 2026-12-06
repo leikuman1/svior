@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
-from typing import Any, Awaitable, Callable, Optional
+from typing import Awaitable, Callable, Optional
 
 from .types import Event, EventKind
 
@@ -139,9 +139,6 @@ class EventBus:
         if kind is not None:
             items = [e for e in items if e.kind == kind]
         return items[-limit:]
-
-    def dropped_counts(self) -> dict[int, int]:
-        return {id(s): s.dropped for s in self._subs}
 
     async def close(self) -> None:
         self._closed = True

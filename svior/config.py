@@ -10,7 +10,6 @@ import json
 import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Optional
 
 DEFAULT_CONFIG_PATHS = ("svior.json", "data/svior.json")
 
@@ -48,7 +47,6 @@ class LLMConfig:
     base_url: str = "https://open.bigmodel.cn/api/paas/v4"
     api_key: str = ""                  # env SVIOR_API_KEY / ZHIPU_API_KEY / OPENAI_API_KEY
     model: str = "glm-4.6"
-    embed_model: str = "embedding-3"
     # Degradation ladder: tried in order when primary fails / quota exhausted.
     fallback_models: list[str] = field(default_factory=lambda: ["glm-4-flash"])
     request_timeout: float = 120.0
@@ -87,7 +85,6 @@ class ContextConfig:
     resident_chars: int = 8_000        # internal safety cap for resident preferences in system
     recall_chars: int = 8_000          # internal safety cap for memory_search output
     compact_keep_turns: int = 4        # recent raw turns retained alongside compaction summary
-    consolidate: bool = False          # legacy regex extraction disabled; model manages memory via tools
     auto_recall: bool = False          # optional per-turn recall appended to user message (never system)
 
 
@@ -226,7 +223,6 @@ class SviorConfig:
     nodes: NodesConfig = field(default_factory=NodesConfig)
     governance: GovernanceConfig = field(default_factory=GovernanceConfig)
     data_dir: str = "data"               # db, workspaces, logs
-    local_channel_enabled: bool = True   # desktop chat channel
     exe_mode: bool = False               # frozen exe: resolve paths next to exe
 
     # ------------------------------------------------------------------
