@@ -149,6 +149,7 @@ class NodesConfig:
     trust_tailscale_serve: bool = True  # trust Tailscale-User-Login from loopback `tailscale serve`
     rpc_timeout: float = 60.0
     heartbeat_timeout: float = 90.0
+    reconnect_grace_seconds: float = 8.0  # brief wait for a recently-online node to reconnect before failing RPC
 
     def resolve_token(self) -> str:
         return self.token or os.environ.get("SVIOR_NODE_TOKEN", "").strip()

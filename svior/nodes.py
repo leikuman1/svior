@@ -22,6 +22,7 @@ import ipaddress
 import json
 import logging
 import re
+import time
 from typing import Any, Awaitable, Callable
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -108,6 +109,9 @@ class NodeRegistry:
         self._pending: dict[str, tuple[str, asyncio.Future]] = {}
         self._pending_conn: dict[str, _NodeConnection] = {}
         self._on_online: list[NodeOnlineHook] = []
+        self._last_disconnect_at: dict[str, float] = {}
+        self._online_waiters: dict[str, list[asyncio.Event]] = {}
+        self._stopping: bool = False
 
     def add_online_hook(self, hook: NodeOnlineHook) -> None:
         self._on_online.append(hook)
@@ -170,7 +174,60 @@ class NodeRegistry:
                 if pair is not None and not pair[1].done():
                     pair[1].set_exception(NodeOfflineError(pair[0], reason, action_id))
 
+    def _notify_online_waiters(self, node_id: str) -> None:
+        waiters = self._online_waiters.pop(node_id, ())
+        for ev in waiters:
+            ev.set()
+
+    def _reconnect_grace(self, node_id: str) -> float:
+        """Return how long to wait for a recently-disconnected node to reconnect.
+
+        Only applies to nodes that were live in this server process and dropped
+        recently, so permanently offline or never-connected devices still fail fast.
+        """
+        if self._stopping:
+            return 0.0
+        grace = max(0.0, min(float(getattr(self.config, "reconnect_grace_seconds", 8.0) or 0.0), 30.0))
+        if grace <= 0.0:
+            return 0.0
+        disconnected_at = self._last_disconnect_at.get(node_id)
+        if disconnected_at is None:
+            return 0.0
+        recent_window = max(30.0, grace * 4.0)
+        if (time.monotonic() - disconnected_at) > recent_window:
+            return 0.0
+        return grace
+
+    async def wait_for_reconnect(self, node_id: str, timeout: float) -> bool:
+        """Wait up to ``timeout`` seconds for ``node_id`` to register online."""
+        if self.is_online(node_id):
+            return True
+        if self._stopping or timeout <= 0.0:
+            return False
+        ev = asyncio.Event()
+        self._online_waiters.setdefault(node_id, []).append(ev)
+        try:
+            if self.is_online(node_id):
+                return True
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=timeout)
+            except TimeoutError:
+                return self.is_online(node_id)
+            return self.is_online(node_id)
+        finally:
+            bucket = self._online_waiters.get(node_id)
+            if bucket is not None:
+                try:
+                    bucket.remove(ev)
+                except ValueError:
+                    pass
+                if not bucket:
+                    self._online_waiters.pop(node_id, None)
+
     async def stop(self) -> None:
+        self._stopping = True
+        for node_id in list(self._online_waiters):
+            self._notify_online_waiters(node_id)
         self._pending_conn.clear()
         for action_id in list(self._pending):
             node_id, fut = self._pending.pop(action_id)
@@ -291,10 +348,18 @@ class NodeRegistry:
 
         conn = _NodeConnection(node_id=node_id, ws=ws)
         self._online[node_id] = conn
+        self._last_disconnect_at.pop(node_id, None)
         self._manifests[node_id] = manifest
         self._rebuild_descriptors()
         await self._persist_manifests()
         await conn.send_json({"type": "welcome", "node_id": node_id, "server_time": now()})
+        self._notify_online_waiters(node_id)
+        logger.info(
+            "Edge node '%s' online (workspaces=%s, tools=%d)",
+            node_id,
+            ",".join(manifest["workspaces"]) or "none",
+            len(manifest["tools"]),
+        )
         if self.bus is not None:
             await self.bus.publish(
                 Event(
@@ -356,7 +421,15 @@ class NodeRegistry:
                     pair = self._pending.pop(action_id, None)
                     if pair is not None and not pair[1].done():
                         pair[1].set_result(frame)
-        except (WebSocketDisconnect, asyncio.CancelledError):
+        except WebSocketDisconnect as exc:
+            if conn is not None:
+                logger.info(
+                    "Edge node '%s' WS disconnected (code=%s, reason=%s)",
+                    conn.node_id,
+                    getattr(exc, "code", None),
+                    getattr(exc, "reason", "") or "",
+                )
+        except asyncio.CancelledError:
             pass
         except Exception as exc:
             logger.warning("Edge node WS closed with error: %s", type(exc).__name__)
@@ -369,6 +442,7 @@ class NodeRegistry:
                 self._fail_pending_for_conn(conn, "disconnected")
             if conn is not None and self._online.get(conn.node_id) is conn:
                 del self._online[conn.node_id]
+                self._last_disconnect_at[conn.node_id] = time.monotonic()
                 if self.bus is not None:
                     await self.bus.publish(
                         Event(
@@ -386,6 +460,7 @@ class NodeRegistry:
                 await conn.ws.close(code=1000, reason="Node removed")
             except Exception:
                 pass
+        self._last_disconnect_at.pop(node_id, None)
         existed = self._manifests.pop(node_id, None) is not None
         if existed:
             self._rebuild_descriptors()
@@ -429,18 +504,41 @@ class NodeRegistry:
         if desc is None:
             raise ValueError(f"Unknown edge node tool: {wire_name}")
         action_id = new_id("act")
+        payload = {
+            "type": "tool_call",
+            "action_id": action_id,
+            "tool": desc.remote_name,
+            "arguments": args,
+        }
         if not self.is_online(desc.node_id):
-            raise NodeOfflineError(desc.node_id, desc.canonical_name, action_id, args)
-        result = await self._rpc(
-            desc.node_id,
-            {
-                "type": "tool_call",
-                "action_id": action_id,
-                "tool": desc.remote_name,
-                "arguments": args,
-            },
-            canonical_name=desc.canonical_name,
-        )
+            grace = self._reconnect_grace(desc.node_id)
+            if grace <= 0.0 or not await self.wait_for_reconnect(desc.node_id, grace):
+                raise NodeOfflineError(desc.node_id, desc.canonical_name, action_id, args)
+
+        try:
+            result = await self._rpc(
+                desc.node_id,
+                payload,
+                canonical_name=desc.canonical_name,
+            )
+        except NodeOfflineError:
+            # Handle transient mid-flight drop or session replacement: wait briefly
+            # for the node to come back and retry once using the exact same action_id
+            # (read-only tools are stateless; mutating tools are deduplicated by the
+            # edge node's IdempotencyLedger).
+            grace = max(
+                0.0,
+                min(float(getattr(self.config, "reconnect_grace_seconds", 8.0) or 0.0), 30.0),
+            )
+            if self._stopping or grace <= 0.0:
+                raise
+            if not self.is_online(desc.node_id) and not await self.wait_for_reconnect(desc.node_id, grace):
+                raise
+            result = await self._rpc(
+                desc.node_id,
+                payload,
+                canonical_name=desc.canonical_name,
+            )
         ok = bool(result.get("ok", False))
         output = bounded(str(result.get("output") or result.get("error") or ""))
         return ok, output
