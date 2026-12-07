@@ -1,10 +1,11 @@
 # Repository Map & Verification
 
-- **Backend (`svior/`)**: Python + FastAPI + Deep Agents + SQLite.
+- **Backend (`svior/`)**: Python + FastAPI + Native OpenAI SDK + SQLite.
   - Regression suite: `uv run pytest -q`
 - **Frontend (`webui/`)**: React 19 + TypeScript + Vite; production output builds directly into `svior/web/static/`.
   - Typecheck & build: `cd webui && npm run check && npm run build`
   - Dev server (proxies `/api` & `/health` to `127.0.0.1:8000`): `cd webui && npm run dev`
+- **Production Deploy (SSH)**: Frontend edits must be built into `svior/web/static/` and pushed to `origin/main` first; when the local SSH alias `svior-agent` is configured, deploy and verify health via `ssh -o BatchMode=yes svior-agent "~/deploy.sh"`.
 - **Local State Isolation**: Never commit `data/`, `.env`, or `svior.json`. When running live servers or browser verification, always use an isolated temporary config and `data_dir` so the user's `data/svior.db` and settings remain untouched.
 
 # Visual & Design System
