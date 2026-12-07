@@ -18,3 +18,16 @@ DeepSeek API 为 `deepseek-flash` 提供两套联网能力：服务端托管工�
   - [svior/governance.py](../../svior/governance.py) 将 `web_search` / `web_fetch` 列入 `READ_ONLY_TOOLS` 与 `BUILTIN_CANONICAL_NAMES`；
   - [svior/config.py](../../svior/config.py) 将原 Phase 28–37 默认工具白名单纳入 `_LEGACY_DEFAULT_TOOL_SETS`，已有 `svior.json` 重启即可自动获得 `web_search` / `web_fetch`；同时 `LLMConfig.resolve_key()` 增加 `DEEPSEEK_API_KEY` 环境变量回退；
   - [svior/runtime/prompts.py](../../svior/runtime/prompts.py) 在 `<tools>` 中按需追加 1 条精简 Web 路由与克制说明。
+
+## 3. 架构边界说明（三层解耦的准入例外规则）
+
+按 Svior 的三层解耦原则，云端主程序（Core）原则上仅内置与中枢状态/宿主工作区强绑定的内核原语（`cloud:*`、`memory:*`、`task:*`），外部 `always_on` 能力拆至云端 MCP 池，`device_bound` 能力拆至本机边缘节点。
+
+`web_search` / `web_fetch` 本质上属于无状态外部网络工具，本阶段将其封装为 Core 内置 `WebToolProvider` 属于**受控架构例外**。仅当某项能力**同时满足以下 4 条准入规则**时，才允许内嵌进 Core：
+
+1. **同源凭据**：与主模型供应商同源，复用已有配置与 API Key，不是独立第三方服务；
+2. **纯读无副作用**：只读查询类能力，不产生外部状态变更；
+3. **紧耦合上下文优化**：属于高频基础能力，需免受外部工具 `lazy_schema_threshold` Schema 折叠（`core` 命名空间始终一级直调），并对特定响应结构做**字段级语义裁剪**以保护 KV-Cache（`need_content: False`，优先取 ≤280 字符 `snippet`、缺失时回退 `summary`，单次总预算 3,200 字符）；
+4. **无厂商锁死**：主模型切离 DeepSeek（`base_url` 非 `*.deepseek.com`）时 `WebToolProvider` 不注册、能力自动停用，由用户在 MCP 池按需接入外部搜索服务承接。
+
+**运行时约束**：内嵌进 Core 仅是部署位置优化，不抬高信任级别、不豁免 `Governance` 权限规则（`web_search` / `web_fetch` 已列入 `READ_ONLY_TOOLS`，canonical 名为 `web:search` / `web:fetch`）；故障域仍按不可信外部 I/O 隔离，SSRF、超时与 HTTP 错误捕获降级绝不击穿 ReAct 主循环（参见 [BUG-08](../bugs/bug-08-web-fetch-read-timeout.md)）；`web_tools.py` 内的字段级 `sanitize_system_reminders` 作为纵深二次防御，与 `ReActRunner` 的全局统一净化协同生效。
