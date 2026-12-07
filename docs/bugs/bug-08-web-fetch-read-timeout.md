@@ -109,4 +109,7 @@ Runtime failed (ReadTimeout).
 | **连续超时重试保护** | `httpx.ReadTimeout` 未被按 `TIMEOUT` 追踪 | `classify_tool_error` 准确归类为 `TIMEOUT`，触发 `ErrorStreakTracker` 限流去重 |
 
 - **全量后端回归测试**：`uv run pytest -q` → **324 passed, 9 skipped**（`tests/test_phase38_web_tools.py` 7/7 全部通过）。
-- **生产部署与线上验证**：通过 `~/deploy.sh` 部署到 Debian 12 生产服务器后，验证 `/health/ready` 就绪状态，并在隔离临时目录（不触碰生产 `svior.db`）对真实线上同款问题复测验证。
+- **生产部署与隔离真机复测**（commit `570d36c`，`svior.service` `active`，`/health/ready` 与 `/` 均 HTTP 200）：
+  - 在生产 VPS 的隔离临时目录（不触碰生产 `svior.db`）对同款问题「最近有很严重的厄尔尼诺现象吗」进行真实 DeepSeek API + Web Tools 端到端测试：
+  - **实测链路**：`[('web_search', True, 408ms), ('web_search', True, 318ms), ('web_fetch', True, 201ms), ('web_fetch', True, 4686ms), ('web_fetch', False, 3693ms), ('web_search', True, 454ms)]`
+  - **结果**：第 3 次 `web_fetch` 遇到真实上游失败（`ok=False`），**零 `error` 事件、未中断 ReAct 循环**，模型自动补做一次 `web_search` 并在 **23.09s** 内顺利输出完整回答（`OK=True`）。
