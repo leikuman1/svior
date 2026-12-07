@@ -657,9 +657,14 @@ class ReActRunner:
                 "Inform the user or spawn a background task so it waits in waiting_node until the device reconnects."
             )
             ok = False
-        except (OSError, ValueError, TypeError, PermissionError, TimeoutError, OverflowError) as exc:
+        except (OSError, ValueError, TypeError, PermissionError, TimeoutError, OverflowError, httpx.HTTPError) as exc:
             caught_exc = exc
-            output = str(exc) if isinstance(exc, (ValueError, PermissionError)) else f"Tool failed ({type(exc).__name__})."
+            if isinstance(exc, (ValueError, PermissionError)):
+                output = str(exc)
+            elif isinstance(exc, httpx.TimeoutException):
+                output = f"Tool timed out ({type(exc).__name__})."
+            else:
+                output = f"Tool failed ({type(exc).__name__})."
             ok = False
 
         output = sanitize_system_reminders(

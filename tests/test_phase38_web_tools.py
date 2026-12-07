@@ -10,11 +10,17 @@ import pytest
 
 from svior.bus import EventBus
 from svior.config import SviorConfig
+from svior.context_guard import classify_tool_error
 from svior.governance import Governance
 from svior.runtime.engine import RuntimeEngine
+from svior.runtime.llm import ParsedToolCall
+from svior.runtime.loop import ReActRunner
 from svior.runtime.prompts import build_system_prompt
+from svior.runtime.registry import WebToolProvider
+from svior.runtime.tools import ToolRunner
 from svior.runtime.web_tools import WebToolRunner, deepseek_tools_origin
 from svior.storage import Storage
+from svior.types import EventKind
 
 
 def test_deepseek_tools_origin_matches_only_deepseek_hosts():
@@ -168,3 +174,209 @@ async def test_engine_binds_web_tools_only_for_deepseek_and_prompts_include_web_
         await engine.close()
         await bus.close()
         await storage.close()
+
+
+@pytest.mark.asyncio
+async def test_web_tool_provider_converts_httpx_timeout_and_http_errors_to_tool_failures():
+    mode = {"kind": "timeout"}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if mode["kind"] == "timeout":
+            raise httpx.ReadTimeout("timed out reading page", request=req)
+        if mode["kind"] == "connect":
+            raise httpx.ConnectError("connection reset", request=req)
+        return httpx.Response(502, text="bad gateway")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = WebToolProvider(
+            WebToolRunner(origin="https://api.deepseek.com", api_key="sk-test", timeout=20.0, http_client=client)
+        )
+
+        ok, out = await provider.execute("web_fetch", {"url": "https://example.com/slow"})
+        assert ok is False
+        assert "timed out after 20s" in out
+        assert "ReadTimeout" in out
+
+        mode["kind"] = "connect"
+        ok, out = await provider.execute("web_fetch", {"url": "https://example.com/down"})
+        assert ok is False
+        assert "network error" in out and "ConnectError" in out
+
+        mode["kind"] = "http502"
+        ok, out = await provider.execute("web_fetch", {"url": "https://example.com/502"})
+        assert ok is False
+        assert "HTTP 502" in out
+
+
+@pytest.mark.asyncio
+async def test_react_loop_survives_web_fetch_read_timeout_and_answers_from_search(tmp_path):
+    """Regression for BUG-08: web_fetch ReadTimeout must become tool_result(ok=false)
+    so the model can still answer from prior web_search snippets instead of crashing."""
+    cfg = SviorConfig(data_dir=str(tmp_path))
+    cfg.embedding.enabled = False
+    cfg.llm.base_url = "https://api.deepseek.com"
+    cfg.llm.api_key = "sk-ds-test"
+    cfg.llm.model = "deepseek-flash"
+
+    storage = Storage(tmp_path / "bug08.db")
+    await storage.init()
+    bus = EventBus()
+    gov = Governance(cfg.governance, bus)
+
+    def web_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/tools/search":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "title": "ENSO Advisory",
+                            "url": "https://example.com/enso-slow",
+                            "snippet": "El Nino is currently peaking with strong SST anomalies.",
+                        }
+                    ]
+                },
+            )
+        if req.url.path == "/v1/tools/fetch":
+            raise httpx.ReadTimeout("upstream fetch timed out", request=req)
+        return httpx.Response(404)
+
+    web_http = httpx.AsyncClient(transport=httpx.MockTransport(web_handler))
+    web_provider = WebToolProvider(
+        WebToolRunner(origin="https://api.deepseek.com", api_key="sk-ds-test", timeout=20.0, http_client=web_http)
+    )
+    engine = RuntimeEngine(cfg, bus, storage, governance=gov, extra_providers=[web_provider])
+
+    seen_bodies: list[dict] = []
+
+    def llm_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        seen_bodies.append(body)
+        step = len(seen_bodies)
+        if step == 1:
+            msg = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call-search-1",
+                        "type": "function",
+                        "function": {"name": "web_search", "arguments": json.dumps({"query": "El Nino status"})},
+                    }
+                ],
+            }
+            finish = "tool_calls"
+        elif step == 2:
+            msg = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call-fetch-1",
+                        "type": "function",
+                        "function": {"name": "web_fetch", "arguments": json.dumps({"url": "https://example.com/enso-slow"})},
+                    }
+                ],
+            }
+            finish = "tool_calls"
+        else:
+            msg = {
+                "role": "assistant",
+                "content": "Based on the search summary, El Nino is currently peaking with strong SST anomalies.",
+            }
+            finish = "stop"
+        return httpx.Response(
+            200,
+            json={
+                "id": f"chatcmpl-bug08-{step}",
+                "object": "chat.completion",
+                "created": step,
+                "model": body["model"],
+                "choices": [{"index": 0, "finish_reason": finish, "message": msg}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 15, "total_tokens": 65},
+            },
+        )
+
+    engine.llm.client = httpx.AsyncClient(transport=httpx.MockTransport(llm_handler))
+    try:
+        res = await engine.run("最近有很严重的厄尔尼诺现象吗", session_id="local", workspace=str(tmp_path))
+        events = list(bus.history())
+
+        assert res["ok"] is True
+        assert "El Nino" in res["output"]
+
+        tool_results = [e.payload for e in events if e.kind == EventKind.tool_result]
+        assert len(tool_results) == 2
+        assert tool_results[0]["name"] == "web_search" and tool_results[0]["ok"] is True
+        assert tool_results[1]["name"] == "web_fetch" and tool_results[1]["ok"] is False
+        assert not [e for e in events if e.kind == EventKind.error]
+
+        # Step 3 LLM request must receive the failed web_fetch tool message so it can recover.
+        step3_tool_msgs = [m for m in seen_bodies[2]["messages"] if m.get("role") == "tool" and m.get("name") == "web_fetch"]
+        assert len(step3_tool_msgs) == 1
+        tool_payload = json.loads(step3_tool_msgs[0]["content"])
+        assert tool_payload["ok"] is False
+        assert "ReadTimeout" in tool_payload["output"]
+    finally:
+        await web_http.aclose()
+        await engine.close()
+        await bus.close()
+        await storage.close()
+
+
+@pytest.mark.asyncio
+async def test_react_runner_catches_raw_httpx_read_timeout_and_classifies_timeout(tmp_path):
+    """Defense-in-depth: even if a custom tool raises a raw httpx.ReadTimeout,
+    ReActRunner.execute_tool_call must catch it cleanly as ok=False."""
+    emitted: list[tuple[str, dict]] = []
+
+    async def emit(kind: str, payload: dict) -> None:
+        emitted.append((kind, payload))
+
+    async def boom_executor(name: str, args: dict) -> tuple[bool, str]:
+        raise httpx.ReadTimeout("socket read timed out")
+
+    cfg = SviorConfig(data_dir=str(tmp_path))
+    gov = Governance(cfg.governance)
+    rule = gov.rule_for("", "", "local")
+    react = ReActRunner(
+        client=None,
+        model="deepseek-flash",
+        usage={"calls": 0, "budget_tokens": 0},
+        token_limit=10_000,
+        turns=4,
+        budget=32_000,
+        allowed={"web_fetch"},
+        rule=rule,
+        runner=ToolRunner(tmp_path),
+        approvals=None,
+        governance=None,
+        session_id="local",
+        task_id=None,
+        run_id="run-test",
+        emit=emit,
+        redact=lambda s: s,
+    )
+
+    outcome = await react.execute_tool_call(
+        ParsedToolCall(
+            id="call-raw-timeout",
+            name="web_fetch",
+            arguments={"url": "https://example.com"},
+            arguments_raw='{"url": "https://example.com"}',
+        ),
+        executor=boom_executor,
+    )
+    assert outcome.ok is False
+    payload = json.loads(outcome.content)
+    assert payload["ok"] is False
+    assert "Tool timed out (ReadTimeout)." in payload["output"]
+    assert any(k == "tool_result" and p["ok"] is False for k, p in emitted)
+
+    _, error_kind = classify_tool_error(
+        exc=httpx.ReadTimeout("raw"),
+        output="",
+        desc=None,
+        fallback_name="web:fetch",
+    )
+    assert error_kind == "TIMEOUT"

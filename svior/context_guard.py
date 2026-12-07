@@ -235,7 +235,7 @@ def classify_tool_error(
 
     if exc_name == "NodeOfflineError" or "is currently offline" in lowered:
         error_kind = "NODE_OFFLINE"
-    elif isinstance(exc, TimeoutError) or "timed out" in lowered or "timeout" in lowered:
+    elif isinstance(exc, TimeoutError) or "timed out" in lowered or "timeout" in lowered or "timeout" in exc_name.lower():
         error_kind = "TIMEOUT"
     elif (
         isinstance(exc, PermissionError)

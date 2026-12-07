@@ -8,6 +8,8 @@ import json
 import re
 from typing import Any, Literal, Protocol
 
+import httpx
+
 from ..config import GovernanceConfig, PolicyRule
 from ..governance import BUILTIN_CANONICAL_NAMES, Governance, READ_ONLY_TOOLS, decide_tool
 from ..types import Decision
@@ -136,6 +138,28 @@ class WebToolProvider(_BuiltinToolProvider):
 
     def __init__(self, runner: WebToolRunner):
         super().__init__(runner, "web", web_tool_specs(set(WEB_TOOLS)))
+
+    async def execute(self, wire_name: str, args: dict[str, Any]) -> tuple[bool, str]:
+        try:
+            output = await self.runner.execute(wire_name, args)
+            return True, output
+        except httpx.TimeoutException as exc:
+            hint = (
+                "Use the snippets you already have or fetch a different URL."
+                if wire_name == "web_fetch"
+                else "Try a simpler query or answer from available context."
+            )
+            return (
+                False,
+                f"{wire_name} timed out after {int(self.runner.timeout)}s ({type(exc).__name__}). {hint}",
+            )
+        except httpx.HTTPError as exc:
+            return (
+                False,
+                f"{wire_name} network error ({type(exc).__name__}). Try another source or answer from existing snippets.",
+            )
+        except RuntimeError as exc:
+            return False, str(exc)
 
 
 _NAMESPACE_ORDER = {"cloud": 0, "memory": 1, "task": 2, "web": 3, "mcp": 4, "node": 5, "meta": 6}
