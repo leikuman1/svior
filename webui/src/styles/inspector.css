@@ -165,15 +165,87 @@
   border: 1px solid var(--border-subtle);
 }
 
+.ctx-step-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ctx-step-nav {
+  width: 22px;
+  height: 24px;
+  margin-bottom: 4px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-default);
+  background: var(--surface-canvas);
+  color: var(--ink-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+.ctx-step-nav:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
 .ctx-step-strip {
+  position: relative;
+  flex: 1;
+  min-width: 0;
   display: flex;
   gap: 4px;
   overflow-x: auto;
-  scrollbar-width: none;
+  padding-bottom: 4px;
+  cursor: grab;
+  user-select: none;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-default) transparent;
+}
+
+.ctx-step-strip:hover {
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.ctx-step-strip.is-dragging {
+  cursor: grabbing;
+}
+
+.ctx-step-strip.is-dragging .ctx-step-btn {
+  cursor: grabbing;
+}
+
+.ctx-step-bar.has-left:not(.has-right) .ctx-step-strip {
+  mask-image: linear-gradient(to right, transparent, #000 14px);
+}
+
+.ctx-step-bar.has-right:not(.has-left) .ctx-step-strip {
+  mask-image: linear-gradient(to left, transparent, #000 14px);
+}
+
+.ctx-step-bar.has-left.has-right .ctx-step-strip {
+  mask-image: linear-gradient(to right, transparent, #000 14px, #000 calc(100% - 14px), transparent);
 }
 
 .ctx-step-strip::-webkit-scrollbar {
-  display: none;
+  height: 4px;
+}
+
+.ctx-step-strip::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.ctx-step-strip::-webkit-scrollbar-thumb {
+  background: var(--border-default);
+  border-radius: 999px;
+}
+
+.ctx-step-strip:hover::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
 }
 
 .ctx-step-btn {
@@ -186,6 +258,13 @@
   color: var(--ink-secondary);
   white-space: nowrap;
   flex-shrink: 0;
+  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+.ctx-step-btn:hover:not(.is-active) {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
 }
 
 .ctx-step-btn.is-active {

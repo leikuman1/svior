@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { NodesStatusSummary, PublicConfig } from "../../types/api";
 import { Badge } from "../../components/Badge";
+import { copyToClipboard } from "../../utils/clipboard";
 import { PanelSaveBar } from "./PanelSaveBar";
 import { EMPTY_SECRET, SecretField, type SecretFieldState } from "./SecretField";
 
@@ -132,10 +133,8 @@ export function NodesPanel({
                   try {
                     const issued = await onGenerateNodePairing();
                     setFreshPair(issued);
-                    if (navigator.clipboard?.writeText) {
-                      await navigator.clipboard.writeText(issued.pair_code).catch(() => {});
-                      setCopiedPair(true);
-                    }
+                    const ok = await copyToClipboard(issued.pair_code);
+                    setCopiedPair(ok);
                   } finally {
                     setPairingBusy(false);
                   }
@@ -162,10 +161,8 @@ export function NodesPanel({
                     type="button"
                     className="btn btn-sm"
                     onClick={async () => {
-                      if (navigator.clipboard?.writeText) {
-                        await navigator.clipboard.writeText(freshPair.pair_code).catch(() => {});
-                        setCopiedPair(true);
-                      }
+                      const ok = await copyToClipboard(freshPair.pair_code);
+                      setCopiedPair(ok);
                     }}
                   >
                     {copiedPair ? "已复制" : "复制配对码"}

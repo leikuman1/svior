@@ -5,13 +5,23 @@
  * redacted views of System Prompt, bound tools, messages, and <system-reminder>.
  */
 
-import { memo, useEffect, useMemo, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import type { ContextDebugSnapshot } from "../../types/api";
 import { useSessionCacheMetrics } from "../../state/cacheMetricsStore";
 import { contextDebugStore, useSessionContextDebug } from "../../state/contextDebugStore";
 import { Badge } from "../../components/Badge";
-import { CopyIcon } from "../../components/Icons";
-import { copyToClipboard } from "../../components/MarkdownView";
+import { ChevronLeftIcon, ChevronRightIcon, CopyIcon } from "../../components/Icons";
+import { copyToClipboard } from "../../utils/clipboard";
 
 interface ContextWindowPanelProps {
   sessionId: string;
@@ -69,7 +79,34 @@ export const ContextWindowPanel = memo(function ContextWindowPanel({
   const cached = useSessionContextDebug(sessionId);
 
   const [selectedIndex, setSelectedIndex] = useState(0);
-  const [copiedSys, setCopiedSys] = useState(false);
+  const [copySysState, setCopySysState] = useState<"idle" | "copied" | "failed">("idle");
+  const copySysTimerRef = useRef<number | null>(null);
+  const stepStripRef = useRef<HTMLDivElement | null>(null);
+  const stepBtnRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const [scrollEdges, setScrollEdges] = useState({ overflow: false, left: false, right: false });
+  const [isDraggingStrip, setIsDraggingStrip] = useState(false);
+  const dragStateRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startScrollLeft: number;
+    active: boolean;
+    moved: boolean;
+  }>({
+    pointerId: -1,
+    startX: 0,
+    startScrollLeft: 0,
+    active: false,
+    moved: false,
+  });
+  const suppressClickRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      if (copySysTimerRef.current !== null) {
+        window.clearTimeout(copySysTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setSelectedIndex(0);
@@ -91,6 +128,186 @@ export const ContextWindowPanel = memo(function ContextWindowPanel({
   const recent: ContextDebugSnapshot[] = data?.recent ?? [];
   const active: ContextDebugSnapshot | null = recent[selectedIndex] ?? data?.latest ?? null;
   const stats = liveMetrics?.stats ?? data?.cache_stats;
+
+  const updateScrollEdges = useCallback(() => {
+    const el = stepStripRef.current;
+    if (!el) {
+      setScrollEdges((prev) =>
+        prev.overflow || prev.left || prev.right
+          ? { overflow: false, left: false, right: false }
+          : prev,
+      );
+      return;
+    }
+    const maxScroll = el.scrollWidth - el.clientWidth;
+    const overflow = maxScroll > 2;
+    const left = overflow && el.scrollLeft > 2;
+    const right = overflow && el.scrollLeft < maxScroll - 2;
+    setScrollEdges((prev) =>
+      prev.overflow === overflow && prev.left === left && prev.right === right
+        ? prev
+        : { overflow, left, right },
+    );
+  }, []);
+
+  useEffect(() => {
+    const el = stepStripRef.current;
+    if (!el) {
+      return;
+    }
+    updateScrollEdges();
+
+    const onScroll = () => updateScrollEdges();
+    const onWheel = (event: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth + 1) {
+        return;
+      }
+      if (Math.abs(event.deltaY) >= Math.abs(event.deltaX) && event.deltaY !== 0) {
+        event.preventDefault();
+        el.scrollLeft += event.deltaY;
+      }
+    };
+
+    el.addEventListener("scroll", onScroll, { passive: true });
+    el.addEventListener("wheel", onWheel, { passive: false });
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => updateScrollEdges());
+      ro.observe(el);
+    }
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      el.removeEventListener("wheel", onWheel);
+      ro?.disconnect();
+    };
+  }, [recent.length, sessionId, updateScrollEdges]);
+
+  useEffect(() => {
+    const el = stepStripRef.current;
+    const btn = stepBtnRefs.current[selectedIndex];
+    if (!el || !btn) {
+      return;
+    }
+    if (selectedIndex === 0) {
+      el.scrollTo({ left: 0, behavior: "smooth" });
+      return;
+    }
+    const pad = 16;
+    const btnLeft = btn.offsetLeft;
+    const btnRight = btnLeft + btn.offsetWidth;
+    const viewLeft = el.scrollLeft;
+    const viewRight = viewLeft + el.clientWidth;
+    if (btnLeft < viewLeft + pad) {
+      el.scrollTo({ left: Math.max(0, btnLeft - pad), behavior: "smooth" });
+    } else if (btnRight > viewRight - pad) {
+      el.scrollTo({ left: btnRight - el.clientWidth + pad, behavior: "smooth" });
+    }
+  }, [selectedIndex, recent.length]);
+
+  const scrollStripBy = useCallback((delta: number) => {
+    const el = stepStripRef.current;
+    if (!el) {
+      return;
+    }
+    el.scrollBy({ left: delta, behavior: "smooth" });
+  }, []);
+
+  const handleStripPointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || event.pointerType === "touch") {
+      return;
+    }
+    const el = stepStripRef.current;
+    if (!el || el.scrollWidth <= el.clientWidth + 1) {
+      return;
+    }
+    dragStateRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startScrollLeft: el.scrollLeft,
+      active: true,
+      moved: false,
+    };
+    suppressClickRef.current = false;
+  }, []);
+
+  const handleStripPointerMove = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragStateRef.current;
+    if (!drag.active || drag.pointerId !== event.pointerId) {
+      return;
+    }
+    const el = stepStripRef.current;
+    if (!el) {
+      return;
+    }
+    const dx = event.clientX - drag.startX;
+    if (!drag.moved) {
+      if (Math.abs(dx) < 4) {
+        return;
+      }
+      drag.moved = true;
+      suppressClickRef.current = true;
+      setIsDraggingStrip(true);
+      try {
+        el.setPointerCapture(event.pointerId);
+      } catch {
+        // Ignore if capture is unsupported.
+      }
+    }
+    el.scrollLeft = drag.startScrollLeft - dx;
+  }, []);
+
+  const handleStripPointerEnd = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragStateRef.current;
+    if (!drag.active || drag.pointerId !== event.pointerId) {
+      return;
+    }
+    const el = stepStripRef.current;
+    const hadMoved = drag.moved;
+    drag.active = false;
+    drag.moved = false;
+    setIsDraggingStrip(false);
+    if (el && el.hasPointerCapture(event.pointerId)) {
+      try {
+        el.releasePointerCapture(event.pointerId);
+      } catch {
+        // Ignore release errors.
+      }
+    }
+    if (hadMoved) {
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 0);
+    }
+  }, []);
+
+  const handleStripClickCapture = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
+    if (suppressClickRef.current) {
+      event.preventDefault();
+      event.stopPropagation();
+      suppressClickRef.current = false;
+    }
+  }, []);
+
+  const handleStripKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (recent.length <= 1) {
+        return;
+      }
+      if (event.key === "ArrowRight") {
+        event.preventDefault();
+        const next = Math.min(recent.length - 1, selectedIndex + 1);
+        setSelectedIndex(next);
+        stepBtnRefs.current[next]?.focus();
+      } else if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        const prev = Math.max(0, selectedIndex - 1);
+        setSelectedIndex(prev);
+        stepBtnRefs.current[prev]?.focus();
+      }
+    },
+    [recent.length, selectedIndex],
+  );
 
   const groupedTools = useMemo(() => {
     if (!active) {
@@ -232,20 +449,63 @@ export const ContextWindowPanel = memo(function ContextWindowPanel({
 
       {/* 2. Recent Call Selector (multi-step tool loops) */}
       {recent.length > 1 ? (
-        <div className="ctx-step-strip" role="tablist" aria-label="最近模型调用步骤">
-          {recent.map((snap, idx) => (
+        <div
+          className={`ctx-step-bar${scrollEdges.left ? " has-left" : ""}${scrollEdges.right ? " has-right" : ""}`}
+        >
+          {scrollEdges.overflow ? (
             <button
-              key={`${snap.run_id}-${idx}`}
               type="button"
-              role="tab"
-              aria-selected={selectedIndex === idx}
-              className={`ctx-step-btn${selectedIndex === idx ? " is-active" : ""}`}
-              onClick={() => setSelectedIndex(idx)}
+              className="ctx-step-nav"
+              aria-label="向左查看更多调用"
+              disabled={!scrollEdges.left}
+              onClick={() => scrollStripBy(-160)}
             >
-              {snap.call_kind === "compaction" ? "压缩" : idx === 0 ? "最新" : `-${idx}`} ·{" "}
-              {Math.round((snap.usage.cache_hit_ratio ?? 0) * 100)}%
+              <ChevronLeftIcon size={13} />
             </button>
-          ))}
+          ) : null}
+
+          <div
+            ref={stepStripRef}
+            className={`ctx-step-strip${isDraggingStrip ? " is-dragging" : ""}`}
+            role="tablist"
+            aria-label="最近模型调用步骤"
+            onPointerDown={handleStripPointerDown}
+            onPointerMove={handleStripPointerMove}
+            onPointerUp={handleStripPointerEnd}
+            onPointerCancel={handleStripPointerEnd}
+            onClickCapture={handleStripClickCapture}
+            onKeyDown={handleStripKeyDown}
+          >
+            {recent.map((snap, idx) => (
+              <button
+                key={`${snap.run_id}-${idx}`}
+                ref={(node) => {
+                  stepBtnRefs.current[idx] = node;
+                }}
+                type="button"
+                role="tab"
+                aria-selected={selectedIndex === idx}
+                tabIndex={selectedIndex === idx ? 0 : -1}
+                className={`ctx-step-btn${selectedIndex === idx ? " is-active" : ""}`}
+                onClick={() => setSelectedIndex(idx)}
+              >
+                {snap.call_kind === "compaction" ? "压缩" : idx === 0 ? "最新" : `-${idx}`} ·{" "}
+                {Math.round((snap.usage.cache_hit_ratio ?? 0) * 100)}%
+              </button>
+            ))}
+          </div>
+
+          {scrollEdges.overflow ? (
+            <button
+              type="button"
+              className="ctx-step-nav"
+              aria-label="向右查看更多调用"
+              disabled={!scrollEdges.right}
+              onClick={() => scrollStripBy(160)}
+            >
+              <ChevronRightIcon size={13} />
+            </button>
+          ) : null}
         </div>
       ) : null}
 
@@ -296,14 +556,21 @@ export const ContextWindowPanel = memo(function ContextWindowPanel({
               type="button"
               className="text-link-btn"
               onClick={async () => {
-                if (await copyToClipboard(active.system_prompt.preview)) {
-                  setCopiedSys(true);
-                  window.setTimeout(() => setCopiedSys(false), 1400);
+                const ok = await copyToClipboard(active.system_prompt.preview);
+                setCopySysState(ok ? "copied" : "failed");
+                if (copySysTimerRef.current !== null) {
+                  window.clearTimeout(copySysTimerRef.current);
                 }
+                copySysTimerRef.current = window.setTimeout(() => {
+                  setCopySysState("idle");
+                  copySysTimerRef.current = null;
+                }, 1400);
               }}
             >
               <CopyIcon size={11} />
-              <span>{copiedSys ? "已复制" : "复制"}</span>
+              <span>
+                {copySysState === "copied" ? "已复制" : copySysState === "failed" ? "复制失败" : "复制"}
+              </span>
             </button>
           </div>
           <pre className="raw-pre ctx-pre">{active.system_prompt.preview}</pre>

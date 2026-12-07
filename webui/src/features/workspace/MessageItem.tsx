@@ -1,8 +1,9 @@
-import { memo, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { formatShortTime } from "../../utils/format";
 import { useCompletedTurnTrace } from "../../state/streamStore";
 import { CopyIcon } from "../../components/Icons";
-import { copyToClipboard, MarkdownView } from "../../components/MarkdownView";
+import { MarkdownView } from "../../components/MarkdownView";
+import { copyToClipboard } from "../../utils/clipboard";
 import { TurnTraceBar } from "./TurnTraceBar";
 
 interface MessageItemProps {
@@ -26,15 +27,28 @@ export const MessageItem = memo(function MessageItem({
   canRetry = false,
   onRetry,
 }: MessageItemProps) {
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const copyTimerRef = useRef<number | null>(null);
   const completedTrace = useCompletedTurnTrace(!isUser && !streaming ? requestId : undefined);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   async function handleCopy() {
     const ok = await copyToClipboard(text);
-    if (ok) {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
+    setCopyState(ok ? "copied" : "failed");
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
     }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopyState("idle");
+      copyTimerRef.current = null;
+    }, 1500);
   }
 
   return (
@@ -72,7 +86,7 @@ export const MessageItem = memo(function MessageItem({
             onClick={() => void handleCopy()}
           >
             <CopyIcon size={12} />
-            <span>{copied ? "已复制" : "复制"}</span>
+            <span>{copyState === "copied" ? "已复制" : copyState === "failed" ? "复制失败" : "复制"}</span>
           </button>
 
           {statusNote ? <span className="muted-text">{statusNote}</span> : null}

@@ -4,6 +4,8 @@ import {
   ArrowUp,
   Check,
   CheckSquare,
+  ChevronLeft,
+  ChevronRight,
   Columns2,
   Copy,
   Cpu,
@@ -121,4 +123,12 @@ export function LaptopIcon({ size = 16, strokeWidth = DEFAULT_STROKE, ...props }
 
 export function SendIcon({ size = 16, strokeWidth = DEFAULT_STROKE, ...props }: IconProps) {
   return <Send size={size} strokeWidth={strokeWidth} aria-hidden="true" {...props} />;
+}
+
+export function ChevronLeftIcon({ size = 16, strokeWidth = DEFAULT_STROKE, ...props }: IconProps) {
+  return <ChevronLeft size={size} strokeWidth={strokeWidth} aria-hidden="true" {...props} />;
+}
+
+export function ChevronRightIcon({ size = 16, strokeWidth = DEFAULT_STROKE, ...props }: IconProps) {
+  return <ChevronRight size={size} strokeWidth={strokeWidth} aria-hidden="true" {...props} />;
 }

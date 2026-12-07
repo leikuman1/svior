@@ -2,8 +2,11 @@
  * Never uses dangerouslySetInnerHTML; raw HTML tokens render as literal text.
  */
 
-import { Fragment, memo, useMemo, useState, type ReactNode } from "react";
+import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { marked, type Token, type Tokens } from "marked";
+import { copyToClipboard } from "../utils/clipboard";
+
+export { copyToClipboard };
 
 function sanitizeUrl(rawHref: string): string | null {
   try {
@@ -17,24 +20,28 @@ function sanitizeUrl(rawHref: string): string | null {
   }
 }
 
-export async function copyToClipboard(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function CodeBlock({ language, code }: { language: string; code: string }) {
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
 
   async function handleCopy() {
     const ok = await copyToClipboard(code);
-    if (ok) {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
+    setCopyState(ok ? "copied" : "failed");
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
     }
+    timerRef.current = window.setTimeout(() => {
+      setCopyState("idle");
+      timerRef.current = null;
+    }, 1500);
   }
 
   return (
@@ -42,7 +49,7 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
       <div className="code-block-header">
         <span>{language || "text"}</span>
         <button type="button" className="text-link-btn" onClick={() => void handleCopy()}>
-          {copied ? "已复制" : "复制代码"}
+          {copyState === "copied" ? "已复制" : copyState === "failed" ? "复制失败" : "复制代码"}
         </button>
       </div>
       <pre>
