@@ -616,6 +616,7 @@ class _BridgeEdgeMockNode:
         self.agy_started = asyncio.Event()
         self.long_output_mode = False
         self.gem_needs_login = False
+        self.gem_timeout = False
         self._cancel_events: dict[str, asyncio.Event] = {}
 
     def hello_manifest(self, node_id: str) -> dict[str, Any]:
@@ -767,6 +768,37 @@ class _BridgeEdgeMockNode:
                                 "elapsed_secs": 3.2,
                                 "needs_login": True,
                                 "reason": "检测到 Google 登录页",
+                                "cancelled": False,
+                            },
+                        }
+                    )
+                    return
+
+                if self.gem_timeout:
+                    await send_frame(
+                        {
+                            "type": "rpc_image",
+                            "action_id": aid,
+                            "mime": "image/png",
+                            "data_b64": _TINY_PNG_B64,
+                            "reason": "timeout",
+                            "caption": "Gemini 超时（300s），附上当前页面截图",
+                            "url": "https://gemini.google.com/app/timeout123",
+                        }
+                    )
+                    await send_frame(
+                        {
+                            "type": "rpc_result",
+                            "action_id": aid,
+                            "ok": False,
+                            "error": "Gemini timed out after 300s.",
+                            "output": "Gemini timed out after 300s.",
+                            "data": {
+                                "response": "已生成一半的《原神》介绍",
+                                "url": "https://gemini.google.com/app/timeout123",
+                                "elapsed_secs": 300.1,
+                                "needs_login": False,
+                                "reason": "timeout",
                                 "cancelled": False,
                             },
                         }
@@ -1267,6 +1299,79 @@ async def test_e2e_live_ws_quota_shot_gem_agy_approvals_reply_and_cancel(tmp_pat
             lambda c: int(c.execute("SELECT COUNT(*) FROM context_entries").fetchone()[0])
         )
         assert row_count == 0
+    finally:
+        stop_edge.set()
+        edge_task.cancel()
+        await asyncio.gather(edge_task, return_exceptions=True)
+        server.should_exit = True
+        await asyncio.gather(srv_task, return_exceptions=True)
+        await http_client.aclose()
+        await app.stop()
+
+
+@pytest.mark.asyncio
+async def test_gem_timeout_rpc_image_waits_for_upload_and_avoids_60s_watchdog_text(tmp_path):
+    cfg_path = tmp_path / "svior.json"
+    cfg = SviorConfig(data_dir=str(tmp_path / "cloud"))
+    cfg.llm.api_key = "test-p41-llm-timeout"
+    cfg.feishu.enabled = False
+    cfg.feishu.app_id = "cli_p41_timeout"
+    cfg.feishu.app_secret = "test-p41-timeout-secret"
+    cfg.feishu.admin_users = ["ou_owner"]
+    cfg.feishu.debounce_seconds = 0.0
+    cfg.nodes.enabled = True
+    cfg.nodes.token = "test-p41-timeout-ws-token"
+    cfg.save(cfg_path)
+
+    app = SviorApp(str(cfg_path))
+    await app.start()
+    app.local_bridge.card_patch_interval = 0.02
+
+    recorder = _FeishuMockRecorder()
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(recorder.handler))
+    app.feishu._http = http_client
+    app.feishu._owned_http = False
+
+    web = create_server(app, manage_lifecycle=False)
+    port = _free_port()
+    server = uvicorn.Server(uvicorn.Config(web, host="127.0.0.1", port=port, log_level="error"))
+    srv_task = asyncio.create_task(server.serve())
+    await _wait_for(lambda: server.started, timeout=5.0)
+
+    edge = _BridgeEdgeMockNode(["svior"])
+    edge.gem_timeout = True
+    stop_edge = asyncio.Event()
+    edge_task = asyncio.create_task(
+        edge.run_client(
+            f"ws://127.0.0.1:{port}/api/nodes/ws",
+            "test-p41-timeout-ws-token",
+            "win_pc",
+            stop_edge,
+        )
+    )
+
+    try:
+        await _wait_for(lambda: app.nodes.is_online("win_pc"), timeout=5.0)
+        await app._on_message(
+            ChannelMessage(channel="feishu", chat_id="oc_t1", sender_id="ou_owner", text="/gem 超时测试")
+        )
+        await _wait_for(lambda: len(recorder.sent_messages) >= 1)
+        card_id = recorder.sent_messages[0]["message_id"]
+        await _wait_for(
+            lambda: not _card_has_cancel_button(recorder.last_card_for(card_id))
+        )
+        # Standalone timeout screenshot MUST have been uploaded & sent before finish settled.
+        img_msgs = [m for m in recorder.sent_messages if m["msg_type"] == "image"]
+        assert len(img_msgs) == 1
+
+        all_texts = "\n".join(recorder.card_texts_for(card_id))
+        assert "等待已达 60 秒" not in all_texts
+        final_card = recorder.last_card_for(card_id)
+        assert final_card["header"]["title"]["content"] == "Gemini · 超时"
+        assert final_card["header"]["template"] == "orange"
+        final_md = _extract_card_markdown(final_card)
+        assert "Gemini timed out after 300s." in final_md
+        assert "已生成一半的《原神》介绍" in final_md
     finally:
         stop_edge.set()
         edge_task.cancel()

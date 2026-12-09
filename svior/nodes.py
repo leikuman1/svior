@@ -111,6 +111,7 @@ class NodeRegistry:
         self._pending_conn: dict[str, _NodeConnection] = {}
         self._progress_callbacks: dict[str, ProgressCallback] = {}
         self._progress_tasks: set[asyncio.Task[Any]] = set()
+        self._action_progress_tasks: dict[str, set[asyncio.Task[Any]]] = {}
         self._on_online: list[NodeOnlineHook] = []
         self._last_disconnect_at: dict[str, float] = {}
         self._online_waiters: dict[str, list[asyncio.Event]] = {}
@@ -256,6 +257,7 @@ class NodeRegistry:
         if self._progress_tasks:
             await asyncio.gather(*list(self._progress_tasks), return_exceptions=True)
             self._progress_tasks.clear()
+        self._action_progress_tasks.clear()
         for action_id in list(self._pending):
             node_id, fut = self._pending.pop(action_id)
             if not fut.done():
@@ -515,6 +517,8 @@ class NodeRegistry:
         return existed
 
     def _schedule_progress(self, cb: ProgressCallback, frame: dict[str, Any]) -> None:
+        action_id = str(frame.get("action_id") or "")
+
         async def _run() -> None:
             try:
                 await cb(frame)
@@ -530,7 +534,40 @@ class NodeRegistry:
 
         task = asyncio.create_task(_run())
         self._progress_tasks.add(task)
-        task.add_done_callback(self._progress_tasks.discard)
+        if action_id:
+            self._action_progress_tasks.setdefault(action_id, set()).add(task)
+
+        def _cleanup(done: asyncio.Task[Any]) -> None:
+            self._progress_tasks.discard(done)
+            if action_id:
+                bucket = self._action_progress_tasks.get(action_id)
+                if bucket is not None:
+                    bucket.discard(done)
+                    if not bucket:
+                        self._action_progress_tasks.pop(action_id, None)
+
+        task.add_done_callback(_cleanup)
+
+    async def wait_progress(self, action_id: str, *, timeout: float = 10.0) -> None:
+        """Wait for all scheduled progress/image callbacks of ``action_id`` to finish."""
+        aid = (action_id or "").strip()
+        if not aid:
+            return
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        while True:
+            tasks = list(self._action_progress_tasks.get(aid) or ())
+            if not tasks:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True),
+                    timeout=remaining,
+                )
+            except TimeoutError:
+                return
 
     async def _rpc(
         self,

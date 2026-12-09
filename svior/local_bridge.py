@@ -1031,6 +1031,10 @@ class LocalBridgeService:
                 if reason == "needs_login":
                     status_note = "⚠️ 检测到需要登录或人机验证，已推送现场截图，请在电脑端 EgoLite 窗口处理。"
                     await card.patch_now(status_note, title="Gemini · 需要登录/验证", template="orange")
+                elif reason == "timeout":
+                    extra = caption or "Gemini 生成超时，已推送当前页面现场截图。"
+                    status_note = f"⏱️ {extra}"
+                    await card.patch_now(status_note, title="Gemini · 超时", template="orange")
                 else:
                     extra = caption or "仍在等待 Gemini 生成回复，可随时点击「停止任务」。"
                     status_note = f"⏱️ 等待已达 60 秒，已推送现场截图。\n{extra}"
@@ -1072,7 +1076,11 @@ class LocalBridgeService:
 
         try:
             resp = await rpc_task
-            await asyncio.sleep(0)
+            wait_progress = getattr(self._app.nodes, "wait_progress", None)
+            if callable(wait_progress):
+                await wait_progress(action_id, timeout=10.0)
+            else:
+                await asyncio.sleep(0)
             if in_flight_images:
                 await asyncio.gather(*list(in_flight_images), return_exceptions=True)
         except asyncio.CancelledError:
@@ -1112,6 +1120,13 @@ class LocalBridgeService:
 
         if not resp.get("ok"):
             err = str(resp.get("error") or data.get("reason") or resp.get("output") or "未知错误")
+            if data.get("reason") == "timeout":
+                partial = str(data.get("response") or "").strip()
+                body = f"执行失败：{err}"
+                if partial:
+                    body += f"\n\n已生成的部分内容：\n\n{partial}"
+                await card.finish(body, title="Gemini · 超时", template="orange")
+                return
             await card.finish(f"执行失败：{err}", title="Gemini · 失败", template="red")
             return
 
