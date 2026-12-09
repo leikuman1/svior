@@ -88,6 +88,7 @@ class SviorApp:
         from .context import ContextHub
         from .embedding import EmbeddingClient
         from .governance import Governance
+        from .local_bridge import LocalBridgeService
         from .memory import MemoryStore
         from .nodes import NodeRegistry
         from .orchestration import Orchestrator
@@ -134,17 +135,20 @@ class SviorApp:
             soul=self.soul,
         )
         self.local = LocalChannel(self.bus, self.storage, self._on_message)
+        self.local_bridge = LocalBridgeService(self)
         self.feishu = FeishuChannel(
             self.config.feishu,
             self.bus,
             self.storage,
             self._on_message,
             on_approval=self.resolve_approval,
+            on_cancel=self.local_bridge.handle_cancel_callback,
         )
         self._subscriptions.append(self.bus.subscribe(self._task_event, EventKind.task_state.value))
         self._subscriptions.append(self.bus.subscribe(self._approval_event, EventKind.approval_requested.value))
         self.running = True
         await self.local.start()
+        await self.local_bridge.start()
         await self.mcp.start()
         await self.nodes.start()
         await self.feishu.start()
@@ -170,6 +174,7 @@ class SviorApp:
                     errors.append(exc)
 
         try:
+            await close_component("local_bridge", "stop")
             await close_component("feishu", "stop")
             await close_component("nodes", "stop")
             await close_component("mcp", "stop")

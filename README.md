@@ -2,8 +2,8 @@
 
 面向个人长期协作场景的轻量 AI Agent 中枢，采用 **Python（FastAPI / 原生 OpenAI SDK ReAct 运行时 / SQLite WAL）+ React / TypeScript / Vite** 架构，配套原生 Rust/Tauri 桌面端（`svior-desktop`），聚焦 **KV-Cache 友好的长上下文引擎、Tailscale 私网直连边缘节点、四层作用域隔离记忆、细粒度权限治理与轻量异步任务编排**（支持飞书官方长连接通道与云端 MCP 扩展）。
 
-> **工程验证现状**（详见 [Phase 40 原生 OpenAI SDK ReAct 循环验收记录](docs/backend/phase-40-native-openai-react-loop.md)）：
-> - 后端全量回归：**`321 passed, 9 skipped`**（`uv run pytest -q`，覆盖原生 OpenAI SDK ReAct 循环、同轮思考续传、WAL 上下文压缩、顶层 Prompt & `SOUL.md`、边缘节点 RPC、飞书渠道、MCP、轻量编排与 Worktree 隔离）；
+> **工程验证现状**（详见 [Phase 41 飞书跨端本地桥接规格与验收](docs/backend/phase-41-feishu-local-bridges.md) 与 [Phase 40 原生 OpenAI SDK ReAct 循环验收记录](docs/backend/phase-40-native-openai-react-loop.md)）：
+> - 后端全量回归：**`333 passed, 9 skipped`**（`uv run pytest -q`，含 Phase 41 飞书本地桥接 `/gem` / `/agy` / `/shot` / `/quota` / `/cancel`、流式刷卡、独立图片推送、引用续聊与档位 1 审批自动续跑；桌面端 `svior-desktop` Rust 单测 **`14 passed, 0 failed`**）；
 > - 前端构建：`npm run check` 零类型错误，`npm run build` 产出至 `svior/web/static/`，桌面（`1440×900` 浅/深双色）与移动（`390×844`）双视口实机验收通过；
 > - 支持离线全链路烟测（`--diagnose` / `--framework-smoke`）、Tailscale 私网 HTTPS/WSS 免 Token 直连与 Debian 12 `systemd` 单机部署。
 
@@ -143,7 +143,7 @@ npm run dev     # 本地热重载开发服务器（代理 /api 与 /health 至 1
 ## 阶段演进与技术文档
 
 <details>
-<summary>展开查看当前架构文档（Phase 24 – Phase 40）与专题沉淀</summary>
+<summary>展开查看当前架构文档（Phase 24 – Phase 41）与专题沉淀</summary>
 
 - [Phase 24 静态 System 前缀、模型自主记忆工具与 Eval 基线](docs/backend/phase-24-cache-memory-evals.md)（[实模评测报告](docs/evals/phase-24-live-eval.md)）
 - [Phase 25 编排松绑、产品大瘦身、三档权限与 Lucide 图标升级](docs/backend/phase-25-slim-orchestration-permissions.md)
@@ -161,6 +161,7 @@ npm run dev     # 本地热重载开发服务器（代理 /api 与 /health 至 1
 - [Phase 38 接入 DeepSeek 官方联网搜索与网页抓取工具（web_search / web_fetch）](docs/backend/phase-38-deepseek-web-tools.md)
 - [Phase 39 服务端冗余清理、隐患加固与热点函数拆解](docs/backend/phase-39-backend-cleanup-and-hardening.md)
 - [Phase 40 移除 Deep Agents / LangChain，切换为官方 OpenAI SDK 原生 ReAct 循环](docs/backend/phase-40-native-openai-react-loop.md)
+- [Phase 41 飞书跨端本地桥接：EgoLite Gemini 对话与 AGY CLI 工作区控制](docs/backend/phase-41-feishu-local-bridges.md)
 - [重点 Bug 与排查记录](docs/bugs/README.md)
 - [性能优化报告：上下文窗口切换与首屏冷启动](docs/performance/context-debug-and-startup-optimization.md)
 - [评测报告：System Prompt vs Tool Schema 消融实验](docs/evals/phase-37-prompt-vs-schema-ablation.md)

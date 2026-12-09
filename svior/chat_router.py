@@ -62,9 +62,11 @@ class ChatRouter:
             return
         stripped = message.text.strip()
         debounce_sec = float(getattr(app.config.feishu, "debounce_seconds", 0.0) or 0.0)
+        bridge = getattr(app, "local_bridge", None)
         if (
             message.channel == "feishu"
             and debounce_sec > 0
+            and not (bridge is not None and bridge.is_bridge_message(message))
             and not stripped.startswith(("/approve ", "/deny ", "/task "))
             and parse_feishu_command(stripped) is None
         ):
@@ -157,6 +159,13 @@ class ChatRouter:
                 await self._respond(message, session, policy_session=policy_session)
                 if request_id:
                     await app.storage.update_chat_request(request_id, "completed")
+                return
+
+            if (
+                message.channel == "feishu"
+                and getattr(app, "local_bridge", None) is not None
+                and await app.local_bridge.try_handle(message)
+            ):
                 return
 
             unified_session: dict | None = None

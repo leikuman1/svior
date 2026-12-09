@@ -38,6 +38,7 @@ _NODE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
 _MANIFESTS_KV_KEY = "nodes:known_manifests"
 
 NodeOnlineHook = Callable[[str], Awaitable[None]]
+ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 
 _TAILSCALE_NETS = (
@@ -108,6 +109,8 @@ class NodeRegistry:
         self._descriptors: dict[str, ToolDescriptor] = {}
         self._pending: dict[str, tuple[str, asyncio.Future]] = {}
         self._pending_conn: dict[str, _NodeConnection] = {}
+        self._progress_callbacks: dict[str, ProgressCallback] = {}
+        self._progress_tasks: set[asyncio.Task[Any]] = set()
         self._on_online: list[NodeOnlineHook] = []
         self._last_disconnect_at: dict[str, float] = {}
         self._online_waiters: dict[str, list[asyncio.Event]] = {}
@@ -118,6 +121,22 @@ class NodeRegistry:
 
     def is_online(self, node_id: str) -> bool:
         return node_id in self._online
+
+    def online_node_for_capability(self, capability: str) -> str | None:
+        cap = (capability or "").strip()
+        if not cap:
+            return None
+        for node_id in sorted(self._online):
+            manifest = self._manifests.get(node_id)
+            if isinstance(manifest, dict) and cap in (manifest.get("capabilities") or []):
+                return node_id
+        return None
+
+    def node_workspaces(self, node_id: str) -> list[str]:
+        manifest = self._manifests.get(node_id)
+        if not isinstance(manifest, dict):
+            return []
+        return [str(w) for w in (manifest.get("workspaces") or []) if isinstance(w, str)]
 
     def verify_token(self, authorization_header: str | None) -> bool:
         if not self.config.enabled:
@@ -170,6 +189,7 @@ class NodeRegistry:
         for action_id, target_conn in list(self._pending_conn.items()):
             if target_conn is dead:
                 self._pending_conn.pop(action_id, None)
+                self._progress_callbacks.pop(action_id, None)
                 pair = self._pending.pop(action_id, None)
                 if pair is not None and not pair[1].done():
                     pair[1].set_exception(NodeOfflineError(pair[0], reason, action_id))
@@ -229,6 +249,13 @@ class NodeRegistry:
         for node_id in list(self._online_waiters):
             self._notify_online_waiters(node_id)
         self._pending_conn.clear()
+        self._progress_callbacks.clear()
+        for task in list(self._progress_tasks):
+            if not task.done():
+                task.cancel()
+        if self._progress_tasks:
+            await asyncio.gather(*list(self._progress_tasks), return_exceptions=True)
+            self._progress_tasks.clear()
         for action_id in list(self._pending):
             node_id, fut = self._pending.pop(action_id)
             if not fut.done():
@@ -316,12 +343,26 @@ class NodeRegistry:
             workspaces = sorted(str(w)[:64] for w in raw_workspaces if isinstance(w, str))
         else:
             workspaces = []
+        raw_capabilities = frame.get("capabilities") or []
+        capabilities: list[str] = []
+        if isinstance(raw_capabilities, list):
+            seen_caps: set[str] = set()
+            for item in raw_capabilities:
+                if not isinstance(item, str):
+                    continue
+                cap = item.strip()[:64]
+                if cap and cap not in seen_caps:
+                    seen_caps.add(cap)
+                    capabilities.append(cap)
+                    if len(capabilities) >= 32:
+                        break
 
         manifest = {
             "node_id": node_id,
             "os": str(frame.get("os") or "unknown")[:80],
             "hostname": str(frame.get("hostname") or "")[:80],
             "workspaces": workspaces[:50],
+            "capabilities": capabilities,
             "tools": [
                 {
                     "name": str(t.get("name") or "")[:64],
@@ -415,9 +456,15 @@ class NodeRegistry:
                     await conn.send_json({"type": "pong", "ts": now()})
                 elif msg_type == "hello":
                     conn = await self._register_hello(ws, frame)
+                elif msg_type in {"rpc_progress", "rpc_image"}:
+                    action_id = str(frame.get("action_id") or "")
+                    cb = self._progress_callbacks.get(action_id)
+                    if cb is not None:
+                        self._schedule_progress(cb, frame)
                 elif msg_type == "rpc_result":
                     action_id = str(frame.get("action_id") or "")
                     self._pending_conn.pop(action_id, None)
+                    self._progress_callbacks.pop(action_id, None)
                     pair = self._pending.pop(action_id, None)
                     if pair is not None and not pair[1].done():
                         pair[1].set_result(frame)
@@ -467,7 +514,33 @@ class NodeRegistry:
             await self._persist_manifests()
         return existed
 
-    async def _rpc(self, node_id: str, payload: dict[str, Any], *, canonical_name: str = "rpc") -> dict[str, Any]:
+    def _schedule_progress(self, cb: ProgressCallback, frame: dict[str, Any]) -> None:
+        async def _run() -> None:
+            try:
+                await cb(frame)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Edge node progress callback failed (type=%s, action_id=%s): %s",
+                    frame.get("type"),
+                    frame.get("action_id"),
+                    type(exc).__name__,
+                )
+
+        task = asyncio.create_task(_run())
+        self._progress_tasks.add(task)
+        task.add_done_callback(self._progress_tasks.discard)
+
+    async def _rpc(
+        self,
+        node_id: str,
+        payload: dict[str, Any],
+        *,
+        canonical_name: str = "rpc",
+        timeout: float | None = None,
+        on_progress: ProgressCallback | None = None,
+    ) -> dict[str, Any]:
         action_id = str(payload.get("action_id") or new_id("act"))
         payload = {**payload, "action_id": action_id}
         conn = self._online.get(node_id)
@@ -477,18 +550,74 @@ class NodeRegistry:
         fut: asyncio.Future = loop.create_future()
         self._pending[action_id] = (node_id, fut)
         self._pending_conn[action_id] = conn
-        timeout = max(2.0, min(float(self.config.rpc_timeout or 60.0), 300.0))
+        if on_progress is not None:
+            self._progress_callbacks[action_id] = on_progress
+        if timeout is None:
+            rpc_timeout = max(2.0, min(float(self.config.rpc_timeout or 60.0), 300.0))
+        else:
+            rpc_timeout = max(2.0, min(float(timeout), 900.0))
         try:
             await conn.send_json(payload)
-            return await asyncio.wait_for(fut, timeout=timeout)
+            return await asyncio.wait_for(fut, timeout=rpc_timeout)
         except TimeoutError:
+            raise TimeoutError(f"Edge node '{node_id}' RPC timed out after {rpc_timeout:g}s.") from None
+        finally:
             self._pending.pop(action_id, None)
             self._pending_conn.pop(action_id, None)
-            raise TimeoutError(f"Edge node '{node_id}' RPC timed out after {timeout:g}s.") from None
-        except Exception:
-            self._pending.pop(action_id, None)
-            self._pending_conn.pop(action_id, None)
-            raise
+            self._progress_callbacks.pop(action_id, None)
+
+    async def call_streaming_tool(
+        self,
+        node_id: str,
+        tool: str,
+        arguments: dict[str, Any],
+        *,
+        timeout: float = 300.0,
+        on_progress: ProgressCallback | None = None,
+        action_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Invoke a bridge/streaming tool on an online edge node and return the full rpc_result frame."""
+        aid = (action_id or "").strip() or new_id("act")
+        clamped_timeout = max(5.0, min(float(timeout), 900.0))
+        canonical = f"node:{node_id}.{tool}"
+        args = dict(arguments or {})
+        if not self.is_online(node_id):
+            grace = self._reconnect_grace(node_id)
+            if grace <= 0.0 or not await self.wait_for_reconnect(node_id, grace):
+                raise NodeOfflineError(node_id, canonical, aid, args)
+        payload = {
+            "type": "tool_call",
+            "action_id": aid,
+            "tool": tool,
+            "arguments": args,
+        }
+        return await self._rpc(
+            node_id,
+            payload,
+            canonical_name=canonical,
+            timeout=clamped_timeout,
+            on_progress=on_progress,
+        )
+
+    async def cancel_action(self, node_id: str, action_id: str) -> bool:
+        """Send an asynchronous cancel_action control frame to a connected edge node."""
+        aid = (action_id or "").strip()
+        if not aid:
+            return False
+        conn = self._online.get(node_id)
+        if conn is None:
+            return False
+        try:
+            await conn.send_json({"type": "cancel_action", "action_id": aid})
+            return True
+        except Exception as exc:
+            logger.warning(
+                "Failed to send cancel_action '%s' to node '%s': %s",
+                aid,
+                node_id,
+                type(exc).__name__,
+            )
+            return False
 
     # ------------------------------------------------------------------
     # ToolProvider protocol + cross-machine artifact probe

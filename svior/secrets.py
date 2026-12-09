@@ -8,9 +8,22 @@ streamed deltas.
 from __future__ import annotations
 
 import os
+import re
 from typing import Iterable
 
 _SENSITIVE_KEY_HINTS = ("auth", "key", "token", "secret", "pass", "cookie", "cred")
+
+_BEARER_TOKEN_RE = re.compile(r"(?i)(\bBearer\s+)([A-Za-z0-9._~+/=-]{8,})")
+_DIRECT_TOKEN_PATTERNS = (
+    re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{10,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{16,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9_]{12,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{8,}"),
+)
+_ASSIGNMENT_SECRET_RE = re.compile(
+    r"(?i)(\b[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)\b\s*=\s*)"
+    r"(?:\"([^\r\n\"]{4,})\"|'([^\r\n']{4,})'|([^\s'\"`#,;}{)\]&]{4,}))"
+)
 
 
 def is_sensitive_key(key: str) -> bool:
@@ -72,3 +85,35 @@ def redact_secrets(text: str, secrets: Iterable[str], placeholder: str = "[REDAC
         if secret:
             text = text.replace(secret, placeholder)
     return text
+
+
+def redact_common_credentials(
+    text: str,
+    extra_secrets: Iterable[str] = (),
+    placeholder: str = "[REDACTED]",
+) -> str:
+    """Redact known configured secrets plus common credential patterns."""
+    if not text:
+        return text
+    masked = redact_secrets(text, extra_secrets, placeholder=placeholder)
+    masked = _BEARER_TOKEN_RE.sub(
+        lambda m: m.group(0) if m.group(2) == placeholder else f"{m.group(1)}{placeholder}",
+        masked,
+    )
+    for pattern in _DIRECT_TOKEN_PATTERNS:
+        masked = pattern.sub(placeholder, masked)
+
+    def _replace_assignment(match: re.Match[str]) -> str:
+        prefix = match.group(1)
+        dq, sq, bare = match.group(2), match.group(3), match.group(4)
+        if dq is not None:
+            return match.group(0) if dq == placeholder else f'{prefix}"{placeholder}"'
+        if sq is not None:
+            return match.group(0) if sq == placeholder else f"{prefix}'{placeholder}'"
+        if bare is not None:
+            if bare == placeholder or match.string.startswith(placeholder, match.start(4)):
+                return match.group(0)
+            return f"{prefix}{placeholder}"
+        return match.group(0)
+
+    return _ASSIGNMENT_SECRET_RE.sub(_replace_assignment, masked)

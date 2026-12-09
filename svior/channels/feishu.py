@@ -32,6 +32,7 @@ _MAX_CARD_CHARS = 3800
 _MENTION_RE = re.compile(r"@_user_\d+\s*")
 
 ApprovalCallback = Callable[[str, bool], Awaitable[bool]]
+CancelCallback = Callable[[str], Awaitable[bool]]
 
 
 def build_markdown_card(text: str, *, title: str = "") -> dict[str, Any]:
@@ -49,6 +50,57 @@ def build_markdown_card(text: str, *, title: str = "") -> dict[str, Any]:
         card["header"] = {
             "title": {"tag": "plain_text", "content": title[:100]},
             "template": "wathet",
+        }
+    return card
+
+
+def build_status_card(
+    text: str,
+    *,
+    title: str = "",
+    template: str = "wathet",
+    cancel_token: str = "",
+) -> dict[str, Any]:
+    """Build a Feishu Card 2.0 status card with an optional cancel callback button."""
+    elements: list[dict[str, Any]] = [
+        {"tag": "markdown", "content": text},
+    ]
+    token = (cancel_token or "").strip()
+    if token:
+        elements.append(
+            {
+                "tag": "column_set",
+                "flex_mode": "none",
+                "columns": [
+                    {
+                        "tag": "column",
+                        "width": "auto",
+                        "elements": [
+                            {
+                                "tag": "button",
+                                "text": {"tag": "plain_text", "content": "停止任务"},
+                                "type": "danger",
+                                "behaviors": [
+                                    {
+                                        "type": "callback",
+                                        "value": {"action": "cancel_bridge", "token": token},
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+    card: dict[str, Any] = {
+        "schema": "2.0",
+        "config": {"wide_screen_mode": True},
+        "body": {"elements": elements},
+    }
+    if title:
+        card["header"] = {
+            "title": {"tag": "plain_text", "content": title[:100]},
+            "template": template or "wathet",
         }
     return card
 
@@ -190,11 +242,13 @@ class FeishuChannel(ChannelPersistence):
         on_message: MessageHandler,
         *,
         on_approval: ApprovalCallback | None = None,
+        on_cancel: CancelCallback | None = None,
         http_client: httpx.AsyncClient | None = None,
     ):
         super().__init__(bus, storage, on_message)
         self.config = config
         self.on_approval = on_approval
+        self.on_cancel = on_cancel
         self._http = http_client
         self._owned_http = http_client is None
         self._token_lock = asyncio.Lock()
@@ -369,6 +423,8 @@ class FeishuChannel(ChannelPersistence):
         chat_id = str(msg.get("chat_id") or "").strip()
         chat_type = str(msg.get("chat_type") or "p2p").strip()
         message_id = str(msg.get("message_id") or "").strip()
+        parent_id = str(msg.get("parent_id") or "").strip()
+        root_id = str(msg.get("root_id") or "").strip()
         message_type = str(msg.get("message_type") or "text").strip()
         raw_content = str(msg.get("content") or "")
         mentions = msg.get("mentions") or []
@@ -404,7 +460,13 @@ class FeishuChannel(ChannelPersistence):
             text=text,
             is_group=is_group,
             msg_key=f"feishu:{message_id}" if message_id else "",
-            raw={"message_id": message_id, "chat_type": chat_type, "open_id": open_id},
+            raw={
+                "message_id": message_id,
+                "chat_type": chat_type,
+                "open_id": open_id,
+                "parent_id": parent_id,
+                "root_id": root_id,
+            },
         )
         await self._dispatch(channel_msg)
         return True
@@ -418,6 +480,20 @@ class FeishuChannel(ChannelPersistence):
         value = action.get("value") if isinstance(action.get("value"), dict) else {}
         verb = str(value.get("action") or "").strip()
         approval_id = str(value.get("approval_id") or "").strip()
+
+        if verb == "cancel_bridge":
+            permitted = set(self.config.admin_users or []) | set(self.config.allowed_users or [])
+            if not open_id or open_id not in permitted:
+                return {"toast": {"type": "error", "content": "无权操作当前任务"}}
+            token = str(value.get("token") or "").strip()
+            if not token:
+                return {"toast": {"type": "warning", "content": "无效的任务标识"}}
+            if self.on_cancel is None:
+                return {"toast": {"type": "error", "content": "取消回调未就绪"}}
+            cancelled = await self.on_cancel(token)
+            if not cancelled:
+                return {"toast": {"type": "warning", "content": "任务已结束或不存在"}}
+            return {"toast": {"type": "info", "content": "已发送停止指令"}}
 
         if not open_id or open_id not in set(self.config.admin_users or []):
             return {"toast": {"type": "error", "content": "仅管理员可处理工具审批"}}
@@ -497,6 +573,93 @@ class FeishuChannel(ChannelPersistence):
             return False, f"Feishu API code={body.get('code')}", ""
         msg_id = str((body.get("data") or {}).get("message_id") or "")
         return True, "", msg_id
+
+    async def send_card(
+        self,
+        chat_id: str,
+        card: dict[str, Any],
+        *,
+        receive_id_type: str = "chat_id",
+    ) -> tuple[bool, str, str]:
+        try:
+            return await self._post_message(
+                chat_id, "interactive", card, receive_id_type=receive_id_type
+            )
+        except Exception as exc:
+            return False, type(exc).__name__, ""
+
+    async def patch_card(
+        self,
+        message_id: str,
+        card: dict[str, Any],
+    ) -> tuple[bool, str]:
+        mid = (message_id or "").strip()
+        if not mid:
+            return False, "missing message_id"
+        try:
+            token = await self._get_tenant_token()
+            resp = await self._client().patch(
+                f"{FEISHU_API_BASE}/im/v1/messages/{mid}",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"content": json.dumps(card, ensure_ascii=False)},
+            )
+            if resp.status_code != 200:
+                return False, f"HTTP {resp.status_code}"
+            body = resp.json()
+            if body.get("code") != 0:
+                return False, f"Feishu API code={body.get('code')}"
+            return True, ""
+        except Exception as exc:
+            return False, type(exc).__name__
+
+    async def upload_image(
+        self,
+        image_bytes: bytes,
+        *,
+        filename: str = "screenshot.png",
+    ) -> tuple[bool, str, str]:
+        if not image_bytes:
+            return False, "empty image", ""
+        try:
+            token = await self._get_tenant_token()
+            resp = await self._client().post(
+                f"{FEISHU_API_BASE}/im/v1/images",
+                headers={"Authorization": f"Bearer {token}"},
+                data={"image_type": "message"},
+                files={"image": (filename, image_bytes, "image/png")},
+            )
+            if resp.status_code != 200:
+                return False, f"HTTP {resp.status_code}", ""
+            body = resp.json()
+            if body.get("code") != 0:
+                return False, f"Feishu API code={body.get('code')}", ""
+            image_key = str((body.get("data") or {}).get("image_key") or "")
+            if not image_key:
+                return False, "missing image_key", ""
+            return True, "", image_key
+        except Exception as exc:
+            return False, type(exc).__name__, ""
+
+    async def send_image(
+        self,
+        chat_id: str,
+        image_bytes: bytes,
+        *,
+        receive_id_type: str = "chat_id",
+        filename: str = "screenshot.png",
+    ) -> tuple[bool, str, str]:
+        ok, err, image_key = await self.upload_image(image_bytes, filename=filename)
+        if not ok:
+            return False, err, ""
+        try:
+            return await self._post_message(
+                chat_id,
+                "image",
+                {"image_key": image_key},
+                receive_id_type=receive_id_type,
+            )
+        except Exception as exc:
+            return False, type(exc).__name__, ""
 
     async def send(
         self,
