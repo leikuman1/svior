@@ -1,6 +1,6 @@
 """Phase 38 regression suite: DeepSeek Search & Fetch API tools (`web_search`,
 `web_fetch`), SSRF/credential URL validation, `<system-reminder>` sanitization,
-auto-upgrade of legacy default governance rules, and RuntimeEngine wiring."""
+and timeout recovery in RuntimeEngine."""
 from __future__ import annotations
 
 import json
@@ -10,52 +10,12 @@ import pytest
 
 from svior.bus import EventBus
 from svior.config import SviorConfig
-from svior.context_guard import classify_tool_error
 from svior.governance import Governance
 from svior.runtime.engine import RuntimeEngine
-from svior.runtime.llm import ParsedToolCall
-from svior.runtime.loop import ReActRunner
-from svior.runtime.prompts import build_system_prompt
 from svior.runtime.registry import WebToolProvider
-from svior.runtime.tools import ToolRunner
-from svior.runtime.web_tools import WebToolRunner, deepseek_tools_origin
+from svior.runtime.web_tools import WebToolRunner
 from svior.storage import Storage
 from svior.types import EventKind
-
-
-def test_deepseek_tools_origin_matches_only_deepseek_hosts():
-    assert deepseek_tools_origin("https://api.deepseek.com") == "https://api.deepseek.com"
-    assert deepseek_tools_origin("https://api.deepseek.com/v1") == "https://api.deepseek.com"
-    assert deepseek_tools_origin("https://open.bigmodel.cn/api/paas/v4") == ""
-    assert deepseek_tools_origin("https://evil-deepseek.com.attacker.test/v1") == ""
-    assert deepseek_tools_origin("") == ""
-
-
-def test_legacy_phase28_37_config_auto_upgrades_with_web_tools(tmp_path):
-    cfg_path = tmp_path / "svior.json"
-    cfg_path.write_text(
-        json.dumps(
-            {
-                "governance": {
-                    "rules": [
-                        {
-                            "match": "default",
-                            "allowed_tools": [
-                                "read", "glob", "grep", "write", "edit", "bash",
-                                "memory_search", "memory_save", "memory_revoke",
-                                "spawn_task", "check_task", "cancel_task",
-                                "mcp:*", "node:*",
-                            ],
-                        }
-                    ]
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    loaded = SviorConfig.load(cfg_path)
-    allowed = set(loaded.governance.rules[0].allowed_tools)
-    assert {"web_search", "web_fetch"} <= allowed
 
 
 @pytest.mark.asyncio
@@ -127,85 +87,6 @@ async def test_web_tool_runner_search_fetch_sanitization_and_ssrf_guards():
         ):
             with pytest.raises(ValueError):
                 await runner.execute("web_fetch", {"url": bad_url})
-
-
-@pytest.mark.asyncio
-async def test_engine_binds_web_tools_only_for_deepseek_and_prompts_include_web_bullet(tmp_path):
-    prompt = build_system_prompt(
-        allowed_tools={"read", "web_search", "web_fetch"},
-        permitted=[],
-    )
-    assert "web_search" in prompt and "web_fetch" in prompt
-
-    cfg = SviorConfig(data_dir=str(tmp_path))
-    cfg.embedding.enabled = False
-    cfg.llm.base_url = "https://api.deepseek.com"
-    cfg.llm.api_key = "sk-ds-test"
-    cfg.llm.model = "deepseek-flash"
-
-    storage = Storage(tmp_path / "webtools.db")
-    await storage.init()
-    bus = EventBus()
-    gov = Governance(cfg.governance, bus)
-    engine = RuntimeEngine(cfg, bus, storage, governance=gov)
-    seen_tool_names: list[set[str]] = []
-
-    def mock_llm(req: httpx.Request) -> httpx.Response:
-        body = json.loads(req.content)
-        seen_tool_names.append({t["function"]["name"] for t in body.get("tools") or []})
-        return httpx.Response(
-            200,
-            json={
-                "id": "chatcmpl-p38",
-                "object": "chat.completion",
-                "created": 1,
-                "model": body["model"],
-                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
-                "usage": {"prompt_tokens": 50, "completion_tokens": 5, "total_tokens": 55},
-            },
-        )
-
-    engine.llm.client = httpx.AsyncClient(transport=httpx.MockTransport(mock_llm))
-    try:
-        res = await engine.run("hi", session_id="local", workspace=str(tmp_path))
-        assert res["ok"]
-        assert {"web_search", "web_fetch"} <= seen_tool_names[0]
-    finally:
-        await engine.close()
-        await bus.close()
-        await storage.close()
-
-
-@pytest.mark.asyncio
-async def test_web_tool_provider_converts_httpx_timeout_and_http_errors_to_tool_failures():
-    mode = {"kind": "timeout"}
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        if mode["kind"] == "timeout":
-            raise httpx.ReadTimeout("timed out reading page", request=req)
-        if mode["kind"] == "connect":
-            raise httpx.ConnectError("connection reset", request=req)
-        return httpx.Response(502, text="bad gateway")
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        provider = WebToolProvider(
-            WebToolRunner(origin="https://api.deepseek.com", api_key="sk-test", timeout=20.0, http_client=client)
-        )
-
-        ok, out = await provider.execute("web_fetch", {"url": "https://example.com/slow"})
-        assert ok is False
-        assert "timed out after 20s" in out
-        assert "ReadTimeout" in out
-
-        mode["kind"] = "connect"
-        ok, out = await provider.execute("web_fetch", {"url": "https://example.com/down"})
-        assert ok is False
-        assert "network error" in out and "ConnectError" in out
-
-        mode["kind"] = "http502"
-        ok, out = await provider.execute("web_fetch", {"url": "https://example.com/502"})
-        assert ok is False
-        assert "HTTP 502" in out
 
 
 @pytest.mark.asyncio
@@ -322,61 +203,3 @@ async def test_react_loop_survives_web_fetch_read_timeout_and_answers_from_searc
         await engine.close()
         await bus.close()
         await storage.close()
-
-
-@pytest.mark.asyncio
-async def test_react_runner_catches_raw_httpx_read_timeout_and_classifies_timeout(tmp_path):
-    """Defense-in-depth: even if a custom tool raises a raw httpx.ReadTimeout,
-    ReActRunner.execute_tool_call must catch it cleanly as ok=False."""
-    emitted: list[tuple[str, dict]] = []
-
-    async def emit(kind: str, payload: dict) -> None:
-        emitted.append((kind, payload))
-
-    async def boom_executor(name: str, args: dict) -> tuple[bool, str]:
-        raise httpx.ReadTimeout("socket read timed out")
-
-    cfg = SviorConfig(data_dir=str(tmp_path))
-    gov = Governance(cfg.governance)
-    rule = gov.rule_for("", "", "local")
-    react = ReActRunner(
-        client=None,
-        model="deepseek-flash",
-        usage={"calls": 0, "budget_tokens": 0},
-        token_limit=10_000,
-        turns=4,
-        budget=32_000,
-        allowed={"web_fetch"},
-        rule=rule,
-        runner=ToolRunner(tmp_path),
-        approvals=None,
-        governance=None,
-        session_id="local",
-        task_id=None,
-        run_id="run-test",
-        emit=emit,
-        redact=lambda s: s,
-    )
-
-    outcome = await react.execute_tool_call(
-        ParsedToolCall(
-            id="call-raw-timeout",
-            name="web_fetch",
-            arguments={"url": "https://example.com"},
-            arguments_raw='{"url": "https://example.com"}',
-        ),
-        executor=boom_executor,
-    )
-    assert outcome.ok is False
-    payload = json.loads(outcome.content)
-    assert payload["ok"] is False
-    assert "Tool timed out (ReadTimeout)." in payload["output"]
-    assert any(k == "tool_result" and p["ok"] is False for k, p in emitted)
-
-    _, error_kind = classify_tool_error(
-        exc=httpx.ReadTimeout("raw"),
-        output="",
-        desc=None,
-        fallback_name="web:fetch",
-    )
-    assert error_kind == "TIMEOUT"

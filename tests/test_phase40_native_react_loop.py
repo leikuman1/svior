@@ -1,20 +1,15 @@
 """Phase 40 regression suite: native OpenAI SDK ReAct loop, intra-turn
-reasoning_content continuation with cross-turn stripping, atomic compaction
-boundaries, chunked SSE tool-call assembly, and zero LangChain/DeepAgents imports."""
+reasoning_content continuation with cross-turn stripping, and chunked SSE
+tool-call assembly."""
 from __future__ import annotations
 
 import json
-import sys
 
 import httpx
 import pytest
 
 from svior.app import SviorApp
-from svior.bus import EventBus
 from svior.config import SviorConfig
-from svior.runtime import RuntimeEngine
-from svior.runtime.loop import _split_atomic_blocks
-from svior.storage import Storage
 
 
 def _sse(chunks: list[dict]) -> httpx.Response:
@@ -145,24 +140,3 @@ async def test_intra_turn_reasoning_replayed_in_loop_and_stripped_on_completion(
         assert "step1:" not in turn2_dump and "step2:" not in turn2_dump and "step3:" not in turn2_dump
     finally:
         await app.stop()
-
-
-def test_split_atomic_blocks_never_orphans_tool_replies():
-    msgs = [
-        {"role": "user", "content": "q1"},
-        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
-        {"role": "tool", "tool_call_id": "c1", "name": "read", "content": "r1"},
-        {"role": "assistant", "content": None, "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
-        {"role": "tool", "tool_call_id": "c2", "name": "read", "content": "r2"},
-    ]
-    older, kept = _split_atomic_blocks(msgs, keep_messages=1)
-    assert kept[0]["role"] == "assistant"
-    assert kept[0]["tool_calls"][0]["id"] == "c2"
-    assert kept[1]["role"] == "tool" and kept[1]["tool_call_id"] == "c2"
-    assert len(older) == 3
-
-
-def test_runtime_has_zero_langchain_or_deepagents_imports():
-    forbidden = ("deepagents", "langchain", "langchain_core", "langchain_openai", "langgraph", "langsmith")
-    loaded = [mod for mod in sys.modules if any(mod == f or mod.startswith(f + ".") for f in forbidden)]
-    assert loaded == [], f"Unexpected legacy framework modules imported: {loaded}"

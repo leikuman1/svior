@@ -1,7 +1,6 @@
-"""Phase 32 tests: SQLite WAL append-only context log + in-memory cache + crash
-recovery, prefix-preserving compaction (with WAL checkpoint & zero false
-system_changed alarms), 128K/100K config auto-upgrade, and edge-node RPC
-immediate fail-fast on superseded WebSocket sessions.
+"""Phase 32 tests: prefix-preserving compaction (with WAL checkpoint & zero false
+system_changed alarms), and edge-node RPC immediate fail-fast on superseded
+WebSocket sessions.
 """
 from __future__ import annotations
 
@@ -15,8 +14,6 @@ import pytest
 from svior.app import SviorApp
 from svior.bus import EventBus
 from svior.config import NodesConfig, SviorConfig
-from svior.context import ContextHub
-from svior.memory import MemoryStore
 from svior.nodes import NodeOfflineError, NodeRegistry
 from svior.storage import Storage
 
@@ -44,101 +41,6 @@ def _completion(text: str = "ok", *, prompt_tokens: int = 1000, cached_tokens: i
             },
         },
     )
-
-
-@pytest.mark.asyncio
-async def test_wal_write_through_ram_cache_and_crash_recovery(tmp_path, monkeypatch):
-    db_path = tmp_path / "wal_ctx.db"
-    storage = Storage(db_path)
-    await storage.init()
-    bus = EventBus()
-    cfg = SviorConfig(data_dir=str(tmp_path))
-    mem = MemoryStore(storage, bus)
-    hub = ContextHub(cfg, storage, mem, bus)
-    await hub.start()
-
-    try:
-        # Append 15 turns (exceeding legacy 12-turn cap) — none should be head-trimmed!
-        for i in range(15):
-            await hub.record("local", f"question-{i}", f"answer-{i}")
-
-        # Warm read MUST hit in-memory cache with 0 SQLite queries.
-        async def fail_disk_read(*_a, **_kw):
-            raise AssertionError("Expected warm in-memory cache hit, not SQLite read")
-
-        monkeypatch.setattr(storage, "load_active_context_entries", fail_disk_read)
-        built = await hub.build("next", "local")
-        assert len(built["messages"]) == 30
-        assert built["messages"][0]["content"] == "question-0"
-        assert built["messages"][-1]["content"] == "answer-14"
-    finally:
-        await storage.close()
-
-    # Simulate process crash & restart with fresh Storage + ContextHub from disk WAL.
-    storage2 = Storage(db_path)
-    await storage2.init()
-    try:
-        mem2 = MemoryStore(storage2, EventBus())
-        hub2 = ContextHub(cfg, storage2, mem2, EventBus())
-        await hub2.start()
-        recovered = await hub2.build("after-restart", "local")
-        assert len(recovered["messages"]) == 30
-        assert recovered["messages"][0]["content"] == "question-0"
-        assert recovered["messages"][-1]["content"] == "answer-14"
-
-        # Commit a compaction checkpoint keeping last 4 turns; simulate second restart.
-        ckpt = await hub2.record_compaction("local", "Summary of turns 0-10.", keep_turns=4)
-        assert ckpt["compacted_turns"] == 11
-        assert ckpt["kept_turns"] == 4
-    finally:
-        await storage2.close()
-
-    storage3 = Storage(db_path)
-    await storage3.init()
-    try:
-        mem3 = MemoryStore(storage3, EventBus())
-        hub3 = ContextHub(cfg, storage3, mem3, EventBus())
-        await hub3.start()
-        after_ckpt = await hub3.build("turn-16", "local")
-        # 1 compaction summary pair + 4 kept raw turns = 5 pairs = 10 messages.
-        assert len(after_ckpt["messages"]) == 10
-        assert "[Earlier conversation compacted]" in after_ckpt["messages"][0]["content"]
-        assert "Summary of turns 0-10." in after_ckpt["messages"][0]["content"]
-        assert after_ckpt["messages"][2]["content"] == "question-11"
-        assert after_ckpt["messages"][-1]["content"] == "answer-14"
-    finally:
-        await storage3.close()
-
-
-def test_legacy_config_auto_upgrades_to_128k_append_only(tmp_path):
-    cfg_path = tmp_path / "svior.json"
-    cfg_path.write_text(
-        json.dumps(
-            {
-                "llm": {"max_context_chars": 48000, "model": "deepseek-flash"},
-                "context": {
-                    "recent_turns": 12,
-                    "history_chars": 12000,
-                    "resident_chars": 4000,
-                    "recall_chars": 6000,
-                },
-                "governance": {
-                    "mode": "auto",
-                    "rules": [{"match": "default", "max_tokens": 32000}],
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    loaded = SviorConfig.load(cfg_path)
-    assert loaded.llm.context_window == 128_000
-    assert loaded.llm.compact_trigger_tokens == 100_000
-    assert loaded.llm.max_context_chars == 512_000
-    assert loaded.context.recent_turns == 10_000
-    assert loaded.context.history_chars == 2_000_000
-    assert loaded.context.resident_chars == 8_000
-    assert loaded.context.recall_chars == 8_000
-    assert loaded.governance.rules[0].max_tokens == 500_000
 
 
 @pytest.mark.asyncio

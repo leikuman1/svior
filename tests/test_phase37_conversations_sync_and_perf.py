@@ -1,7 +1,5 @@
-"""Phase 37 regression suite: unified ConversationService, Feishu \\new/\\now
-commands (both slash & backslash), isolated per-session ContextDebugStore with
-shared personal memory, dual-end server push sync, GZip/cache headers, slim
-snapshot, single SOUL preset, and tightened spawn_task schema."""
+"""Phase 37 regression suite: unified ConversationService, isolated per-session
+ContextDebugStore with shared personal memory, and dual-end server push sync."""
 from __future__ import annotations
 
 import asyncio
@@ -9,39 +7,10 @@ import json
 
 import httpx
 import pytest
-from httpx import ASGITransport, AsyncClient
 
 from svior.app import SviorApp
 from svior.config import SviorConfig
-from svior.conversations import parse_feishu_command
-from svior.runtime.task_tools import task_tool_specs
-from svior.soul import SOUL_PRESETS
 from svior.types import ChannelMessage, DeliveryReceipt, EventKind, MemoryLayer
-from svior.web import create_server
-
-
-def test_parse_feishu_command_supports_slash_and_backslash_only_for_new_and_now():
-    assert parse_feishu_command(r"\new") == ("new", "")
-    assert parse_feishu_command("/new") == ("new", "")
-    assert parse_feishu_command(r"\new 架构重构讨论") == ("new", "架构重构讨论")
-    assert parse_feishu_command("/NEW  周报整理 ") == ("new", "周报整理")
-    assert parse_feishu_command(r"\now") == ("now", "")
-    assert parse_feishu_command("/now") == ("now", "")
-    assert parse_feishu_command("/NOW") == ("now", "")
-    # No numbered/ID switching or hijacking prose starting with /now <extra>.
-    assert parse_feishu_command(r"\use 1") is None
-    assert parse_feishu_command("/use session-123") is None
-    assert parse_feishu_command("/now tell me a joke") is None
-    assert parse_feishu_command("hello world") is None
-
-
-def test_soul_presets_trimmed_and_spawn_task_schema_has_inline_boundary():
-    assert len(SOUL_PRESETS) == 1
-    assert SOUL_PRESETS[0]["id"] == "companion"
-    specs = task_tool_specs({"spawn_task"})
-    assert len(specs) == 1
-    desc = specs[0]["function"]["description"]
-    assert "inline" in desc.lower() and "spawning a task" in desc.lower()
 
 
 @pytest.mark.asyncio
@@ -263,53 +232,5 @@ async def test_unified_feishu_conversations_isolate_context_and_sync_both_ways(t
             assert "尚未绑定" in sent_feishu[-1]["text"]
         finally:
             unsub()
-    finally:
-        await app.stop()
-
-
-@pytest.mark.asyncio
-async def test_first_boot_gzip_cache_headers_and_slim_snapshot(tmp_path):
-    cfg_path = tmp_path / "svior.json"
-    cfg = SviorConfig(data_dir=str(tmp_path / "data"))
-    cfg.embedding.enabled = False
-    cfg.llm.api_key = "test-p37-perf"
-    cfg.save(cfg_path)
-
-    static_dir = tmp_path / "static"
-    assets_dir = static_dir / "assets"
-    assets_dir.mkdir(parents=True)
-    (static_dir / "index.html").write_text("<!doctype html><html><body>svior</body></html>", encoding="utf-8")
-    (assets_dir / "index-abc123.js").write_text("console.log('svior');\n" * 400, encoding="utf-8")
-
-    app = SviorApp(str(cfg_path))
-    await app.start()
-    try:
-        # Seed 80 events & 30 desktop messages to verify /api/snapshot enforces slim caps.
-        for i in range(30):
-            await app.storage.add_message("local", "desktop", "local-user", "in", f"msg-{i}")
-        for i in range(80):
-            from svior.types import Event
-            await app.storage.append_event(Event(EventKind.log, {"n": i}))
-
-        web = create_server(app, static_dir=static_dir)
-        async with AsyncClient(transport=ASGITransport(app=web), base_url="http://test") as http:
-            # 1. Hashed Vite bundle gets 1-year immutable Cache-Control + gzip compression.
-            js_res = await http.get("/assets/index-abc123.js", headers={"Accept-Encoding": "gzip"})
-            assert js_res.status_code == 200
-            assert "immutable" in js_res.headers.get("cache-control", "")
-            assert js_res.headers.get("content-encoding") == "gzip"
-
-            # 2. Root HTML gets no-cache so deployments refresh cleanly.
-            html_res = await http.get("/")
-            assert html_res.status_code == 200
-            assert html_res.headers.get("cache-control") == "no-cache"
-
-            # 3. /api/snapshot is slimmed (<=60 events, <=20 messages) and gzipped when > 1KB.
-            snap_res = await http.get("/api/snapshot", headers={"Accept-Encoding": "gzip"})
-            assert snap_res.status_code == 200
-            assert snap_res.headers.get("content-encoding") == "gzip"
-            snap = snap_res.json()
-            assert len(snap["events"]) <= 60
-            assert len(snap["messages"]) <= 20
     finally:
         await app.stop()

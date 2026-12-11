@@ -16,7 +16,7 @@ class _FakeWs:
         self.headers = {k.lower(): v for k, v in headers.items()}
 
 
-def test_tailscale_serve_loopback_identity_authorizes_without_token():
+def test_tailscale_serve_auth_and_header_spoofing_guard():
     cfg = NodesConfig(enabled=True, token="", trust_tailscale_serve=True)
     reg = NodeRegistry(cfg, EventBus(), None)
 
@@ -34,18 +34,16 @@ def test_tailscale_serve_loopback_identity_authorizes_without_token():
     ws_anon = _FakeWs("127.0.0.1", {})
     assert reg.verify_websocket(ws_anon) is False
 
-
-def test_tailscale_serve_header_rejected_from_non_loopback_and_when_disabled():
-    cfg = NodesConfig(enabled=True, token="secret-tok", trust_tailscale_serve=True)
-    reg = NodeRegistry(cfg, EventBus(), None)
+    cfg_tok = NodesConfig(enabled=True, token="secret-tok", trust_tailscale_serve=True)
+    reg_tok = NodeRegistry(cfg_tok, EventBus(), None)
 
     # Anti-spoofing: non-loopback peer sending Tailscale-User-Login MUST be rejected.
     ws_spoof = _FakeWs("203.0.113.10", {"Tailscale-User-Login": "owner@example.com"})
-    assert reg.verify_websocket(ws_spoof) is False
+    assert reg_tok.verify_websocket(ws_spoof) is False
 
     # Bearer token still works regardless of source IP.
     ws_bearer = _FakeWs("203.0.113.10", {"Authorization": "Bearer secret-tok"})
-    assert reg.verify_websocket(ws_bearer) is True
+    assert reg_tok.verify_websocket(ws_bearer) is True
 
     # Disabled trust_tailscale_serve rejects header-only auth even from loopback.
     cfg_off = NodesConfig(enabled=True, token="secret-tok", trust_tailscale_serve=False)
